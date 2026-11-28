@@ -170,9 +170,6 @@ static bool MenuButton(HeldCounters *h,bool pressed) {
 // FATFS objects for the two devices, owned by global.c. NULL == not mounted.
 extern FATFS *devices[2];
 
-// Set by the power/reset callbacks in menu.c.
-extern u32 Shutdown;
-
 static const char *const kDevName[2]      = { "sd", "usb" };
 static const char *const kDevLabel[2]     = { "SD Card", "USB Storage" };
 
@@ -234,6 +231,12 @@ static bool SaveIfDirty(void)
 		return false;
 	}
 	return true;
+}
+
+bool SusamuneMenuPrepareShutdown(void)
+{
+	SaveIfDirty();
+	return Shutdown == LAUNCHER_POWER_SYSTEM && gIni.powerButtonShutdown && !IsWiiU();
 }
 
 /** Header **/
@@ -750,6 +753,7 @@ enum
 	SET_FORCE_PROGRESSIVE,
 	SET_DISABLE_RUMBLE,
 	SET_LANGUAGE,
+	SET_POWER_BUTTON_SHUTDOWN,
 
 	SET_COUNT
 };
@@ -763,6 +767,7 @@ static const char *const kSettingNames[SET_COUNT] =
 	"Force Progressive",
 	"Disable Rumble",
 	"Language",
+	"Power Button Shutdown",
 };
 
 static const char *const kLanguageNames[NIN_LAN_LAST + 1] =
@@ -842,6 +847,13 @@ static const char *const kHelpLanguage[] =
 	NULL
 };
 
+static const char *const kHelpPowerButtonShutdown[] =
+{
+	"Turn off the Wii quickly with its front power button.",
+	"Finishes storage writes before powering off.",
+	NULL
+};
+
 static const char *const *const kSettingHelp[SET_COUNT] =
 {
 	kHelpAutoBoot,
@@ -851,6 +863,7 @@ static const char *const *const kSettingHelp[SET_COUNT] =
 	kHelpForceProgressive,
 	kHelpDisableRumble,
 	kHelpLanguage,
+	kHelpPowerButtonShutdown,
 };
 
 static const char *SettingValue(int setting, char *buf, u32 bufSize)
@@ -869,6 +882,8 @@ static const char *SettingValue(int setting, char *buf, u32 bufSize)
 			return gIni.forceProgressive ? "On" : "Off";
 		case SET_DISABLE_RUMBLE:
 			return gIni.disableRumble ? "On" : "Off";
+		case SET_POWER_BUTTON_SHUTDOWN:
+			return gIni.powerButtonShutdown ? "On" : "Off";
 		case SET_LANGUAGE:
 		{
 			s32 lan = gIni.language;
@@ -885,7 +900,7 @@ static const char *SettingValue(int setting, char *buf, u32 bufSize)
 // Native Control is a Wii-only option; the kernel ignores it on Wii U.
 static bool SettingUsable(int setting)
 {
-	if (setting == SET_NATIVE_CONTROLS)
+	if (setting == SET_NATIVE_CONTROLS || setting == SET_POWER_BUTTON_SHUTDOWN)
 		return !IsWiiU();
 	return true;
 }
@@ -911,6 +926,9 @@ static void CycleSetting(int setting)
 			break;
 		case SET_DISABLE_RUMBLE:
 			gIni.disableRumble = !gIni.disableRumble;
+			break;
+		case SET_POWER_BUTTON_SHUTDOWN:
+			gIni.powerButtonShutdown = !gIni.powerButtonShutdown;
 			break;
 		case SET_LANGUAGE:
 			// Auto -> Eng -> ... -> Dut -> Auto
@@ -1261,6 +1279,11 @@ static void ApplyToNinCFG(void)
 		ncfg->Config |= NIN_CFG_CFG_ON_USB;
 	else
 		ncfg->Config &= ~NIN_CFG_CFG_ON_USB;
+
+	if (gIni.powerButtonShutdown && !IsWiiU())
+		ncfg->Config |= SUSAMUNE_NIN_CFG_POWER_BUTTON_SHUTDOWN;
+	else
+		ncfg->Config &= ~SUSAMUNE_NIN_CFG_POWER_BUTTON_SHUTDOWN;
 
 	if (gIni.nativeControls)
 		ncfg->Config |= NIN_CFG_NATIVE_SI;

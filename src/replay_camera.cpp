@@ -1,5 +1,6 @@
 #include "susamune/replay_camera.hxx"
 #include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/practice_session.hxx"
 #include "SMS/System/PerformList.hxx"
 #include "SMS/System/MarDirector.hxx"
@@ -25,6 +26,7 @@ struct State {GhostCamera::View camera;float yaw,pitch,motion[5];unsigned tick,g
 static_assert(sizeof(State)<=0x100,"replay camera stays inside its control lease");
 State &s=*reinterpret_cast<State*>(MS_TRACE_CONTROL_PPC+0x3f00);
 bool initialized;
+bool watching(){return GhostWorldRuntime::active()||GhostComparisonNative::displaying();}
 bool hookSimulation(bool install){
     const unsigned base=SUSAMUNE_MEM1_ADDR(0x800ecdbcu,0x80299838u,0x802916d0u);
     const unsigned offsets[]={0x308,0x324,0x38c,0x3ac},original[]={0x81830000,0x818c0020,0x7d8803a6,0x4e800021};
@@ -53,10 +55,11 @@ void axes(s8 x,s8 y,float &a,float &b){
     if(length<=12)return;const float t=clamp((length-12)/68,0,1),gain=t*t*(3-2*t)/length;a=x*gain;b=y*gain;
 }
 }
-bool active(){return initialized&&s.enabled&&GhostWorldRuntime::active()&&s.generation==GhostStageContext::generation();}
+bool active(){return initialized&&s.enabled&&watching()&&s.generation==GhostStageContext::generation();}
 void stop(){if(initialized&&s.enabled){GhostCamera::restore();hookSimulation(false);s.enabled=false;s.graphics=nullptr;}}
 bool toggle(){
-    if(!GhostWorldRuntime::active())return PracticeSession::requestFreeCameraToggle();
+    if(!watching())return PracticeSession::requestFreeCameraToggle();
+    if(initialized&&s.enabled&&!active())stop();
     if(active()){stop();if(gMenu)gMenu->toast("Replay camera off");return true;}
     GhostCamera::View camera;
     if(!GhostCamera::captureView(&camera)){if(gMenu)gMenu->toast("Replay camera needs a loaded scene");return false;}
@@ -100,8 +103,10 @@ void saveGraphics(JDrama::TGraphics *graphics){
 void restoreGraphics(JDrama::TGraphics *graphics){
     if(!active())return;
     GhostCamera::restore();
-    if(s.graphics==graphics){
-        memcpy(reinterpret_cast<unsigned char*>(graphics)+0x74,s.graphicsView,sizeof(s.graphicsView));s.graphics=nullptr;
+    // A state change can run before the first camera draw saves graphics.
+    if (graphics && s.graphics == graphics) {
+        memcpy(reinterpret_cast<unsigned char *>(graphics) + 0x74, s.graphicsView, sizeof(s.graphicsView));
+        s.graphics = nullptr;
     }
 }
 void beforeStateChange(){if(active())restoreGraphics(s.graphics);}

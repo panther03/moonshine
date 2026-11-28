@@ -35,6 +35,8 @@ set_source_files_properties(SusamuneStateStorage.c MoonshineNetLog.c SusamuneTra
     PROPERTIES COMPILE_OPTIONS "-Os;-mthumb;-mthumb-interwork;-std=gnu99")
 set_source_files_properties(GhostTraceStorage.c GhostTraceReadStorage.c
     GhostTraceReadGrant.c GhostTraceCompression.c GhostReplayReport.c PROPERTIES COMPILE_OPTIONS "-Os;-mthumb;-mthumb-interwork;-std=gnu99")
+# These scanners run while patching loaded game code and need no ARM ABI changes.
+set_source_files_properties(PatchTimers.c PatchWidescreen.c PROPERTIES COMPILE_OPTIONS "-Os")
 set_target_properties(kernel PROPERTIES OUTPUT_NAME kernel SUFFIX ".elf")
 
 target_compile_options(kernel PRIVATE

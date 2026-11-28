@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+#include "lz4.h"
 
 #include "dip.h"
 #include "exi.h"
@@ -111,6 +112,42 @@ typedef char ShadowAssetHeaderSize[
 	sizeof(ShadowAssetHeader) == SUSAMUNE_GHOST_SHADOW_ASSET_HEADER_SIZE ? 1 : -1];
 
 static u8 sDiscReadScratch[SHADOW_INPUT_SIZE + 0x20] ATTRIBUTE_ALIGN(32);
+/* No disc reads remain when the validated mod requests a compact vault. */
+void SusamunePublishPackedShadow(u32 fileLimit)
+{
+	struct SusamuneGhostShadowAsset *source = (void *)SUSAMUNE_GHOST_SHADOW_STAGING_PPC_PTR;
+	struct SusamuneGhostPackedShadowAsset *target = (void *)(SUSAMUNE_MEM2_MODBIN_PPC_BASE + fileLimit);
+	struct SusamuneGhostPackedShadowHeader header;
+	int packed;
+
+	memset(&target->header, 0, sizeof(target->header));
+	DCFlushRange(&target->header, sizeof(target->header));
+	if (source->magic != SUSAMUNE_GHOST_SHADOW_ASSET_MAGIC ||
+	    source->version != SUSAMUNE_GHOST_MODEL_ASSET_VERSION ||
+	    source->status != SUSAMUNE_GHOST_MODEL_STATUS_READY ||
+	    source->totalSize != SUSAMUNE_GHOST_SHADOW_ASSET_SIZE ||
+	    LZ4_sizeofState() > sizeof(sDiscReadScratch) ||
+	    crc32(0, source->payload, SUSAMUNE_GHOST_SHADOW_RAW_BYTES) !=
+	        SUSAMUNE_GHOST_SHADOW_PAYLOAD_CRC32)
+		return;
+
+	packed = LZ4_compress_fast_extState(sDiscReadScratch, (const char *)source->payload,
+		(char *)target->payload, SUSAMUNE_GHOST_SHADOW_RAW_BYTES, sizeof(target->payload), 1);
+	if (packed <= 0) return;
+
+	memset(&header, 0, sizeof(header));
+	header.magic = SUSAMUNE_GHOST_PACKED_SHADOW_MAGIC;
+	header.version = 1;
+	header.packedBytes = packed;
+	header.rawBytes = SUSAMUNE_GHOST_SHADOW_RAW_BYTES;
+	header.rawChecksum = SUSAMUNE_GHOST_SHADOW_PAYLOAD_CRC32;
+	DCFlushRange(target->payload, packed);
+	memcpy(&target->header, &header, sizeof(header));
+	DCFlushRange(&target->header, sizeof(header));
+	memset(source, 0, SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE);
+	DCFlushRange(source, SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE);
+}
+
 static u8 sReadCache[2][SHADOW_CACHE_SIZE] ATTRIBUTE_ALIGN(32);
 static unsigned short sCisoMap[SUSAMUNE_CISO_MAP_COUNT];
 

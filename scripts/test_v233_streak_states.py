@@ -18,7 +18,9 @@ class StreakStateTests(unittest.TestCase):
         cls.addClassCleanup(cls.temp.cleanup)
         source = (ROOT/'src/stage_loader.cpp').read_text()
         menu = (ROOT/'src/menu.cpp').read_text()
-        code = '#include "susamune/stage_loader.hxx"\nenum SettingId {SETTING_STREAK_AUTO_RESET};\n'
+        code = ('#include "susamune/stage_loader.hxx"\n'
+                '#include "susamune/susamune_cfg.h"\n'
+                'enum SettingId {SETTING_STREAK_AUTO_RESET};\n')
         for enum in ('SessionState', 'Outcome', 'ModalState'):
             code += re.search(r'enum '+enum+r' \{.*?\n};', source, re.S).group(0)
         code += '\nconst int kQueueActionBytes=15;\n'
@@ -48,6 +50,8 @@ namespace StageLoader {void invalidatePlaylistBest(){++invalidations;}}
             code += function(source, name)
         code += '}\n'
         code += function_source(ROOT/'src/menu.cpp', 'static bool parseTarget(')
+        theory = re.search(r'ILing::anyPercentTheoryQf\(&qf\)\) \{\s+const s32 millis = ([^;]+);', menu)
+        code += '\nextern "C" __declspec(dllexport) s32 theoryMillis(s32 qf) { return ' + theory.group(1) + '; }\n'
         code += r'''
 #define API extern "C" __declspec(dllexport)
 API void reset(){sRuntime={};sRuntime.mode=StageLoader::MODE_STREAKING;sRuntime.state=STATE_RUNNING;
@@ -113,12 +117,18 @@ API int parse(const char*text){s32 result=-9;return parseTarget(text,&result)?re
         self.assertEqual([self.lib.get(i) for i in (0,3)], [0,1])
         self.assertEqual(self.lib.get(8),3)
 
+    def test_theory_display_handles_full_route_sum_without_overflow(self):
+        for qf in (0, 120, 320_000, 2_145_339, 55 * 0xAF9B0):
+            self.assertEqual(self.lib.theoryMillis(qf), qf * 1001 // 120)
+
     def test_target_parser_matches_exact_conversion_and_rejects_overflow(self):
         self.assertEqual(self.lib.parse(b''),-1)
-        for ms in (0,1,999,1000,1001,19999,20000,59999,60000,123456,9999999,17895695):
+        max_millis = 0xAF9B0 * 1001 // 120
+        for ms in (0, 1, 999, 1000, 1001, 19999, 20000, 59999, 60000, 123456,
+                   max_millis - 1, max_millis, max_millis + 1, 6000000, 17895695):
             text=f'{ms//60000}:{ms//1000%60:02d}.{ms%1000:03d}'.encode()
             qf=((ms+1)*120-1)//1001
-            self.assertEqual(self.lib.parse(text),qf if qf<=0x7fffffff//1001 else -2)
+            self.assertEqual(self.lib.parse(text), qf if ms <= max_millis else -2)
         for text in (b'999999999999999',b'1:999999999',b'999:59.999',b'-1',b'1.1234',b'1:',b'1.'):
             self.assertEqual(self.lib.parse(text),-2,text)
 

@@ -21,6 +21,7 @@ def source_inputs():
     dependencies += sorted((ROOT/'vendor/lwip/src').rglob('*.c')) + [ROOT/'include/Dolphin/types.h']
     dependencies += sorted((ROOT/'vendor/lwip/src').rglob('*.h')) + sorted((ROOT/'include/susamune/lwip_port').rglob('*.h'))
     dependencies += [ROOT/'include/susamune'/n for n in ('ghost_catalog_validation.inc','ghost_camera.h','ghost_teaching.h','ghost_fludd.h','practice_input.h','ghost_context.h','ghost_simulation_settings.h','dolphin_web_api.h','dolphin_storage_api.hxx','dolphin_files.hxx','dolphin_http.hxx','dolphin_ghost_library.hxx','dolphin_entropy.hxx','dolphin_archive.hxx','dolphin_http_api.hxx','live_transport.h','ghost_run_flags.h','ghost_state_reference.h','ghost_trace_checkpoint.h','ghost_trace.h','state_storage.h','tas_storage.h','state_pool_memory.h','state_slot_pool.h','ghost_format.h','ghost_storage.h','dolphin_tcp_api.h','dolphin_tcp.hxx','dolphin_https.h','ghost_service.h','kana_text.h','japanese_ui.h','mem2_map.h')]
+    dependencies += [ROOT/'include/susamune'/n for n in ('dolphin_trace_archive.hxx','dolphin_trace_file.h','ghost_recording_manifest.h','ghost_trace_compression.h','ghost_trace_share_file.h','ghost_provenance.h','dolphin_trace.hxx','dolphin_ghost_library.hxx')]
     return sources, dependencies
 
 def build(out):
@@ -83,12 +84,12 @@ def checked_image(folder):
     if struct.unpack_from('>3I',data,0x80)!=(0x4d545031,1,56):raise ValueError('Invalid native TCP API')
     for address in struct.unpack_from('>11I',data,0x8c):
         if address&3 or not receipt['base']+0xb8<=address<receipt['base']+len(data):raise ValueError('TCP API target outside image')
-    if struct.unpack_from('>3I',data,0xc0)!=(0x4d574231,3,36):raise ValueError('Invalid native web API')
+    if struct.unpack_from('>3I',data,0xc0)!=(0x4d574231,4,36):raise ValueError('Invalid native web API')
     for address in struct.unpack_from('>6I',data,0xcc):
         if address&3 or not receipt['base']+0xe4<=address<receipt['base']+len(data):raise ValueError('Web API target outside image')
-    if struct.unpack_from('>3I',data,0x100)!=(0x4d535431,2,36):raise ValueError('Invalid native storage API')
-    for address in struct.unpack_from('>6I',data,0x10c):
-        if address&3 or not receipt['base']+0x124<=address<receipt['base']+len(data):raise ValueError('Storage API target outside image')
+    if struct.unpack_from('>3I',data,0x100)!=(0x4d535431,5,44):raise ValueError('Invalid native storage API')
+    for address in struct.unpack_from('>8I',data,0x10c):
+        if address&3 or not receipt['base']+0x12c<=address<receipt['base']+len(data):raise ValueError('Storage API target outside image')
     if struct.unpack_from('>3I',data,0x140)!=(0x4d415231,1,20):raise ValueError('Invalid native archive API')
     if struct.unpack_from('>3I',data,0x180)!=(0x4d485431,1,48):raise ValueError('Invalid native HTTP API')
     for address in struct.unpack_from('>2I',data,0x14c):

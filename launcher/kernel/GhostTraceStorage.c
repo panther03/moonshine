@@ -1,5 +1,6 @@
 #include "GhostTraceStorage.h"
 #include "GhostTraceReadStorage.h"
+#include "GhostTraceBranchStorage.h"
 #include "MoonshineNetLog.h"
 #include "susamune/loading_trace.h"
 #if MOONSHINE_GHOST_TRACE
@@ -45,6 +46,14 @@ struct TracePrepare {
 struct TraceRetire {
     FIL file;unsigned nonce,run,headerHash,bytes,phase,preserve,capabilities,generation;
 };
+// All three RAM slots can acquire separate writers before the oldest map closes.
+struct TracePrevious {
+    struct TraceRetire retiring;
+    struct TraceLink link;
+    unsigned failed;
+};
+typedef char TracePreviousFits[MS_TRACE_PREVIOUS_ARM_OFFSET+MS_TRACE_PREVIOUS_COUNT*sizeof(struct TracePrevious)<=MS_TRACE_READ_ARM_OFFSET?1:-1];
+#define PREVIOUS ((struct TracePrevious*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_PREVIOUS_ARM_OFFSET))
 struct TraceWriter {
     FIL file;
     char path[160];
@@ -53,11 +62,11 @@ struct TraceWriter {
     struct MsTraceResponse response;
     struct MsTraceMetrics metrics;
     unsigned active, offset, checksum, headerWritten, failed, owned, chunkOffset, headerHash, referenceGeneration;
-    unsigned parent[3];
+    unsigned parent[3],rewindSlack;
     struct TraceDiscard discard;
     struct MsTraceBranchRequest branchRequest;
     struct MsTraceBranchResponse branchResponse;
-    unsigned branchDeleting,retained,statePinValid;
+    unsigned char branchDeleting,retained,statePinValid,queueWake;
     struct MsTraceBranch statePin;
     struct TraceRecovery recovery;
     struct TraceReferenceCache references;
@@ -66,6 +75,35 @@ struct TraceWriter {
 };
 typedef char TraceWriterFits[sizeof(struct TraceWriter)<0x1000u-MS_TRACE_ARM_OFFSET?1:-1];
 #define WRITER ((struct TraceWriter*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_ARM_OFFSET))
+struct TraceImportSelection { struct MsTraceSharedFile source; char path[128]; };
+typedef char TraceImportSelectionFits[sizeof(struct TraceImportSelection)<=MS_TRACE_IMPORT_ARM_BYTES?1:-1];
+#define IMPORT_SELECTION ((struct TraceImportSelection*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_IMPORT_ARM_OFFSET))
+
+// One selected, self-contained import may borrow the ordinary reader by identity.
+int GhostTraceImportSelect(const char *path, const struct MsTraceSharedFile *source) {
+    if (!path && !source) {
+        if (!IMPORT_SELECTION->path[0]) return 1;
+        if (GhostTraceReadStorageActive()) return 0;
+        IMPORT_SELECTION->path[0] = 0;
+        return 1;
+    }
+    if (!path || !source || GhostTraceReadStorageActive()) return 0;
+    const unsigned length = strlen(path);
+    if (!length || length >= sizeof(IMPORT_SELECTION->path)) return 0;
+    memcpy(IMPORT_SELECTION->path, path, length + 1);
+    IMPORT_SELECTION->source = *source;
+    return 1;
+}
+
+const char *GhostTraceImportSource(unsigned nonce, unsigned run, unsigned game,
+                                  const struct MsTraceSharedFile **source) {
+    if (!IMPORT_SELECTION->path[0] || nonce != IMPORT_SELECTION->source.nonce || run != IMPORT_SELECTION->source.run ||
+        game != IMPORT_SELECTION->source.file.game)
+        return NULL;
+    *source = &IMPORT_SELECTION->source;
+    return IMPORT_SELECTION->path;
+}
+
 #define MAILBOX ((volatile struct MsTraceMailbox*)MS_TRACE_CONTROL_PHYS)
 #define FENCE_MAILBOX ((volatile struct MsTraceFenceInfo*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_FENCE_INFO_OFFSET))
 #define TRACE_TEXT __attribute__((section(".text.trace_names")))
@@ -97,7 +135,23 @@ static int writeBytes(const void *p,unsigned bytes) {
     if(elapsed>WRITER->metrics.maxWriteTicks)WRITER->metrics.maxWriteTicks=elapsed;
     ++WRITER->metrics.writes;
     if(result!=FR_OK || done!=bytes){fail(MS_TRACE_IO);return 0;}
-    WRITER->response.bytes+=bytes;return 1;
+    if (!WRITER->response.bytes) WRITER->rewindSlack=0; // New file header.
+    WRITER->response.bytes+=bytes;
+    if (WRITER->response.bytes>=WRITER->rewindSlack) WRITER->rewindSlack=0;
+    return 1;
+}
+static unsigned traceExtent(const struct TraceWriter *w) {
+    return w->rewindSlack ? w->rewindSlack : w->response.bytes;
+}
+static int cutRewoundTail(struct TraceWriter *w) {
+    if (!w->rewindSlack) return 1;
+    if (w->response.bytes>=w->rewindSlack || f_size(&w->file)!=w->rewindSlack ||
+        f_tell(&w->file)!=w->response.bytes || f_truncate(&w->file)!=FR_OK) {
+        fail(MS_TRACE_IO);
+        return 0;
+    }
+    w->rewindSlack=0;
+    return 1;
 }
 #define LOADBOX ((volatile struct MsLoadingMailbox*)(MS_TRACE_CONTROL_PHYS+MS_LOADING_TRACE_OFFSET))
 #if TIMEWARP_LIVE_RACING && MOONSHINE_LOADING_DIAGNOSTICS
@@ -124,7 +178,7 @@ static int retireRecover(unsigned nonce,unsigned run);
 static int branchAsyncActive(void);
 static int branchAsyncWork(void);
 static int branchAsyncOwns(unsigned nonce,unsigned run);
-static void branchAsyncService(void);
+static void branchAsyncService(struct TraceLink*);
 static int continueStart(const struct MsTraceRequest*);
 static void branchInit(void);
 static void exportInit(void);
@@ -143,6 +197,8 @@ void GhostTraceStorageInit(void) {
     LOADBOX->version=MS_LOADING_TRACE_VERSION;LOADBOX->nonce=WRITER->response.nonce;
     sync_after_write((void*)LOADBOX,sizeof(*LOADBOX));
 #endif
+    memset(IMPORT_SELECTION,0,sizeof(*IMPORT_SELECTION));
+    memset(PREVIOUS,0,MS_TRACE_PREVIOUS_COUNT*sizeof(*PREVIOUS));
     prepareInit();
     GhostTraceReadStorageInit(WRITER->response.nonce);
     branchInit();
@@ -154,6 +210,26 @@ void GhostTraceStorageInit(void) {
 #include "GhostTraceExportStorage.inc"
 #include "GhostTraceRetireStorage.inc"
 #include "GhostTraceAsyncStorage.inc"
+static void closeWritableTrace(FIL *file, unsigned owned) {
+    if (owned && file->obj.fs && (file->flag & FA_WRITE))
+        f_close(file);
+}
+
+void GhostTraceStorageShutdown(void) {
+    struct TraceWriter *w = WRITER;
+    if (!admitted() || w->response.magic != MS_TRACE_MAGIC) return;
+    closeWritableTrace(&w->file, w->active);
+    // The branch linker reuses the prepared FIL and tracks its own open bit.
+    closeWritableTrace(&w->prepare.file, branchAsyncActive() ? w->prepare.link.open : w->prepare.active);
+    closeWritableTrace(&w->retiring.file, w->retiring.phase);
+    closeWritableTrace(&w->recovery.file, w->recovery.open);
+    for(unsigned i=0;i<MS_TRACE_PREVIOUS_COUNT;++i){
+        closeWritableTrace(&PREVIOUS[i].link.file, PREVIOUS[i].link.open);
+        closeWritableTrace(&PREVIOUS[i].retiring.file, PREVIOUS[i].retiring.phase);
+    }
+    closeWritableTrace(&EXPORT_WRITER->file, EXPORT_WRITER->active);
+}
+
 static int staleOldBank(unsigned run){
     const struct TraceWriter*w=WRITER;
     return w->parent[0]&&!w->response.ackChunk&&!w->headerWritten&&!w->chunk.sequence&&w->chunk.run&&run==w->chunk.run;
@@ -161,13 +237,16 @@ static int staleOldBank(unsigned run){
 static int writerPending(void) {
     if(!admitted())return 0;
     sync_before_read((void*)&MAILBOX->request,96);
-    return (MAILBOX->request.sequence && MAILBOX->request.sequence!=WRITER->response.ackRequest) ||
+    return childOpening() || (MAILBOX->request.sequence && MAILBOX->request.sequence!=WRITER->response.ackRequest) ||
         (WRITER->active && !WRITER->failed && (WRITER->headerWritten || (!staleOldBank(MAILBOX->chunks[WRITER->response.ackChunk&1u].run)&&MAILBOX->chunks[WRITER->response.ackChunk&1u].sequence==WRITER->response.ackChunk+1)));
 }
 static void writerService(void) {
     struct TraceWriter *w=WRITER;struct MsTraceRequest request;struct MsTraceChunk candidate;unsigned next,index,part;const unsigned char *data;
     if(!admitted())return;
     sync_before_read((void*)&MAILBOX->request,96);memcpy(&request,(const void*)&MAILBOX->request,sizeof(request));
+    const int opening=childOpening();
+    if(opening && (request.sequence==w->response.ackRequest ||
+       (request.operation!=MS_TRACE_REWIND && request.operation!=MS_TRACE_RETARGET))){openChildStep();return;}
     if(request.sequence!=w->response.ackRequest){
 #if TIMEWARP_LIVE_RACING && MOONSHINE_LOADING_DIAGNOSTICS
         if(request.sequence!=w->request.sequence){
@@ -175,8 +254,34 @@ static void writerService(void) {
         }
 #endif
         if(request.magic!=MS_TRACE_MAGIC || request.version!=MS_TRACE_VERSION || request.nonce!=w->response.nonce ||
-            !request.run || request.operation<MS_TRACE_START || request.operation>MS_TRACE_CONTINUE){
+            !request.run || request.operation<MS_TRACE_START || request.operation>MS_TRACE_RETARGET){
             w->response.ackRequest=request.sequence;fail(MS_TRACE_PROTOCOL);return;}
+        if(request.operation==MS_TRACE_REWIND || request.operation==MS_TRACE_RETARGET){
+            if((!opening&&(!w->active||!w->owned||w->retained||w->response.bytes<64||
+               traceExtent(w)!=f_size(&w->file)))||w->failed||w->recovery.phase||w->branchDeleting||
+               w->request.operation!=MS_TRACE_START||!w->parent[0]||(request.operation==MS_TRACE_REWIND&&w->parent[2]!=request.scene)||
+               w->request.run!=request.run||w->request.capabilities!=request.capabilities||
+               w->response.phase!=MS_TRACE_RECORDING||
+               (w->statePinValid&&w->statePin.parent.nonce==request.nonce&&w->statePin.parent.run==request.run)||
+               SusamuneStateStoragePending()||GhostTraceReadStorageOwns(request.nonce,request.run)){
+                continueRefuse(&request,0,MS_TRACE_BUSY);return;
+            }
+            if(request.operation==MS_TRACE_RETARGET){
+                unsigned error=retargetChild(&request);
+                if(error){continueRefuse(&request,0,error);return;}
+            }
+            w->response.ackRequest=request.sequence;w->request.sequence=request.sequence;
+            w->response.error=w->response.ackChunk=w->offset=w->headerWritten=0;
+            // Keep the allocated tail while rewinding. Only a subsequent checked
+            // fence or completed file needs to materialize its shorter length.
+            w->rewindSlack=w->active && f_size(&w->file)>64 ? f_size(&w->file) : 0;
+            w->response.bytes=64;memset(&w->chunk,0,sizeof(w->chunk));memset(&w->metrics,0,sizeof(w->metrics));
+            memset((void*)MAILBOX->chunks,0,sizeof(MAILBOX->chunks));
+            sync_after_write((void*)MAILBOX->chunks,sizeof(MAILBOX->chunks));
+            publish();
+            if(!opening&&request.operation==MS_TRACE_REWIND&&f_lseek(&w->file,64)!=FR_OK)fail(MS_TRACE_IO);
+            return;
+        }
         if(request.operation==MS_TRACE_CONTINUE){continueStart(&request);return;}
         if(request.operation==MS_TRACE_START){
             if(branchAsyncActive()){w->response.ackRequest=request.sequence;w->response.error=MS_TRACE_BUSY;publish();return;}
@@ -213,7 +318,7 @@ static void writerService(void) {
         if(request.run!=w->request.run){w->response.ackRequest=request.sequence;fail(MS_TRACE_PROTOCOL);return;}
         if(request.operation==MS_TRACE_RETAIN){
             struct RetainPlan plan;
-            if(request.capabilities!=w->request.capabilities||!retainInspect(request.run,&plan)){
+            if(w->retiring.phase||request.capabilities!=w->request.capabilities||!retainInspect(request.run,&plan)){
                 w->response.ackRequest=request.sequence;w->response.error=MS_TRACE_BUSY;publish();return;
             }
             retainMove(&plan);w->response.ackRequest=request.sequence;w->owned=w->failed=w->headerWritten=0;
@@ -253,11 +358,12 @@ static void writerService(void) {
     if(w->request.operation==MS_TRACE_FENCE && !w->headerWritten && w->response.ackChunk==w->request.scene){
         struct MsTraceFenceInfo fence;
         if(!w->response.ackChunk){w->response.ackRequest=w->request.sequence;fail(MS_TRACE_PROTOCOL);return;}
+        if(!cutRewoundTail(w)){w->response.ackRequest=w->request.sequence;publish();return;}
         if(f_sync(&w->file)!=FR_OK){w->response.ackRequest=w->request.sequence;fail(MS_TRACE_IO);return;}
         memset(&fence,0,sizeof(fence));fence.sequence=w->request.sequence;fence.fileBytes=w->response.bytes;
         fence.chunkOffset=w->chunkOffset;fence.recordBytes=w->chunk.bytes;fence.checksum=w->checksum;fence.headerHash=w->headerHash;
         memcpy((void*)FENCE_MAILBOX,&fence,sizeof(fence));sync_after_write((void*)FENCE_MAILBOX,32);
-        w->response.ackRequest=w->request.sequence;w->request.operation=MS_TRACE_START;publish();return;
+        w->response.ackRequest=w->request.sequence;w->response.error=0;w->request.operation=MS_TRACE_START;publish();return;
     }
     next=w->response.ackChunk+1;index=w->response.ackChunk&1u;
     if(!w->headerWritten){
@@ -266,6 +372,7 @@ static void writerService(void) {
         if(candidate.sequence!=next){
             if(w->request.operation==MS_TRACE_KEEP && w->response.ackChunk==w->request.scene){
                 unsigned char end[32];char finalPath[160];FRESULT result;
+                if(!cutRewoundTail(w)){w->response.ackRequest=w->request.sequence;publish();return;}
                 memset(end,0,sizeof(end));MsTracePut(end,0x444f4e45u);MsTracePut(end+4,w->request.run);
                 MsTracePut(end+8,w->response.ackChunk);MsTracePut(end+12,w->response.bytes);MsTracePut(end+16,w->request.capabilities);
                 MsTracePut(end+20,w->metrics.reserved[0]);MsTracePut(end+24,w->metrics.reserved[1]);MsTracePut(end+28,w->metrics.reserved[3]);
@@ -275,7 +382,7 @@ static void writerService(void) {
                 w->active=0;
                 strcpy(finalPath,w->path);strcpy(finalPath+strlen(finalPath)-4,completedSuffix);
                 if(f_rename_char(w->path,finalPath)!=FR_OK){fail(MS_TRACE_IO);return;}
-                w->owned=0;w->response.ackRequest=w->request.sequence;w->response.phase=MS_TRACE_SAVED;publish();
+                w->owned=0;w->response.ackRequest=w->request.sequence;w->response.error=0;w->response.phase=MS_TRACE_SAVED;publish();
 #if TIMEWARP_LIVE_RACING && MOONSHINE_LOADING_DIAGNOSTICS
                 MoonshineNetLogIo("trace_keep",w->request.run,w->response.ackChunk,w->response.bytes,read32(HW_TIMER)-TraceRequestStartedTick,0);
 #endif
@@ -327,7 +434,8 @@ static unsigned retirementPermitFlags(void) {
 int GhostTraceBackgroundPending(void) {
     return admitted()&&!WRITER->recovery.phase&&TimerDiffTicks(DILastReadTick)>=1898437u/4u&&
         ((!branchAsyncActive()&&referenceCachePending())||
-        (prepareWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG))||
+        (prepareWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_FILE_ONLY_FLAG))||
+        (PREVIOUS->link.phase&&!PREVIOUS->failed&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG))||
         (retireWork()&&prepareAdmitted(retirementPermitFlags()))||
         (branchAsyncWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG)));
 }
@@ -337,9 +445,13 @@ void GhostTraceBackgroundService(void) {
     _ahbMemFlush(1);DIUpdateRegisters();
     if(!DI_IRQ&&DiscCheckAsync()&&GhostTraceBackgroundPending()) {
         if(writerPending()||GhostTraceReadStoragePending()||branchPending()||exportPending()||prepareDoorbell())return;
-        if(retireWork()&&prepareAdmitted(retirementPermitFlags()))retireService();
-        else if(branchAsyncWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG))branchAsyncService();
-        else if(prepareWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG))prepareService();else if(!branchAsyncActive())referenceCacheService();
+        if(PREVIOUS->link.phase&&!PREVIOUS->failed&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG)){
+            if(retireWorkAt(&PREVIOUS->retiring))retireService(&PREVIOUS->retiring);
+            else if(PREVIOUS->retiring.phase)branchAsyncFinish(&PREVIOUS->link,MS_TRACE_IO);
+            else branchAsyncService(&PREVIOUS->link);
+        }else if(retireWork()&&prepareAdmitted(retirementPermitFlags()))retireService(&WRITER->retiring);
+        else if(!PREVIOUS->link.phase&&branchAsyncWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG))branchAsyncService(&WRITER->prepare.link);
+        else if(prepareWork()&&prepareAdmitted(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_FILE_ONLY_FLAG))prepareService();else if(!branchAsyncActive())referenceCacheService();
     }
 }
 int GhostTraceStoragePending(void) {

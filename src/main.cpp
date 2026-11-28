@@ -1,3 +1,4 @@
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/loading_trace.hxx"
 #include "susamune/replay_camera.hxx"
 #include "susamune/ghost_recording_native.hxx"
@@ -66,6 +67,7 @@
 #include "susamune/qft_display.hxx"
 #include "susamune/records.hxx"
 #include "susamune/practice_visuals.hxx"
+#include "susamune/noclip.hxx"
 #include "susamune/practice_session.hxx"
 #include "susamune/retail_input.hxx"
 #include "susamune/tas_project.hxx"
@@ -270,6 +272,7 @@ extern "C" u8 onPauseMenuNextState(TPauseMenu2 *pauseMenu) {
 // }
 
 extern "C" void onSetup(TMarDirector* director) {
+    Noclip::reset();
     static bool inited = false;
     static bool recordsSceneKnown = false;
     static Records::Area recordsArea = Records::AREA_INVALID;
@@ -386,7 +389,11 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         StageLoader::active()) {
         StageLoader::cancel();
     }
-    if (resetContext && !wasResetContext) GhostRecording::automaticDeparture(~0u);
+    if (resetContext && !wasResetContext) {
+        GhostComparisonNative::stop();
+        GhostRecording::automaticDeparture(~0u);
+        ReplaySession::fileSelect();
+    }
     wasResetContext = resetContext;
     static bool recordsStageContext = false;
     TMarDirector *const stageDirector = RetailInput::stageDirector();
@@ -414,7 +421,7 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     if (gSavestateMgr && TransferLease::sharedMap() && !gSavestateMgr->sharedStoreReady())
         gSavestateMgr->initSharedStore();
 #endif
-    if (gSavestateMgr) gSavestateMgr->updateDisk();
+    if (gSavestateMgr) {gSavestateMgr->updateDisk();gSavestateMgr->retryManualSave();}
     else StateStorage::update();
     GhostMemory::update();
     TasProject::update();
@@ -446,9 +453,19 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     if (gMenu && gMenu->suppressesBinds()) {
         gBinds.suppressUntilRelease();
     }
+    const unsigned viewerButtons = JUTGamePad::mPadStatus[0].mButton;
+    const bool comparisonExit = GhostComparisonNative::stopShortcut(viewerButtons);
+    if (comparisonExit) {
+        PracticeSession::stripShortcutButtons(JUTGamePad::B | JUTGamePad::START);
+        gBinds.suppressUntilRelease();
+    }
+    const bool comparisonViewing = GhostComparisonNative::displaying();
     if (!stageDirector) {
+        Noclip::reset();
         // Movie skips belong to the movie, even when they resemble a menu bind.
         if (!gBinds.recording() && !seekOwnsInput) {
+            if (gSavestateMgr && !Ghost::observerStatsSuppressed() && RetailInput::movieDirector())
+                gSavestateMgr->updateHook(true);
             if (gBinds.wasPressedPracticeRaw(BIND_PRACTICE_STEP)) PracticeSession::requestStep();
             else if (gBinds.wasPressedPracticeRaw(BIND_PRACTICE_PAUSE)) PracticeSession::requestPauseToggle();
             if (gBinds.wasPressed(BIND_PRACTICE_STOP)) PracticeSession::requestStop();
@@ -456,7 +473,8 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         PracticeSession::prepareGameplaySpeed();
         PracticeSession::beforeDirect(false);
         PracticeSession::seekBeforeDirect();
-        PracticeSession::applyGameplaySpeed();
+        if (GhostWorldRuntime::active() || comparisonViewing) PracticeSession::resetGameplaySpeed();
+        else PracticeSession::applyGameplaySpeed();
         featuresApply();
         Ghost::beforeDirect();
         GhostWorldRuntime::observeFrame();
@@ -464,7 +482,14 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         GhostTrace::directInput(false, false);
         const bool advanced=GhostWorldRuntime::beforeDirect(false,false,0xffffffffu);
         s32 state=0;
-        if(advanced){GhostFludd::beginFrame();state=director->direct();}
+        if (advanced) {
+            auto *pad = gpApplication.mGamePads[0];
+            RetailPadInputSnapshot saved;
+            if (comparisonExit && pad) suppressRetailPad(pad, saved);
+            GhostFludd::beginFrame();
+            state = director->direct();
+            if (comparisonExit && pad) restoreRetailPad(pad, saved);
+        }
         PracticeSession::afterDirect(state, advanced);
         PracticeSession::seekAfterDirect();
         Ghost::update();
@@ -484,13 +509,15 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         stageDirector->mCurState != TMarDirector::STATE_NORMAL &&
         stageDirector->mCurState != TMarDirector::STATE_PAUSE_MENU;
     const bool stepOverridesShortcut = !gBinds.recording() &&
-        !seekOwnsInput && PracticeSession::paused() && gBinds.wasPressedSubsetRaw(BIND_PRACTICE_STEP);
+        !seekOwnsInput && (PracticeSession::paused() || GhostWorldRuntime::viewingPaused() ||
+                           GhostComparisonNative::paused()) &&
+        gBinds.wasPressedSubsetRaw(BIND_PRACTICE_STEP);
     bool menuOwnsRetailPad = menuOpenBeforeDirect ||
         (gMenu && !seekOwnsInput && !tasCinematic && !stepOverridesShortcut && gBinds.wasPressedRaw(BIND_MENU_TOGGLE));
     const bool wheelOpenBeforeDirect = WarpWheel::shown();
-    const bool wheelToggleBeforeDirect = stageDirector->_260 &&
+    const bool wheelToggleBeforeDirect = !comparisonViewing && stageDirector->_260 &&
         stageDirector->mCurState == TMarDirector::STATE_NORMAL && !creationEditing && !stateDiskBusy && !seekOwnsInput &&
-        !sessionResultBeforeDirect && !menuOwnsRetailPad && !stepOverridesShortcut &&
+        !sessionResultBeforeDirect && !menuOwnsRetailPad && !stepOverridesShortcut && !Noclip::active() &&
         !gSettings.getBool(SETTING_DISABLE_WARPS) &&
         gBinds.wasPressed(BIND_WARP_WHEEL);
     const bool wheelOwnsInputBeforeDirect =
@@ -511,9 +538,16 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         gpApplication.mGamePads[0]->mButtons.mFrameInput = 0;
         gpApplication.mGamePads[0]->mButtons.mRapidInput = 0;
     }
-    bool practiceModal = onlineStartHold || creationEditing || sessionBlocksNewInput ||
+    if(gSavestateMgr && !seekOwnsInput && !Ghost::observerStatsSuppressed() && !comparisonExit &&
+       !onlineStartHold && !creationEditing && !sessionBlocksNewInput && !menuOwnsRetailPad &&
+       (!wheelOwnsInputBeforeDirect || WarpWheel::promptPending()))
+        gSavestateMgr->updateHook(false,true);
+    bool practiceModal = comparisonExit || onlineStartHold || creationEditing || sessionBlocksNewInput ||
         menuOwnsRetailPad || wheelOwnsInputBeforeDirect || stateDiskBusy;
     bool practiceStepConsumed = false;
+    const bool noclip = Noclip::beforeDirect(stageDirector,
+        comparisonViewing || creationEditing || stateDiskBusy || seekOwnsInput);
+    practiceModal = practiceModal || noclip;
     if (!practiceModal && !seekOwnsInput) {
         const bool pausePressed = !gBinds.recording() &&
             gBinds.wasPressedPracticeRaw(BIND_PRACTICE_PAUSE);
@@ -527,20 +561,22 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
             }
         } else if (pausePressed) PracticeSession::requestPauseToggle();
         if (gBinds.wasPressed(BIND_FREE_CAMERA)) ReplayCamera::toggle();
-        if (gBinds.wasPressed(BIND_PRACTICE_RECORD)) PracticeSession::requestRecord();
-        if (gBinds.wasPressed(BIND_PRACTICE_REPLAY)) PracticeSession::requestPlayback();
-        if (gBinds.wasPressed(BIND_PRACTICE_STOP)) PracticeSession::requestStop();
-        for (int id = BIND_TAS_BEGINNING; id <= BIND_TAS_REPLAY; ++id) {
-            const BindId bind = static_cast<BindId>(id);
-            if (!gBinds.wasPressed(bind) || !TasProject::dispatchShortcut(bind)) continue;
-            PracticeSession::stripShortcutButtons(gBinds.get(bind));
-            gBinds.suppressUntilRelease();
-            WarpWheel::suppressClassicInstantUntilRelease();
-            if (gMenu) {
-                if (TasProject::promptPending()) gMenu->openTasProject();
-                else gMenu->toast(TasProject::status());
+        if (!comparisonViewing) {
+            if (gBinds.wasPressed(BIND_PRACTICE_RECORD)) PracticeSession::requestRecord();
+            if (gBinds.wasPressed(BIND_PRACTICE_REPLAY)) PracticeSession::requestPlayback();
+            if (gBinds.wasPressed(BIND_PRACTICE_STOP)) PracticeSession::requestStop();
+            for (int id = BIND_TAS_BEGINNING; id <= BIND_TAS_REPLAY; ++id) {
+                const BindId bind = static_cast<BindId>(id);
+                if (!gBinds.wasPressed(bind) || !TasProject::dispatchShortcut(bind)) continue;
+                PracticeSession::stripShortcutButtons(gBinds.get(bind));
+                gBinds.suppressUntilRelease();
+                WarpWheel::suppressClassicInstantUntilRelease();
+                if (gMenu) {
+                    if (TasProject::promptPending()) gMenu->openTasProject();
+                    else gMenu->toast(TasProject::status());
+                }
+                break;
             }
-            break;
         }
     }
     // A shortcut can queue a state operation or open its confirmation now.
@@ -548,17 +584,28 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     menuOwnsRetailPad = menuOwnsRetailPad || (gMenu && gMenu->shown());
     practiceModal = practiceModal || stateDiskBusy || menuOwnsRetailPad;
     SlowdownBind::update(!practiceModal && !seekOwnsInput && !practiceStepConsumed &&
-        !Ghost::observerStatsSuppressed() && !PracticeSession::ownsGameplayInput());
+        (GhostWorldRuntime::active() || comparisonViewing ||
+            (!Ghost::observerStatsSuppressed() && !PracticeSession::ownsGameplayInput())));
     PracticeSession::prepareGameplaySpeed();
-    PracticeSession::beforeDirect(practiceModal);
+    PracticeSession::beforeDirect(practiceModal || comparisonViewing);
     PracticeSession::seekBeforeDirect();
-    PracticeSession::applyGameplaySpeed();
-    const unsigned replayControls = GhostWorldRuntime::controls();
+    // Watch owns its own pacing and keeps the recording's gameplay settings.
+    if (GhostWorldRuntime::active() || comparisonViewing || noclip) PracticeSession::resetGameplaySpeed();
+    else PracticeSession::applyGameplaySpeed();
+    const bool comparisonRetailPause = comparisonViewing &&
+        (stageDirector->mCurState == TMarDirector::STATE_PAUSE_MENU ||
+         viewerButtons == JUTGamePad::START);
+    const bool comparisonHold = comparisonViewing && !comparisonRetailPause && !practiceModal &&
+        stageDirector->mCurState == TMarDirector::STATE_NORMAL && GhostComparisonNative::holdFrame();
     gQFTTimer.beginFrame();
+    GhostWorldRuntime::beginViewerFrame(practiceModal);
     GhostWorldRuntime::observeFrame();
+    if (!practiceModal) GhostWorldRuntime::compactCadence();
+    const unsigned replayControls = GhostWorldRuntime::controls();
     GhostTrace::frame(reinterpret_cast<unsigned *>(MS_TRACE_BUFFER1_PPC + MS_TRACE_BUFFER_BYTES), 1024);
     FinishBreakdown::sample();
-    if (PracticeSession::freezeRequested() || (replayControls & 4u)) gQFTTimer.beginPracticePause();
+    if (noclip || PracticeSession::freezeRequested() || (replayControls & 4u) ||
+        GhostWorldRuntime::viewerWaiting()) gQFTTimer.beginPracticePause();
     SplitStats::beginFrame();
     gQFTTimer.update();
     NativeHudPrecision::capture(PracticeSession::freezeRequested());
@@ -568,12 +615,12 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     // Before direct(): while the wheel is open it takes the pad away from
     // the game. A PB save can hide the prompt behind the Ghosts tab, but its
     // held action still needs storage ACK polling when warps are disabled.
-    if (!onlineStartHold && !creationEditing && !stateDiskBusy && !seekOwnsInput &&
+    if (!comparisonViewing && !noclip && !onlineStartHold && !creationEditing && !stateDiskBusy && !seekOwnsInput &&
         (!sessionResultBeforeDirect || wheelOwnsInputBeforeDirect) &&
         (!gSettings.getBool(SETTING_DISABLE_WARPS) ||
          wheelOpenBeforeDirect || WarpWheel::promptPending()))
         WarpWheel::update(gpApplication.mGamePads[0]);
-    PatternSelector::update(!onlineStartHold && !menuOwnsRetailPad && !creationEditing &&
+    PatternSelector::update(!comparisonViewing && !noclip && !onlineStartHold && !menuOwnsRetailPad && !creationEditing &&
                             !sessionResultBeforeDirect && !stateDiskBusy && !seekOwnsInput);
     PracticeVisuals::update();
     rngControlApply();
@@ -585,9 +632,9 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     // did produce would be a state change we never asked for, so drop it.
     const bool freeze = stageDirector && stageDirector->_260 &&
                         ((stageDirector->mCurState == TMarDirector::STATE_NORMAL &&
-                          (onlineStartHold || menuOwnsRetailPad || WarpWheel::shown() ||
+                          (noclip || onlineStartHold || menuOwnsRetailPad || WarpWheel::shown() ||
                            sessionModalBeforeDirect || PracticeSession::freezeRequested() ||
-                           Ghost::observerPaused() || stateDiskBusy || (replayControls & 1u))) ||
+                           Ghost::observerPaused() || comparisonHold || stateDiskBusy || SavestateManager::manualSaveWaiting() || (replayControls & 1u))) ||
                          (stateDiskBusy && SavestateManager::saveDialogOpen()));
     // A direct SD load may start from a save box. Keep that box from advancing
     // into the next area while its state is read, then return to its exact
@@ -611,20 +658,35 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
     SplitEvents::beginFrame();
     TMarioGamePad *const retailPad = gpApplication.mGamePads[0];
     RetailPadInputSnapshot retailInput;
-    const bool suppressPad = (replayControls & 2u) || menuOwnsRetailPad || stateDiskBusy ||
+    const bool suppressPad = (comparisonViewing && !comparisonRetailPause) || comparisonExit ||
+        noclip || (replayControls & 2u) || menuOwnsRetailPad || stateDiskBusy ||
         wheelOwnsInputBeforeDirect || WarpWheel::shown() || WarpWheel::promptPending() ||
         (PracticeSession::freeCamera() && !PracticeSession::resumingNativePause());
     if (suppressPad && retailPad)
         suppressRetailPad(retailPad, retailInput);
+    // Watch 2 lends retail only the primary recording's intro-skip edge.
+    if (comparisonViewing && !freeze && retailPad && stageDirector && stageDirector->mCurState == TMarDirector::STATE_INTRO_PLAYING &&
+        GhostComparisonNative::skipIntro((unsigned(stageDirector->mAreaID)<<8)|stageDirector->mEpisodeID,stageDirector->unk58))
+        retailPad->mFrameMeaning |= 0x20;
     GhostTrace::directInput(freeze, suppressPad,
         (menuOwnsRetailPad ? MS_HOLD_MENU : 0u) | (stateDiskBusy ? MS_HOLD_DISK : 0u) |
         (WarpWheel::shown() ? MS_HOLD_WHEEL : 0u) |
-        ((sessionModalBeforeDirect || PracticeSession::freezeRequested()) ? MS_HOLD_PRACTICE : 0u) |
+        ((noclip || sessionModalBeforeDirect || PracticeSession::freezeRequested()) ? MS_HOLD_PRACTICE : 0u) |
         (Ghost::observerPaused() ? MS_HOLD_WATCH : 0u) | (onlineStartHold ? MS_HOLD_ONLINE : 0u) |
         ((replayControls & 1u) ? MS_HOLD_REPLAY : 0u), heldDirectorState);
     const bool advanced=GhostWorldRuntime::beforeDirect(freeze,suppressPad,heldDirectorState);
     int state=0;
-    if(advanced){GhostFludd::beginFrame();state=director->direct();}
+    if (advanced) {
+        auto *comparisonMario = comparisonViewing && heldDirectorState == TMarDirector::STATE_NORMAL
+            ? gpMarioOriginal : nullptr;
+        const u16 movementFlag = comparisonMario ? comparisonMario->mPerformFlags & 1u : 0;
+        if (comparisonMario) comparisonMario->mPerformFlags |= 1u;
+        GhostFludd::beginFrame();
+        state = director->direct();
+        if (comparisonMario && comparisonMario == gpMarioOriginal)
+            comparisonMario->mPerformFlags = (comparisonMario->mPerformFlags & ~1u) | movementFlag;
+        GhostWorldRuntime::afterDirect();
+    } else GhostWorldRuntime::drawHeldStage(stageDirector, heldDirectorState);
     if (suppressPad && retailPad)
         restoreRetailPad(retailPad, retailInput);
     if (freeze) {
@@ -646,6 +708,7 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         state = LevelWarp::onDirected(state);
     }
     if (state > TApplication::CONTEXT_DIRECT_MAIN_LOOP) {
+        GhostComparisonNative::departed();
         LoadingTrace::mark(MS_LOAD_COMMIT,(unsigned(gpApplication.mNextScene.mAreaID)<<8)|gpApplication.mNextScene.mEpisodeID);
         ILing::onDeparture();
         FinishBreakdown::onDeparture();
@@ -682,11 +745,11 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
                                   StageLoader::resultOwnsInput();
     GhostStorage::update();
     const auto directorState = stageDirector->mCurState;
-    if (state > TApplication::CONTEXT_DIRECT_MAIN_LOOP || directorState == TMarDirector::STATE_DEATH ||
-        directorState == TMarDirector::STATE_STAGE_EXIT || directorState == TMarDirector::STATE_STAGE_EXIT_2) {
+    // Fade states can still have the current scene in mNextScene. The app
+    // handoff is the first point where retail or a chart redirect is final.
+    if (state > TApplication::CONTEXT_DIRECT_MAIN_LOOP || directorState == TMarDirector::STATE_DEATH) {
         const bool keepCourse = directorState != TMarDirector::STATE_DEATH &&
-            (state <= TApplication::CONTEXT_DIRECT_MAIN_LOOP ||
-             state == TApplication::CONTEXT_DIRECT_STAGE || state == TApplication::CONTEXT_DIRECT_MOVIE);
+            (state == TApplication::CONTEXT_DIRECT_STAGE || state == TApplication::CONTEXT_DIRECT_MOVIE);
         const auto &next = gpApplication.mNextScene;
         GhostRecording::automaticDeparture(keepCourse ? (unsigned(next.mAreaID)<<8)|next.mEpisodeID : ~0u);
     }
@@ -706,13 +769,13 @@ extern "C" s32 onUpdate(JDrama::TDirector* director) {
         !practiceModal && !practiceStepConsumed) {
         gSavestateMgr->updateHook();
     }
-    actionsApply(!onlineStartHold && !seekOwnsInput && !observerFrame && !creationEditing && !sessionOwnsInput && !stateDiskBusy &&
+    actionsApply(!noclip && !onlineStartHold && !seekOwnsInput && !observerFrame && !creationEditing && !sessionOwnsInput && !stateDiskBusy &&
                  !PracticeSession::ownsGameplayInput());
     gCreationExtras.update();
     const bool allowExistingMenuToClose =
         StageLoader::resultOwnsInput() && !StageLoader::modal() &&
         menuOpenBeforeDirect;
-    if (gMenu && !seekOwnsInput && (!tasCinematic || menuOpenBeforeDirect) &&
+    if (gMenu && !noclip && !seekOwnsInput && (!tasCinematic || menuOpenBeforeDirect) &&
         !practiceStepConsumed && (!sessionOwnsInput || allowExistingMenuToClose)) {
         gMenu->updateWithSounds(gpApplication.mGamePads[0]);
     }
@@ -746,6 +809,8 @@ extern "C" void afterDraw() {
 
     if (!stageDirector || !stageDirector->_260) {
         GhostCamera::restore();
+        if (gMenu && gMenu->hasToast() && RetailInput::movieDirector())
+            gMenu->drawMovieToast();
         ReplaySession::draw(gMenu);
         return;
     }
@@ -787,6 +852,7 @@ extern "C" void afterDraw() {
         ILing::draw(gMenu);
         FinishBreakdown::draw(gMenu);
         StageLoader::draw(gMenu);
+        SplitStats::drawStageDelta(gMenu);
         const bool sessionModal = StageLoader::modal();
         if (!sessionModal && (!gMenu || !gMenu->shown()))
             PatternSelector::draw(gMenu);

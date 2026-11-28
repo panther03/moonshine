@@ -34,6 +34,7 @@ public:
         STATE_INTRO_INIT    = 0,
         STATE_INTRO_PLAYING = 1,
         STATE_GAME_STARTING = 2,
+        STATE_INTRO_CLOSING = 3,
         STATE_NORMAL        = 4,
         STATE_PAUSE_MENU    = 5,
         // Mario's miss animation and the fade into the retry/save path.

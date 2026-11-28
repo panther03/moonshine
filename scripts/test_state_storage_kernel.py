@@ -165,6 +165,15 @@ class StateStorageKernelTests(unittest.TestCase):
                                   'info->fsize=testFiles[i].size; info->fattrib=testFiles[i].directory?AM_DIR:0; return FR_OK;')
         fixture = fixture.replace('info->fsize=v->size; return FR_OK;',
                                   'info->fsize=v->size; info->fattrib=v->directory?AM_DIR:0; return FR_OK;')
+        fixture = fixture.replace("typedef unsigned int FSIZE_t;", "typedef unsigned long long FSIZE_t;")
+        fixture = fixture.replace(
+            "static u32 f_size(FIL *f) { return testFiles[f->index].size; }",
+            "static int oversizedIndex = -1;\n"
+            "__declspec(dllexport) void oversized(const char *path) "
+            "{ oversizedIndex = path ? lookup(path) : -1; }\n"
+            "static FSIZE_t f_size(FIL *f) { return (FSIZE_t)testFiles[f->index].size + "
+            "(f->index == oversizedIndex ? 0x100000000ull : 0); }",
+        )
         fixture = getattr(cls, 'fixture_transform', lambda text: text)(fixture)
         source = (ROOT / 'launcher/kernel/SusamuneStateStorage.c').read_text()
         source = source.replace('#include "SusamuneTasStorage.inc"',
@@ -190,7 +199,7 @@ class StateStorageKernelTests(unittest.TestCase):
         cls.lib.add.argtypes = [C.c_char_p, C.c_void_p, C.c_uint]
         cls.lib.file.argtypes = [C.c_char_p, C.POINTER(C.c_uint)]
         cls.lib.requestName.argtypes = [C.c_char_p]
-        cls.lib.openFailure.argtypes = [C.c_char_p]
+        cls.lib.openFailure.argtypes = cls.lib.oversized.argtypes = [C.c_char_p]
         cls.lib.maximumPath.restype = C.c_char_p
         for name in ('mailbox', 'pool', 'staging', 'extra', 'file'):
             getattr(cls.lib, name).restype = C.c_void_p
@@ -199,6 +208,7 @@ class StateStorageKernelTests(unittest.TestCase):
 
     def setUp(self):
         self.lib.reset()
+        self.lib.oversized(None)
         self.buffers = []
 
     def test_project_component_paths_fit_both_volume_prefixes_with_wide_ids(self):
@@ -526,6 +536,19 @@ class StateStorageKernelTests(unittest.TestCase):
                 self.command(IMPORT, 1, 0x200000, h.packedSize, crc)
                 self.assertEqual(self.finish(), expected)
                 self.assertEqual(C.string_at(self.lib.pool(), 0x200000), b'Z' * 0x200000)
+
+    def test_catalog_and_operations_reject_exfat_sizes_that_do_not_match(self):
+        archive, _, _ = self.export()
+        header = Header.from_buffer_copy(archive)
+        self.lib.oversized(b"/Moonshine data/states/state_00000001.mss")
+        self.command(CATALOG)
+        self.assertEqual(self.finish(), OK)
+        self.assertEqual(C.c_uint.from_address(self.lib.mailbox() + 192).value, 0)
+        self.command(IMPORT, 1, 0, header.packedSize, header.headerCrc)
+        self.assertEqual(self.finish(), BAD)
+        self.command(DELETE, 1, crc=header.headerCrc)
+        self.assertEqual(self.finish(), BAD)
+        self.assertEqual(self.file(), archive)
 
     def test_capacity_rejects_before_any_staging_write(self):
         for offset, size in ((EXPANDED + 32, 10), (EXPANDED, STAGING + 1), (0, EXPANDED + 1), (0, 0)):

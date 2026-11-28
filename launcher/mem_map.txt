@@ -27,8 +27,8 @@ MEM2
 0x91C1F000-0x91CFF000=ghost input playback bank
 0x91CFF000-0x91E3D000=complete ghost file transfer mailbox
 0x91E3D000-0x91E3F000=SD state/TAS request/response/catalog/metadata mailbox (protocol 7)
-0x91E3F000-0x91EDE000=Susamune mod_<region>.bin immutable staging (reused by PatchGame after reset)
-0x91EDE000-0x91F00000=Susamune ghost model asset vault (published after the mod copy)
+0x91E3F000-0x91EDE920=Susamune mod_<region>.bin immutable staging (reused by PatchGame after reset)
+0x91EDE920-0x91F00000=Susamune ghost model asset vault (published after the mod copy)
 0x91F00000-0x92300000=launcher theme MP3 staging (boot only, overlays snapshot)
 0x91F00000-0x92EF0000=Moonshine full primary packed-state bank (three slots share 17.9375 MiB with extra bank)
 0x92EA2000-0x92EF0000=legacy codec location; current state metadata admission requires the relocated layout

@@ -132,7 +132,7 @@ API unsigned int get(unsigned int key) {
         success = save[save.index(failure) + len(failure):]
         call = "rebaseMissionStopwatch(h->save_time);"
         self.assertEqual(save.count(call), 5)
-        checkpoint_failure = function_source(SOURCE, "if (!traceCheckpoint.capture(sCandidate.trace, stopRecordingIfBankBusy))")
+        checkpoint_failure = function_source(SOURCE, "if (!traceCheckpoint.capture(sCandidate.trace, allowMissingGhostCheckpoint))")
         self.assertEqual(checkpoint_failure.count(call), 1)
         self.assertLess(checkpoint_failure.index(call), checkpoint_failure.index("unmuteAudioDma(dma);"))
         self.assertLess(checkpoint_failure.index(call), checkpoint_failure.index("OSRestoreInterrupts(ints);"))

@@ -19,8 +19,14 @@ class QftTasBadgeTests(unittest.TestCase):
             raise unittest.SkipTest("Bundled Windows compiler required")
         source = (ROOT / "src/qft_display.cpp").read_text(encoding="utf-8")
         methods = "\n".join(function(source, name) for name in (
-            "clampi", "QftDisplay::beginOverlayFrame", "QftDisplay::draw",
-            "QftDisplay::hasAnchor", "QftDisplay::adjacentStyle"))
+            "clampi", "QftDisplay::beginOverlayFrame", "QftDisplay::draw", "QftDisplay::drawHud",
+            "QftDisplay::lastHiddenDigit", "QftDisplay::hasAnchor", "QftDisplay::adjacentStyle"))
+        creation = (ROOT / "src/creation.cpp").read_text(encoding="utf-8")
+        draw_box = function(creation, "drawTextBox")
+        after_box = creation[creation.index(draw_box) + len(draw_box):]
+        methods += "\n".join([function(creation, "glyphBytes"), function(creation, "splitTextWidth"),
+                             "namespace Creation {", function(creation, "textWidth"), draw_box,
+                             function(after_box, "drawTextBox"), "}"])
         cls.temp = tempfile.TemporaryDirectory(prefix="moonshine-tas-badge-")
         cls.addClassCleanup(cls.temp.cleanup)
         work = Path(cls.temp.name)
@@ -33,22 +39,38 @@ class QftTasBadgeTests(unittest.TestCase):
 #include "susamune/qft_display.hxx"
 #undef private
 extern "C" void *memset(void*d,int v,unsigned long long n){u8*p=(u8*)d;while(n--)*p++=(u8)v;return d;}
+extern "C" void *memcpy(void*d,const void*s,unsigned long long n){u8*out=(u8*)d;const u8*in=(const u8*)s;while(n--)*out++=*in++;return d;}
 char *strncpy(char*d,const char*s,unsigned long long n){char*out=d;while(n&&*s){*d++=*s++;n--;}while(n--)*d++=0;return out;}
 int strcmp(const char*a,const char*b){while(*a&&*a==*b){a++;b++;}return (u8)*a-(u8)*b;}
 namespace JUtility {struct TColor {u8 r,g,b,a;TColor(u8 r,u8 g,u8 b,u8 a):r(r),g(g),b(b),a(a){}};}
 struct Menu {
- int boxes=0,labels=0,timers=0;
+ int boxes=0,labels=0,timers=0,backgroundWidth=0,paintSlots=0,firstSlot=0;
  int bx=0,by=0,bw=0,bh=0,ba=0,tx=0,ty=0,tw=0,th=0,ta=0;
- void fillBox(int x,int y,int w,int h,JUtility::TColor c){boxes++;bx=x;by=y;bw=w;bh=h;ba=c.a;}
+ char painted[20]{};
+ static int textWidth(const char*t,int size){int n=0;while(*t++)n++;return n*(size/2);}
+ void fillBox(int x,int y,int w,int h,JUtility::TColor c){
+  if(c.r==0){backgroundWidth=w;return;}
+  boxes++;bx=x;by=y;bw=w;bh=h;ba=c.a;
+ }
  void drawText(const char*t,int x,int y,int w,int h,JUtility::TColor c){labels++;tx=x;ty=y;tw=w;th=h;ta=c.a;}
 };
+using Color=JUtility::TColor;
 namespace Creation {
- int textWidth(const char*t,int size){int n=0;while(*t++)n++;return n*(size/2);}
- void drawTextBox(Menu*m,const CreationStyle&,const u8(*)[3],u16,const char*,bool,u16){m->timers++;}
+ void drawTextLine(Menu*m,const CreationStyle&,const u8(*)[3],u16 slots,const char*text,
+                   int,int,int,u16 first,bool,u16,u8){
+  ++m->timers;m->paintSlots=slots;m->firstSlot=first;strncpy(m->painted,text,sizeof(m->painted));
+ }
 }
 namespace PracticeSession {bool enabled;bool assisted(){return enabled;}}
-struct QftTimer {bool assisted;bool practiceAssisted(){return assisted;}} gQFTTimer;
-static bool sAnchorDrawn;static int sAnchorWidth;static char sAnchorText[20];
+static QftDisplay display;
+QftDisplay &gQftDisplay=display;
+struct QftTimer {
+ bool assisted;const char*value;
+ bool practiceAssisted(){return assisted;}
+ void draw(Menu*menu){gQftDisplay.draw(menu,value);}
+} gQFTTimer;
+struct Settings {bool shortTime;bool twoDecimalTimers() const {return shortTime;}} gSettings;
+static bool sAnchorDrawn,sShortHudTime;static int sAnchorWidth;static char sAnchorText[20];
 '''
         fixture = r'''
 extern "C" __declspec(dllexport) void run(int x,int y,int scale,int padding,int alpha,int assisted,int timerAssisted,int*out){
@@ -61,6 +83,18 @@ extern "C" __declspec(dllexport) void run(int x,int y,int scale,int padding,int 
  int values[]={menu.boxes,menu.labels,menu.timers,menu.bx,menu.by,menu.bw,menu.bh,
   menu.ba,menu.tx,menu.ty,menu.tw,menu.th,menu.ta,sAnchorWidth,adjacent,delta.x,delta.scale};
  for(unsigned i=0;i<sizeof(values)/sizeof(*values);i++)out[i]=values[i];
+}
+extern "C" __declspec(dllexport) void precision(int shortTime,int split,const char*input,int*out,char*text){
+ memset(&display,0,sizeof(display));display.mStyle={16,416,100,255,0,0,0,128,100,2};
+ PracticeSession::enabled=true;gQFTTimer.assisted=false;gQFTTimer.value=input;
+ gSettings.shortTime=shortTime;Menu menu;CreationStyle delta;
+ display.beginOverlayFrame();display.drawHud(&menu,split?input:nullptr);
+ const bool adjacent=display.adjacentStyle(input,"+1.234",&delta);
+ strncpy(text,menu.painted,20);
+ int values[]={menu.backgroundWidth,menu.paintSlots,menu.firstSlot,menu.tx,
+  adjacent?delta.x:0,display.hasAnchor(input), QftDisplay::lastHiddenDigit(input)==nullptr,
+  Creation::textWidth("12:34.567",20)};
+ for(unsigned i=0;i<sizeof(values)/sizeof(*values);++i)out[i]=values[i];
 }
 extern "C" __declspec(dllexport) int resetAnchor(){
  QftDisplay display;memset(&display,0,sizeof(display));display.mStyle={16,416,100,255,0,0,0,128,100,2};
@@ -83,6 +117,7 @@ extern "C" __declspec(dllexport) int resetAnchor(){
         cls.lib = C.CDLL(str(dll))
         cls.addClassCleanup(lambda: C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
         cls.lib.run.argtypes = [C.c_int] * 7 + [C.POINTER(C.c_int)]
+        cls.lib.precision.argtypes = [C.c_int, C.c_int, C.c_char_p, C.POINTER(C.c_int), C.c_void_p]
 
     def draw(self, x=16, y=416, scale=100, padding=2, alpha=255, assisted=1, timer_assisted=0):
         out = (C.c_int * 17)()
@@ -133,6 +168,32 @@ extern "C" __declspec(dllexport) int resetAnchor(){
 
     def test_anchor_only_applies_to_matching_timer_text_in_current_frame(self):
         self.assertEqual(self.lib.resetAnchor(), 0)
+
+    def precision(self, short, split, value):
+        metrics = (C.c_int * 8)()
+        painted = C.create_string_buffer(20)
+        self.lib.precision(short, split, value, metrics, painted)
+        return painted.value, list(metrics)
+
+    def test_two_decimals_truncates_timer_and_split_anchor(self):
+        for split in (0, 1):
+            for value in (b"0:00.009", b"9:59.999", b"12:34.567", b"100:00.001"):
+                with self.subTest(split=split, value=value):
+                    short, metrics = self.precision(1, split, value)
+                    full, old = self.precision(0, split, value)
+                    self.assertEqual(short, value[:-1])
+                    self.assertEqual(full, value)
+                    self.assertEqual(metrics[0], old[0] - 10)
+                    self.assertEqual(metrics[1], old[1] - 1)
+                    self.assertEqual(metrics[2], old[2])
+                    self.assertEqual(metrics[3], old[3] - 10)
+                    self.assertEqual(metrics[4], old[4] - 10)
+                    self.assertEqual(metrics[5:], [1, 1, 90])
+
+    def test_unrelated_text_and_already_short_time_are_not_trimmed(self):
+        for value in (b"", b"TAS", b"0:01.02", b"0:01.999x", b"0:01.x99"):
+            with self.subTest(value=value):
+                self.assertEqual(self.precision(1, 0, value), self.precision(0, 0, value))
 
 
 if __name__ == "__main__":

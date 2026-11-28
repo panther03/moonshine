@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import struct
 import zlib
 from pathlib import Path
@@ -70,6 +71,65 @@ def decode_yaz0(source: bytes) -> bytes:
         mask >>= 1
     if len(output) != output_size:
         raise ValueError("Yaz0 output overrun")
+    return bytes(output)
+
+
+def encode_yaz0(raw: bytes | bytearray) -> bytes:
+    raw = bytes(raw)
+    size = len(raw)
+    positions = defaultdict(list)
+    matches = []
+    for offset in range(size):
+        prefix = raw[offset:offset + 3]
+        maximum = min(273, size - offset)
+        longest, distance = 0, 0
+        if maximum >= 3:
+            for previous in reversed(positions[prefix]):
+                if offset - previous > 4096:
+                    break
+                length = 3
+                while length < maximum and raw[previous + length] == raw[offset + length]:
+                    length += 1
+                if length > longest:
+                    longest, distance = length, offset - previous - 1
+                if longest == maximum:
+                    break
+            positions[prefix].append(offset)
+        matches.append((longest, distance))
+
+    # Each group of eight tokens costs one flag byte. Choose token lengths
+    # globally so a long local match cannot increase the final stream size.
+    costs = [[0] * 8 for _ in range(size + 1)]
+    choices = [[1] * 8 for _ in raw]
+    for offset in range(size - 1, -1, -1):
+        longest, _ = matches[offset]
+        for slot in range(8):
+            next_slot = (slot + 1) % 8
+            cost = 1 + costs[offset + 1][next_slot]
+            for length in range(3, longest + 1):
+                candidate = (2 if length < 18 else 3) + costs[offset + length][next_slot]
+                if candidate < cost:
+                    cost, choices[offset][slot] = candidate, length
+            costs[offset][slot] = cost + (slot == 0)
+
+    output = bytearray(b"Yaz0" + struct.pack(">I", size) + bytes(8))
+    offset = slot = 0
+    while offset < size:
+        if slot == 0:
+            flags = len(output)
+            output.append(0)
+        length = choices[offset][slot]
+        if length == 1:
+            output[flags] |= 0x80 >> slot
+            output.append(raw[offset])
+        else:
+            _, distance = matches[offset]
+            if length < 18:
+                output.extend(((length - 2) << 4 | distance >> 8, distance & 255))
+            else:
+                output.extend((distance >> 8, distance & 255, length - 18))
+        offset += length
+        slot = (slot + 1) % 8
     return bytes(output)
 
 

@@ -1,5 +1,6 @@
 #include "susamune/ghost_provenance.h"
 #include "susamune/ghost_trace_flat.hxx"
+#include "susamune/ghost_trace_share_file.h"
 namespace GhostTraceFlat {
 namespace {
 namespace L=GhostTraceLogical;namespace M=GhostTraceBranchIo;namespace I=GhostTraceIo;namespace E=GhostTraceExportIo;namespace P=GhostTraceStream;
@@ -7,6 +8,10 @@ Task*running;
 bool same(I::File a,I::File b){return a.nonce==b.nonce&&a.run==b.run&&a.region==b.region;}
 void fail(Task&t,Error error,unsigned detail=0){if(!t.error){t.error=error;t.detail=detail;}t.canceled=true;t.phase=CLEANUP;}
 bool write(Task&t,unsigned bytes,unsigned next){if(!E::append(*t.output,bytes)){fail(t,OUTPUT,t.output->error);return false;}t.nextPhase=next;t.phase=WRITE_WAIT;return true;}
+bool requestCopy(Task&t,unsigned offset) {
+    const unsigned bytes=t.cursor.fileEnd-offset;
+    return I::read(*t.transport,t.channel,offset,bytes>MS_TRACE_READ_MAX_BYTES?MS_TRACE_READ_MAX_BYTES:bytes);
+}
 bool sourceHeader(Task&t,GhostArena::View bytes){
     if(!bytes.data||bytes.bytes!=64)return false;const auto*h=static_cast<const unsigned char*>(bytes.data);const auto&e=t.expected;
     if(MsTraceGet(h)!=MS_TRACE_MAGIC||MsTraceGet(h+4)!=e.version||MsTraceGet(h+8)!=64||MsTraceGet(h+12)!=e.game||
@@ -20,9 +25,13 @@ bool sourceFooter(Task&t,GhostArena::View bytes){
         MsTraceGet(p+12)==t.expected.bytes-32&&MsTraceGet(p+16)==t.expected.capabilities&&MsTraceHash(2166136261u,p,32)==t.expected.footerHash;
 }
 bool closeSource(Task&t){I::close(*t.transport,t.channel);return I::status(*t.transport,t.channel).phase==I::CLOSED;}
+bool releaseChunk(Task &t) {
+    if(t.chunkTicket&&!L::releaseChunk(*t.logical,t.chunkTicket))return false;
+    t.chunkTicket=0;t.encoded={};return true;
+}
 void cleanup(Task&t){
     M::poll(*t.maps);I::poll(*t.transport,t.channel);L::poll(*t.logical,1);E::poll(*t.output);
-    if(!L::close(*t.logical)||!closeSource(t)||!E::close(*t.output))return;
+    if(!releaseChunk(t)||!L::close(*t.logical)||!closeSource(t)||!E::close(*t.output))return;
     if(t.pinMayExist){if(t.maps->phase!=M::IDLE&&!M::cancel(*t.maps))return;
         if(!M::pin(*t.maps,t.pin,true))return;t.unpinIssued=1;t.phase=UNPIN;return;}
     running=nullptr;t.phase=t.published?DONE:FAILED;
@@ -44,11 +53,21 @@ Phase poll(Task&t,unsigned budget){
         M::poll(*t.maps);I::poll(*t.transport,t.channel);E::poll(*t.output);
         if(t.phase!=UNPIN&&t.output->phase==E::FAILED){fail(t,OUTPUT,t.output->error);break;}
         if(t.phase!=UNPIN&&t.transport->channels[t.channel].error){fail(t,SOURCE,t.transport->channels[t.channel].error);break;}
-        if(t.phase!=UNPIN&&L::poll(*t.logical,1)==L::FAILED){fail(t,SOURCE,L::status(*t.logical).error);break;}
+        if(t.phase!=UNPIN&&L::poll(*t.logical,t.phase==NEXT_CHUNK?4:1)==L::FAILED){fail(t,SOURCE,L::status(*t.logical).error);break;}
         if(t.phase==RESOLVE){
             if(t.logical->phase==L::RESOLVING)break;
             if(!t.logical->plan.count){fail(t,SOURCE);break;}
             const auto&leaf=t.logical->plan.segments[0];if(!leaf.identity.chunks){fail(t,SOURCE);break;}
+            unsigned total=96;
+            for(unsigned i=0;i<t.logical->plan.count;++i) {
+                const auto &segment=t.logical->plan.segments[i];
+                const unsigned bytes=segment.cut.chunk?segment.cut.fileEnd-64:segment.identity.bytes-96;
+                if(bytes>MS_TRACE_FILE_LIMIT-total){fail(t,OUTPUT,MS_TRACE_LIMIT);break;}
+                total+=bytes;
+            }
+            if(t.error)break;
+            t.totalBytes=total;
+            if(t.workspaceBytes)L::retainEncoded(*t.logical,t.workspaceBytes);
             t.pin={};t.pin.nonce=t.pin.parent.nonce=leaf.file.nonce;t.pin.run=t.pin.parent.run=leaf.file.run;
             t.pin.game=leaf.identity.game;t.pin.capabilities=leaf.identity.capabilities;t.pin.parent.generation=t.pin.parent.frame=1;
             t.pin.parent.chunk=leaf.identity.chunks;t.pin.fence.fileBytes=leaf.identity.bytes-32;t.pin.fence.headerHash=leaf.identity.headerHash;
@@ -81,10 +100,14 @@ Phase poll(Task&t,unsigned budget){
             GhostArena::View view;P::Cursor cursor;unsigned ticket=0;const auto result=L::nextChunk(*t.logical,view,cursor,ticket);
             if(result==L::WAIT)break;if(result==L::END){t.phase=FOOTER;continue;}if(result!=L::EVENT){fail(t,SOURCE);break;}
             t.cursor=cursor;t.expected=t.logical->plan.segments[t.logical->index].identity;t.runFlags|=L::runFlags(*t.logical);
-            if(!L::releaseChunk(*t.logical,ticket)){fail(t,OWNERSHIP);break;}
+            t.chunkTicket=ticket;t.encoded=L::encodedChunk(*t.logical,ticket);
             t.copyAt=cursor.fileOffset;t.copyHash=2166136261u;
-            if(!same(t.copyFile,cursor.file)){I::close(*t.transport,t.channel);t.copyVerified=0;}
-            t.phase=OPEN_SOURCE;
+            if(t.encoded.data)t.phase=COPY_REQUEST;
+            else {
+                if(!releaseChunk(t)){fail(t,OWNERSHIP);break;}
+                if(!same(t.copyFile,cursor.file)){I::close(*t.transport,t.channel);t.copyVerified=0;}
+                t.phase=OPEN_SOURCE;
+            }
         }
         if(t.phase==OPEN_SOURCE){
             const auto state=I::status(*t.transport,t.channel);
@@ -105,25 +128,49 @@ Phase poll(Task&t,unsigned budget){
             I::consume(*t.transport,t.channel);t.copyVerified=1;t.phase=COPY_REQUEST;
         }
         if(t.phase==COPY_REQUEST){
-            if(t.copyAt==t.cursor.fileEnd){if(t.copyHash!=t.cursor.encodedHash){fail(t,SOURCE_CHANGED);break;}t.phase=NEXT_CHUNK;continue;}
-            unsigned n=t.cursor.fileEnd-t.copyAt;if(n>MS_TRACE_READ_MAX_BYTES)n=MS_TRACE_READ_MAX_BYTES;
-            if(!I::read(*t.transport,t.channel,t.copyAt,n)){fail(t,SOURCE);break;}t.phase=COPY_DATA;break;
+            if(t.copyAt==t.cursor.fileEnd){
+                if(t.copyHash!=t.cursor.encodedHash){fail(t,SOURCE_CHANGED);break;}
+                if(!releaseChunk(t)){fail(t,OWNERSHIP);break;}
+                t.phase=NEXT_CHUNK;continue;
+            }
+            t.phase=COPY_DATA;
+            if(!t.encoded.data){if(!requestCopy(t,t.copyAt))fail(t,SOURCE);break;}
         }
         if(t.phase==COPY_DATA){
-            if(I::status(*t.transport,t.channel).phase!=I::READY)break;const auto source=I::view(*t.transport,t.channel);auto out=E::buffer(*t.output);
-            if(!source.data||!source.bytes||!out.data||source.bytes>out.bytes){fail(t,OWNERSHIP);break;}
+            const bool cached=t.encoded.data!=nullptr;
+            if(!cached&&I::status(*t.transport,t.channel).phase!=I::READY)break;
+            const unsigned left=t.cursor.fileEnd-t.copyAt;
+            const unsigned limit = cached && !(t.destination & MS_TRACE_EXPORT_UPLOAD)
+                ? MS_TRACE_EXPORT_MAX_WRITE : MS_TRACE_READ_MAX_BYTES;
+            const unsigned bytes=left>limit?limit:left;
+            const GhostArena::View source=cached
+                ? GhostArena::View{static_cast<const unsigned char*>(t.encoded.data)+t.copyAt-t.cursor.fileOffset,bytes}
+                : I::view(*t.transport,t.channel);
+            auto out=E::buffer(*t.output);
+            if(!source.data||!source.bytes||!out.data||source.bytes>out.bytes||source.bytes>left){fail(t,OWNERSHIP);break;}
             t.copyHash=MsTraceHash(t.copyHash,source.data,source.bytes);__builtin_memcpy(out.data,source.data,source.bytes);
             if(t.copyAt==t.cursor.fileOffset){
                 if(source.bytes<32||MsTraceGet(static_cast<const unsigned char*>(source.data))!=t.cursor.file.run||
                    MsTraceGet(static_cast<const unsigned char*>(source.data)+4)!=t.cursor.chunk||t.chunks==~0u){fail(t,SOURCE_CHANGED);break;}
                 MsTracePut(static_cast<unsigned char*>(out.data),t.target.run);MsTracePut(static_cast<unsigned char*>(out.data)+4,++t.chunks);
             }
-            t.pendingCopy=source.bytes;I::consume(*t.transport,t.channel);write(t,t.pendingCopy,COPY_REQUEST);break;
+            t.pendingCopy=source.bytes;
+            if(!cached&&!I::consume(*t.transport,t.channel)){fail(t,OWNERSHIP);break;}
+            // The two mailboxes own separate buffers; ARM still serializes all FAT I/O.
+            const unsigned next=t.copyAt+t.pendingCopy;
+            if(write(t,t.pendingCopy,COPY_REQUEST)&&!cached&&next<t.cursor.fileEnd&&requestCopy(t,next))
+                t.nextPhase=COPY_DATA;
+            break;
         }
         if(t.phase==FOOTER){
             auto out=E::buffer(*t.output);if(!out.data){fail(t,OWNERSHIP);break;}
             auto*p=static_cast<unsigned char*>(out.data);__builtin_memset(p,0,32);MsTracePut(p,0x444f4e45u);MsTracePut(p+4,t.target.run);
-            MsTracePut(p+8,t.chunks);MsTracePut(p+12,t.output->bytes);MsTracePut(p+16,MsTraceGet(t.header+28));write(t,32,CLOSE_INPUT);break;
+            MsTracePut(p+8,t.chunks);MsTracePut(p+12,t.output->bytes);MsTracePut(p+16,MsTraceGet(t.header+28));
+            if(t.destination&MS_TRACE_EXPORT_NAMED){
+                MsTracePut(p+20,MS_TRACE_SHARE_TIMING_TAG);
+                MsTracePut(p+24,MsTraceGet(t.exportName+20));
+            }
+            write(t,32,CLOSE_INPUT);break;
         }
         if(t.phase==CLOSE_INPUT){
             if(!L::close(*t.logical)||!closeSource(t))break;auto out=E::buffer(*t.output);if(!out.data){fail(t,OWNERSHIP);break;}

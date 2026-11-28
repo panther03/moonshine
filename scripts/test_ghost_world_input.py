@@ -48,6 +48,7 @@ API int inputHistory(unsigned controls,unsigned flags,int timer,int disabled,int
 }
 API void inputSetupExpected(unsigned flags,int timer,int disabled){event.input.pad.flags=flags;event.input.pad.stickTimer=timer;event.input.pad.disabledFrames=disabled;}
 API int inputRestore(){return I::restore(borrow);}
+API int inputFinishPracticeHold(){return I::finishPracticeHold(borrow);}
 API void inputGuard(unsigned mode){guardMode=mode;}
 API void inputOwner(unsigned gen,unsigned tok){generation=gen;token=tok;}
 API int inputActive(){return borrow.active;}
@@ -150,6 +151,20 @@ class InputTests(unittest.TestCase):
   self.sample(flags=1);self.lib.inputSetupExpected(2,10,30);self.plan();self.lib.inputMode(0x42,9,29);self.borrow()
   self.assertEqual(self.lib.inputHistory(1,2,10,30,0),0)
   self.assertEqual((self.lib.inputObserved(0),self.lib.inputObserved(1),self.lib.inputObserved(2)),(2,10,30));self.guards()
+ def test_post_direct_practice_hold_restores_only_the_validated_mode(self):
+  self.sample(flags=1);self.lib.inputSetupExpected(2,51,0);self.plan();self.borrow()
+  self.lib.inputMode(2,51,0);self.assertEqual(self.lib.inputApply(1),0)
+  self.lib.inputMode(2,48,0);before=self.memory()
+  self.assertEqual(self.lib.inputFinishPracticeHold(),0)
+  expected=bytearray(before[0]);struct.pack_into('<h',expected,32+0xe4,51)
+  self.assertEqual(self.memory(),[bytes(expected),*before[1:]])
+  self.assertEqual(self.lib.inputRestore(),0);self.guards()
+ def test_post_direct_hold_cannot_overwrite_an_unvalidated_or_unfrozen_mode(self):
+  self.sample(flags=1);self.lib.inputSetupExpected(2,51,0);self.plan();self.borrow()
+  self.lib.inputMode(2,48,0);self.assertEqual(self.lib.inputApply(1),9);before=self.memory()
+  self.assertEqual(self.lib.inputFinishPracticeHold(),11);self.assertEqual(self.memory(),before)
+  self.lib.inputReset();self.apply_boundary();self.lib.inputMode(2,48,0);before=self.memory()
+  self.assertEqual(self.lib.inputFinishPracticeHold(),11);self.assertEqual(self.memory(),before)
  def test_exact_native_menu_mode_is_not_overwritten_by_pause_history(self):
   self.sample(flags=3);self.lib.inputSetupExpected(0x42,0,0);self.plan();self.lib.inputMode(0x42,0,0);self.borrow()
   self.assertEqual(self.lib.inputHistory(3,2,0,0,1),0)
@@ -161,8 +176,12 @@ class InputTests(unittest.TestCase):
   self.assertEqual((self.lib.inputObserved(0),self.lib.inputObserved(1),self.lib.inputObserved(2)),(0x42,7,30));self.guards()
  def test_menu_history_does_not_hide_unexplained_mode_bits(self):
   self.sample(flags=3);self.lib.inputSetupExpected(0x42,0,0);self.plan();self.lib.inputMode(0x82,0,0);self.borrow()
+  before=self.memory()
   self.assertEqual(self.lib.inputHistory(3,2,0,0,1),9)
-  self.assertEqual(self.lib.inputObserved(0),2);self.guards()
+  self.assertEqual(self.lib.inputObserved(0),2)
+  self.assertEqual(self.memory(),before)
+  self.assertEqual(self.lib.inputRestore(),0)
+  self.assertEqual(self.memory(),before);self.guards()
  def test_practice_injection_replays_only_matching_pre_read_latch(self):
   self.sample();self.lib.inputSetupExpected(2,0,0);self.plan();self.lib.inputMode(0x42,0,0);self.borrow()
   before=self.memory();self.assertEqual(self.lib.inputHistory(0,2,0,0,0),9);self.assertEqual(self.memory(),before)

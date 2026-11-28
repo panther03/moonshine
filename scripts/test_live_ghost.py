@@ -41,8 +41,14 @@ bool observerStatsSuppressed(){return watch;}
 bool visualState(VisualState*out){out->x=-1;return true;}
 bool secondaryVisualState(VisualState*out){out->x=-2;return true;}
 }
+namespace ReplaySession {bool blocksResults(){return false;}}
+namespace GhostComparisonNative {
+bool displaying(){return false;}
+bool visual(unsigned,Ghost::VisualState&){return false;}
+}
+namespace GhostVisualProvider {bool active(){return false;}}
 #include "susamune/live_group_rules.hxx"
-namespace LiveRace {LiveGroupRules::State group;bool grouped;const LiveGroupRules::State *groupState(){return grouped?&group:nullptr;}}
+namespace LiveRace {LiveGroupRules::State group;bool grouped;const LiveGroupRules::State *groupState(){return grouped?&group:nullptr;}int opponentModel(){return -1;}}
 alignas(32) unsigned char testLiveStorage[2048];
 #define SUSAMUNE_LIVE_GHOSTS_PPC_BASE ((__UINTPTR_TYPE__)testLiveStorage)
 #define SUSAMUNE_LIVE_GHOSTS_SIZE 2048

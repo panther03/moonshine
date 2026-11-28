@@ -22,6 +22,8 @@
 #define SUSAMUNE_GHOST_SHADOW_BMD_CRC32     0xEE0F8339u
 #define SUSAMUNE_GHOST_SHADOW_BTK_CRC32     0x02AE7876u
 #define SUSAMUNE_GHOST_SHADOW_PAYLOAD_CRC32 0xFC04D868u
+#define SUSAMUNE_GHOST_PACKED_SHADOW_MAGIC 0x5347535Au  // 'SGSZ'
+#define SUSAMUNE_GHOST_SHADOW_RAW_BYTES (SUSAMUNE_GHOST_SHADOW_BMD_SIZE + SUSAMUNE_GHOST_SHADOW_BTK_SIZE)
 
 #define SUSAMUNE_GHOST_PIANTA_ASSET_MAGIC       0x5347504Du  // 'SGPM'
 #define SUSAMUNE_GHOST_PIANTA_ASSET_BUFFER_SIZE 0x12000u
@@ -77,6 +79,23 @@ struct SusamuneGhostShadowAsset {
     unsigned char payload[SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE -
                           SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE];
 };
+
+struct SusamuneGhostPackedShadowHeader {
+    unsigned int magic;
+    unsigned int version;
+    unsigned int packedBytes;
+    unsigned int rawBytes;
+    unsigned int rawChecksum;
+    unsigned int reserved[3];
+};
+
+struct SusamuneGhostPackedShadowAsset {
+    struct SusamuneGhostPackedShadowHeader header;
+    unsigned char payload[SUSAMUNE_GHOST_SHADOW_PACKED_MASTER_SIZE - SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE];
+};
+typedef char SusamuneGhostPackedShadowFits[
+    sizeof(struct SusamuneGhostPackedShadowHeader) == SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE &&
+    sizeof(struct SusamuneGhostPackedShadowAsset) == SUSAMUNE_GHOST_SHADOW_PACKED_MASTER_SIZE ? 1 : -1];
 
 struct SusamuneGhostPiantaAsset {
     unsigned int magic;
@@ -175,10 +194,10 @@ typedef char SusamuneGhostCatalogFollowsShadowStaging[
                 SUSAMUNE_GHOST_CATALOG_CACHE_OFFSET
         ? 1 : -1];
 typedef char SusamuneGhostModelAssetsFitVault[
-    sizeof(struct SusamuneGhostShadowAsset) ==
-                SUSAMUNE_GHOST_SHADOW_MASTER_SIZE &&
-            sizeof(struct SusamuneGhostPiantaAsset) ==
-                SUSAMUNE_GHOST_PIANTA_MASTER_SIZE
+    SUSAMUNE_GHOST_SHADOW_ASSET_SIZE == SUSAMUNE_GHOST_SHADOW_MASTER_SIZE &&
+            SUSAMUNE_GHOST_PIANTA_ASSET_SIZE == SUSAMUNE_GHOST_PIANTA_MASTER_SIZE &&
+            SUSAMUNE_GHOST_SHADOW_ASSET_SIZE <= SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE &&
+            SUSAMUNE_GHOST_PIANTA_ASSET_SIZE <= SUSAMUNE_GHOST_PIANTA_ASSET_BUFFER_SIZE
         ? 1 : -1];
 
 #endif

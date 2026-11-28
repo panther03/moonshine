@@ -12,6 +12,7 @@
 #include "susamune/input_display.hxx"
 #include "susamune/metadata_display.hxx"
 #include "susamune/qft_display.hxx"
+#include "susamune/records_persistence.hxx"
 
 namespace {
 constexpr u32 kSaveTimeoutFrames = 300;
@@ -32,6 +33,7 @@ bool Settings::finishInit() {
     SusamuneCfg *cfg = EmulatorPersistence::lock();
     adopt(cfg);
     EmulatorPersistence::unlock();
+    RecordsPersistence::onPersistenceReady();
 
     if (EmulatorPersistence::needsInitialSave()) save();
     return true;
@@ -82,9 +84,7 @@ SettingsSaveState Settings::pollSave() {
     switch (EmulatorPersistence::poll(mSaveSeq, &error)) {
     case EmulatorPersistence::SAVE_OK:
         mSaveState = SETTINGS_SAVE_OK;
-        if (mDirty || gBinds.dirty() || gInputDisplay.dirty() ||
-            gMetadataDisplay.dirty() || gQftDisplay.dirty() ||
-            gCreationExtras.dirty() || MarioColors::dirty() || FluddColors::dirty() || FinishBreakdown::dirty()) {
+        if (hasPendingChanges()) {
             save();
         }
         break;

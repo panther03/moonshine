@@ -162,7 +162,7 @@ In **Open TAS**, highlight a name and press **Start** to rename it or **X** to d
 
 TAS projects use the same three memory slots as ordinary savestates. A new TAS uses an empty slot when possible. If it needs an occupied ordinary slot, it asks which state you want to replace; cancel to keep it. Its Beginning and two checkpoints have clear names in the TAS screen, so you do not need to manage their slot numbers or import separate files. **Save Checkpoint** keeps a retry point in memory; **Save TAS** keeps the whole project on SD, under `/Moonshine data/tas`. Only the SD save survives closing the game or rebooting. The ordinary SD states menu remains separate.
 
-Normal area changes, such as entering a secret, keep the recording. Inputs during intros, fades, conversations and movies are recorded too, including skip presses and FLUDD's movie sequence. Loading waits use no input frames, but ready intro and movie frames count toward the **4096-frame limit**. Up to **32 area/movie transitions** fit in a take. If a transition is unsupported or a limit is reached, recording stops and the take is kept so you can save it.
+Normal area changes, such as entering a secret, keep the recording. Inputs during intros, fades, conversations and movies are recorded too, including skip presses and FLUDD's movie sequence. Loading waits use no input frames. Ready intro and movie frames count. A take starts with room for **4,096 frames** and can reach **8,192** when repeated inputs compress well. The take can fill sooner if inputs change often. Up to **32 area and movie transitions** fit in a take. If a transition is unsupported or a limit is reached, recording stops and the take is kept so you can save it.
 
 Intros and movies run in real time. Press Pause or Step during one to stop when Mario becomes controllable; the movie itself is not frame-advanced.
 
@@ -233,6 +233,10 @@ Open **Display > HUD and displays > Movement displays** to enable **Jump display
 
 **GB skip timing** checks the B press after an ordinary full A jump for the no-hover GB skip. The supplied target is 9 airborne frames with Y approximately 404 and vertical speed approximately 6. It displays Early, On time, Late or Check jump with those values. It does not check X/Z or confirm that Mario clipped through.
 
+**Swim jump display** shows how many frames elapsed before an ordinary A jump at the water surface. It works with or without FLUDD equipped. Use **Display > Displays and styles > Inputs / movement** to change its position, size and colours.
+
+Enable **Stageloader delta** to show the cumulative difference from the matching playlist PB after each credited Shine. Green means ahead, red behind, white tied and gold a new final playlist PB. A missing comparison shows `--`. Use **Display > Displays and styles > Timers** to edit its position, size and colours.
+
 In **Fast Any%**, Pinna routes start on the beach and Noki 3 starts outside the bottle. Dying in a secret and then finishing still advances the loader. That retry does not count as a clean full-level PB or playlist best. Ordinary standalone IL starts are unchanged.
 
 ## Dolphin
@@ -250,7 +254,7 @@ Include the game region, scene, settings, reproduction steps and displayed build
 The mod reserves 768 KiB of MEM1, 256 KiB more than V2.2. Fixed timer scratch, attachment heap and savestate ownership remain separate. This reduces the game heap's capacity by 256 KiB; the remaining free space depends on the scene and needs console measurement.
 
 
-## Timewarp Prototype 12 additions
+## Collision viewer and TAS scrubbing
 
 **Display > HUD and displays > Practice visuals > Collision viewer** offers Off, Floor, World and Wireframe. World draws filled active map collision: floors blue, walls green, ceilings red, out-of-bounds/death surfaces grey, and Mario's current floor yellow. The legend separately identifies slippery, very slippery, slider, no-slip, wet, water, sand and warp/exit surfaces. **Collision legend** toggles the colour key. This is a practice aid and marks the attempt assisted. The active surfaces are deduplicated and drawn in batches without the previous triangle cutoff; an invalid-pool warning means malformed data was skipped.
 
@@ -258,7 +262,7 @@ The mod reserves 768 KiB of MEM1, 256 KiB more than V2.2. Fixed timer scratch, a
 
 Free camera now advances with preparation of the next scene so flags and effects share the view used by prepared models. The held-pepper ghost fix also applies to existing recordings.
 
-## Timewarp Prototype 13 additions
+## Shortcuts, displays and ghost navigation
 
 **Binds** now groups shortcuts by purpose. Open a group with A and return with B; C-stick left/right changes groups. **Save State 2/3** and **Load State 2/3** act directly on those RAM slots without changing the ordinary Save to/Load from selections. These new shortcuts start unbound.
 
@@ -270,4 +274,4 @@ While watching a ghost, open **Ghosts > Watch timeline**. Left/right seeks one Q
 
 **Collision viewer > Wireframe** shows edges from supported rendered game meshes, with the same coloured World collision overlay on top. Materials keep their normal colours; particles, later rendering passes and unsupported mesh packets keep their normal rendering. Free camera's Hide all HUD option hides the legend while world collision remains visible after Resume gameplay. **Collision legend** remains independent. New Yoshi recordings also capture the R+A spray burst.
 
-Dolphin online requires the matching Dolphin patch and the PC companion in its separate package. Follow that package's memory settings and startup instructions. Both players use the same prototype and relay address; JP, US and PAL at 60 Hz can share a room.
+Apply the matching Dolphin patch and follow the setup instructions included with the download. Wii and Dolphin can share an online room on JP, US and PAL at 60 Hz.

@@ -93,7 +93,7 @@ class SavestateStaticRegionTests(unittest.TestCase):
     def test_heap_object_is_validated_before_dereferencing_its_end(self):
         save_at = SOURCE.index("bool SavestateManager::saveState()")
         load_at = SOURCE.index("bool SavestateManager::loadState()")
-        update_at = SOURCE.index("void SavestateManager::updateHook()")
+        update_at = SOURCE.index("void SavestateManager::updateHook(")
         for body in (SOURCE[save_at:load_at], SOURCE[load_at:update_at]):
             start_guard = body.index(
                 "heapStart > 0x81800000u - sizeof(JKRHeap)"
@@ -112,12 +112,15 @@ class SavestateStaticRegionTests(unittest.TestCase):
                         process.index("mLoadPending = false;"))
         self.assertNotIn("OSYieldThread", SOURCE)
 
-        update_at = SOURCE.index("void SavestateManager::updateHook()")
+        update_at = SOURCE.index("void SavestateManager::updateHook(")
         update = SOURCE[update_at:process_at]
         self.assertLess(update.index("WarpWheel::takeSavestateLoadApproval()"),
                         update.index("if (mLoadPending) return;"))
         self.assertLess(update.index("if (mLoadPending) return;"),
-                        update.index("saveState();"))
+                        update.rindex("saveState();"))
+        ram_restore = process.index("loadOrdinarySlot(")
+        self.assertLess(process.index("CARD_ERROR_BUSY"),ram_restore)
+        self.assertNotIn("progressRamContinuation(",process)
 
 
 if __name__ == "__main__":

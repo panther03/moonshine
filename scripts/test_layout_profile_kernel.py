@@ -77,6 +77,14 @@ API void legacy(const char*p){int i=lookup(p);if(i<0)return;
 }
 API u32 style(u32 i,u32 field){const struct SusamunePracticeDisplayStyle*s=&layoutMailbox.file.layout.practiceDisplays.entries[i];
  return field==0?s->x:field==1?s->y:s->rgb[field-2][0];}
+API void legacyV2(const char*p){
+ int i=lookup(p);if(i<0)return;
+ struct MoonshineLayoutFile*r=(struct MoonshineLayoutFile*)testFiles[i].bytes;
+ r->version=2;r->bytes=MOONSHINE_LAYOUT_V2_FILE_SIZE;
+ r->layout.practiceDisplays.entries[1].x=174;r->checksum=MoonshineLayoutChecksum(r);
+ testFiles[i].size=r->bytes;
+}
+API u32 hudMagic(void){return layoutMailbox.file.layout.extraHud.magic;}
 API u32 loadedVersion(void){return layoutMailbox.file.version;}
 API void faults(u32 shortAt,u32 sync,u32 close,u32 readAt,u32 corrupt){
  failWriteAfter=shortAt;failSync=sync;failCloseAfterWrite=close;failReadAt=readAt;corruptReadback=corrupt;
@@ -122,7 +130,7 @@ class LayoutProfileKernelTests(unittest.TestCase):
         cls.lib.file.restype = C.c_void_p
         cls.lib.corrupt.argtypes = [C.c_char_p, C.c_uint]
         cls.lib.drop.argtypes = cls.lib.openFailure.argtypes = [C.c_char_p]
-        cls.lib.legacy.argtypes = [C.c_char_p]
+        cls.lib.legacy.argtypes = cls.lib.legacyV2.argtypes = [C.c_char_p]
 
     def setUp(self):
         self.lib.reset()
@@ -196,7 +204,7 @@ class LayoutProfileKernelTests(unittest.TestCase):
         self.assertEqual(self.command(1), 0)
         self.assertEqual(self.lib.name(0), b'Existing E8A')
         self.assertEqual(self.command(3), 0)
-        self.assertEqual(self.lib.loadedVersion(), 2)
+        self.assertEqual(self.lib.loadedVersion(), 3)
         self.assertEqual(self.lib.generation(0), 1)
         self.assertEqual(self.file(self.path()), old)
         self.assertEqual(C.c_ubyte.from_address(self.lib.payload()).value, 33)
@@ -207,7 +215,20 @@ class LayoutProfileKernelTests(unittest.TestCase):
         self.assertEqual([self.lib.style(2, c+2) for c in range(2)], [0, 10])
         self.assertEqual(self.save(value=77), 0)
         self.assertEqual(self.file(self.path()), old)
-        self.assertEqual(len(self.file(self.path(copy='b'))), 2384)
+        self.assertEqual(len(self.file(self.path(copy='b'))), 2480)
+
+    def test_v2_upgrade_retains_practice_styles_and_ignores_stale_extra_bytes(self):
+        self.assertEqual(self.save(value=37), 0)
+        self.lib.legacyV2(self.path())
+        original = self.file(self.path())
+        self.assertEqual(len(original), 2384)
+        self.lib.reboot()
+        self.assertEqual(self.command(1), 0)
+        self.assertEqual(self.command(3, 0), 0)
+        self.assertEqual(self.lib.loadedVersion(), 3)
+        self.assertEqual(self.lib.style(1, 0), 174)
+        self.assertEqual(self.lib.hudMagic(), 0)
+        self.assertEqual(self.file(self.path()), original)
 
     def test_corrupt_latest_copy_falls_back_to_complete_previous(self):
         self.save(value=11)

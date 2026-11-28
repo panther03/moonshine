@@ -9,6 +9,11 @@ bool libraryBegin(const SusamuneGhostStorageRequest &request,const DolphinStorag
     if(!callbacks || game<1 || game>3)return false;
     host=callbacks;region=game;return DolphinGhostLibrary::begin(request);
 }
+bool libraryImport(const GhostServiceEntry &entry,const void *body,unsigned bytes,
+                   const DolphinStorageHost *callbacks,unsigned game) {
+    MoonshineNativeInit();if(!callbacks || game<1 || game>3)return false;
+    host=callbacks;region=game;return DolphinGhostLibrary::beginTraceImport(entry,body,bytes);
+}
 }
 namespace DolphinFiles {
 bool available(){return NativeStorage::host!=nullptr;}

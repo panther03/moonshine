@@ -19,6 +19,8 @@ struct Access {
 // The caller supplies the actual scenario-table count and freezes game updates.
 bool validate(const Snapshot&, unsigned scenarioCount);
 bool decode(Snapshot& out, const unsigned char* image, unsigned bytes, unsigned scenarioCount);
+// Read only the saved gameInt3 used to identify a visual route segment.
+bool parentEpisode(int& out, const unsigned char* image, unsigned bytes);
 bool capture(Snapshot& out, const Access&);
 // Comparison never applies file values and permits all live integer states.
 bool matchesImage(const unsigned char* image, unsigned bytes, const Access&);

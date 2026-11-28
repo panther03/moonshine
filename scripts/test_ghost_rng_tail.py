@@ -9,7 +9,6 @@ from test_ghost_tas_clock import function
 
 ROOT=Path(__file__).resolve().parents[1]
 BRIDGE=r'''
-const u32 kSavedRngWord=124-RNG_CONTROL_SAVESTATE_DATA_WORDS;
 using CacheOut=unsigned(*)(u32*,unsigned);using CacheIn=unsigned(*)(const u32*,unsigned);
 static CacheOut cacheCapture;static CacheIn cacheValid,cacheRestore;static void(*cacheLegacy)();static unsigned(*cacheRequired)();
 bool rngControlCaptureSavestate(u32*p,unsigned n){return cacheCapture&&cacheCapture(p,n);}
@@ -30,19 +29,13 @@ NATIVE_API=r'''
 API unsigned controlActor(unsigned actor,unsigned vertical){seenRetail=0;if(vertical)susamuneCraneUpDownControl((void*)(__UINTPTR_TYPE__)actor);else susamuneCraneRotYControl((void*)(__UINTPTR_TYPE__)actor);unsigned bits;__builtin_memcpy(&bits,&seenRetail,4);return bits;}
 '''
 RAM_ENV=r'''
-namespace GhostTrace {struct CheckpointSnapshot {unsigned magic;};}
 namespace GhostRecording {static unsigned fastCalls;int prepareFastCheckpointLoad(const GhostTrace::CheckpointSnapshot&,unsigned,unsigned){++fastCalls;return 1;}}
-struct SavestateHeader {unsigned magic,version,game_version,heap_addr,area_id,episode_id;};
-struct StoredState {SavestateHeader header;unsigned generation,metadataTag,parentEpisode;Ghost::SavestateData ghost;GhostTrace::CheckpointSnapshot trace;};
-struct SavestateManager {enum{kSlotCount=3};};
+struct StoredState {Ghost::SavestateData ghost;GhostTrace::CheckpointSnapshot trace;};
 struct Card {int getLastStatus(){return 0;}};static Card*gpCardManager;
-struct App {void*mCurrentHeap;struct{unsigned mAreaID,mEpisodeID;}mCurrentScene;}gpApplication;
-static StoredState sSlots[3];const unsigned kSnapshotMagic=0x53555341,kSnapshotVersion=19,SUSAMUNE_GAME_VERSION=3;const int CARD_ERROR_BUSY=-1;
-bool validStore(){return true;}bool inLoadTransition(){return false;}unsigned parentEpisode(){return 2;}
-unsigned metadataTag(const StoredState&s){return s.metadataTag;}
+static StoredState sSlots[3];const int CARD_ERROR_BUSY=-1;
 '''
 RAM_API=r'''
-API int ramReady(unsigned slot){StoredState&s=sSlots[slot];s.ghost=Ghost::states[slot];s.generation=11;s.metadataTag=123;s.parentEpisode=2;s.header={kSnapshotMagic,kSnapshotVersion,SUSAMUNE_GAME_VERSION,0x81000000,3,2};gpApplication.mCurrentHeap=(void*)(__UINTPTR_TYPE__)0x81000000;gpApplication.mCurrentScene={3,2};GhostRecording::fastCalls=0;return prepareRamCheckpointLoad(slot,11);}
+API int ramReady(unsigned slot,unsigned tracked){StoredState&s=sSlots[slot];s.ghost=Ghost::states[slot];s.trace.magic=tracked;GhostRecording::fastCalls=0;return prepareRamCheckpointLoad(slot,11);}
 API unsigned fastPrepareCalls(){return GhostRecording::fastCalls;}
 '''
 
@@ -52,8 +45,6 @@ class GhostRngTailTests(unittest.TestCase):
   ghost=(ROOT/'src/ghost.cpp').read_text();state=(ROOT/'src/savestate.cpp').read_text();old_function=prefix.function;old_run=prefix.subprocess.run
   def extracted(text,signature):
    result=old_function(text,signature)
-   if signature=='bool decodeSavedPrefix(':
-    result=re.search(r'enum \{ RNG_CONTROL_SAVESTATE_MAGIC.*?\};',(ROOT/'include/susamune/rng_control.hxx').read_text(),re.S).group(0)+'\n'+BRIDGE+function(ghost,'bool savedRngValid(')+'\n'+result
    if signature=='void restoreSavestate(':
     result=function(ghost,'int savestateRngStatus(')+'\n'+function(ghost,'bool restoreSavestateRng(')+'\n'+result
    return result
@@ -62,6 +53,8 @@ class GhostRngTailTests(unittest.TestCase):
     p=Path(arg)
     if p.suffix=='.cpp' and p.exists() and p.name=='prefix.cpp':
      text=p.read_text().replace('u32 prefixSize(const void*){return 0;}','u32 prefixSize(const void*){return 32;}')
+     text=text.replace('bool rngControlValidateSavestate(const u32 *,unsigned){return false;}',BRIDGE)
+     text=text.replace('bool rngControlCaptureSavestate(u32 *p,unsigned n){memset(p,0,n*sizeof(*p));return true;}','')
      p.write_text(text+APIS+RAM_ENV+function(state,'int prepareRamCheckpointLoad(')+'\n'+RAM_API)
     elif p.suffix=='.cpp' and p.exists() and re.fullmatch(r'crane[012]\.cpp',p.name):p.write_text(p.read_text()+NATIVE_API)
    return old_run(args,*a,**kw)
@@ -71,7 +64,8 @@ class GhostRngTailTests(unittest.TestCase):
    prefix.GhostSavestatePrefixTests.setUpClass.__func__(cls)
   cls.native=crane.CraneTraceTests('runTest');cls.native.libs=cls.native_type.libs
   cls.lib.cacheBind.argtypes=[C.c_void_p]*5;cls.lib.stateWords.argtypes=[C.c_uint];cls.lib.stateWords.restype=C.POINTER(C.c_uint)
-  for name in ('rngStatus','rngRestore','ramReady'):getattr(cls.lib,name).argtypes=[C.c_uint];getattr(cls.lib,name).restype=C.c_int
+  cls.lib.ramReady.argtypes=[C.c_uint,C.c_uint];cls.lib.ramReady.restype=C.c_int
+  for name in ('rngStatus','rngRestore'):getattr(cls.lib,name).argtypes=[C.c_uint];getattr(cls.lib,name).restype=C.c_int
   cls.lib.fastPrepareCalls.restype=C.c_uint
   for lib in cls.native.libs:lib.controlActor.argtypes=[C.c_uint,C.c_uint];lib.controlActor.restype=C.c_uint
   n=cls.native.libs[0];cls.lib.cacheBind(*(C.cast(getattr(n,name),C.c_void_p) for name in ('saveCache','validCache','restoreCache','legacyLoad','cacheRequired')))
@@ -107,12 +101,13 @@ class GhostRngTailTests(unittest.TestCase):
   self.n.choice(0);self.assertEqual(self.n.controlActor(p,0),a)
  def test_legacy_ricco_ram_uses_practice_fallback_without_guessing_or_stale_controls(self):
   p=self.native.actor(0,2,saved=True,speed=0x3ecccccd);self.save();self.clear_tail();native=C.string_at(p,0x14c)
-  self.assertEqual(self.lib.rngStatus(0),0);self.assertEqual(self.lib.ramReady(0),0);self.assertEqual(self.lib.fastPrepareCalls(),0)
+  self.assertEqual(self.lib.rngStatus(0),0);self.assertEqual(self.lib.ramReady(0,0),1);self.assertEqual(self.lib.fastPrepareCalls(),1)
+  self.assertEqual(self.lib.ramReady(0,1),-1);self.assertEqual(self.lib.fastPrepareCalls(),0)
   self.assertEqual(self.lib.rngRestore(0),0);self.assertEqual(self.native.rows(0),((0,0,0xffff),)*5);self.assertEqual(C.string_at(p,0x14c),native)
   speed=C.c_uint.from_address(p+0x144).value;self.n.choice(0);self.assertEqual(self.n.controlActor(p,0),speed)
  def test_legacy_sgpf_and_nonricco_zero_remain_decodable(self):
   self.lib.format10();self.lib.frame(10,1,0);self.save(empty=False);self.clear_tail();self.assertEqual(self.lib.destinations(0),1);self.assertEqual(self.lib.rngStatus(0),0)
-  self.n.ready(1,1,1,1);self.assertEqual(self.lib.rngStatus(0),1);self.assertEqual(self.lib.ramReady(0),1);self.assertEqual(self.lib.fastPrepareCalls(),1)
+  self.n.ready(1,1,1,1);self.assertEqual(self.lib.rngStatus(0),1);self.assertEqual(self.lib.ramReady(0,0),1);self.assertEqual(self.lib.fastPrepareCalls(),1)
  def test_post_restore_bad_owner_clears_all_rows_and_refuses_continuation_cache(self):
   for i in range(5):self.native.actor(0,i,saved=i<3)
   self.save();C.c_ushort.from_address(crane.BASE+0x4000+8).value=0x09ce

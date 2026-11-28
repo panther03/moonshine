@@ -32,12 +32,17 @@ class CameraHookChainTests(unittest.TestCase):
         code = r'''
 using u32=unsigned int;using HookAddress=__UINTPTR_TYPE__;
 struct CPolarSubCamera {int view;};
+using f32=float;
+extern "C" int _fltused = 0;
+struct Vec {f32 x,y,z;};
 namespace JDrama {struct TGraphics {};}
 using Perform=void(*)(CPolarSubCamera*,u32,JDrama::TGraphics*);
 static CPolarSubCamera camera,other,*gpCamera=&camera,*sCamera=&camera;
 static bool sFreeCamera,sCameraApplied,previewWanted,previewApplied,recordedAvailable;
-static bool ghostApplied,viewerAvailable;
-static unsigned barriers,graphicsSaves;
+static bool ghostApplied,viewerAvailable,comparisonAvailable;
+static unsigned projections,graphicsSaves;
+static u32 captureCue;
+static int nativeSnapshot;
 static int practiceSaved,previewSaved,ghostSaved,captured,lastView;
 static unsigned retailCalls,retailCue,practiceApplies,previewApplies,ghostApplies;
 static unsigned captures,recordedQueries,flushes,setups;
@@ -46,10 +51,10 @@ enum {SETTING_GHOST_CAMERA};
 struct Settings {int choice;int get(int){return choice;}} gSettings;
 static void retailPerform(CPolarSubCamera*c,u32 cue,JDrama::TGraphics*) {
  ++retailCalls;retailCue=cue;if(cue&3)c->view=0;lastView=c->view;
+ if(cue&0x10)++projections;
 }
 static Perform kCameraPerform=&retailPerform;
 void DCFlushRange(void*,unsigned){++flushes;}
-void GXDrawDone(){++barriers;}
 void applyCamera(){if(!sCameraApplied){practiceSaved=camera.view;camera.view=1;sCameraApplied=true;++practiceApplies;}}
 namespace PracticeSession {void cameraPathUpdate(){}}
 namespace ModelEditorPreview {
@@ -66,12 +71,16 @@ struct View {int view;};
 bool ready(){return true;}
 void restore(){if(ghostApplied){camera.view=ghostSaved;ghostApplied=false;}}
 void apply(CPolarSubCamera*c,const View&v){restore();ghostSaved=c->view;c->view=v.view;ghostApplied=true;++ghostApplies;}
+void applyComparison(CPolarSubCamera*c,const Vec&position,f32){apply(c, {static_cast<int>(position.x)});}
 void readRendered(CPolarSubCamera*c){captured=c->view;++captures;}
 void onStageSetup(){++setups;}
 }
+namespace GhostComparisonNative {
+bool cameraFocus(Vec &focus, f32 &separation){focus={5,0,0};separation=100;return comparisonAvailable;}
+}
 namespace ReplayCamera {
 bool view(GhostCamera::View &v){v.view=4;return viewerAvailable;}
-void saveGraphics(JDrama::TGraphics*){++graphicsSaves;}
+void saveGraphics(JDrama::TGraphics*){++graphicsSaves;captureCue=retailCue;nativeSnapshot=lastView;}
 }
 namespace Ghost {
 bool recordedCameraView(GhostCamera::View*v){++recordedQueries;v->view=3;return recordedAvailable;}
@@ -91,7 +100,8 @@ bool recordedCameraView(GhostCamera::View*v){++recordedQueries;v->view=3;return 
 API void reset(unsigned flags){
  camera.view=other.view=0;gpCamera=sCamera=&camera;
  sFreeCamera=flags&1;previewWanted=flags&2;recordedAvailable=flags&4;viewerAvailable=flags&16;
- barriers=graphicsSaves=0;
+ comparisonAvailable=flags&32;
+ projections=graphicsSaves=captureCue=0;nativeSnapshot=-1;
  gSettings.choice=(flags&8)?1:0;sCameraApplied=previewApplied=ghostApplied=false;
  retailCalls=retailCue=practiceApplies=previewApplies=ghostApplies=0;
  captures=recordedQueries=flushes=setups=0;captured=lastView=-1;
@@ -104,7 +114,9 @@ API void reinstall(){GhostCamera::init();}
 API unsigned flushCount(){return flushes;}
 API void dispatch(unsigned cue,unsigned foreign){reinterpret_cast<Perform>(hookTable[8])(foreign?&other:&camera,cue,nullptr);}
 API unsigned counts(){return retailCalls|practiceApplies<<4|previewApplies<<8|ghostApplies<<12|captures<<16|recordedQueries<<20;}
-API unsigned viewerCounts(){return barriers|(graphicsSaves<<8);}
+API unsigned viewerCounts(){return projections|(graphicsSaves<<8);}
+API unsigned graphicsCaptureCue(){return captureCue;}
+API int graphicsNativeView(){return nativeSnapshot;}
 API int rendered(){return captured;}
 API int retailView(){return lastView;}
 API int currentView(){return camera.view;}
@@ -159,6 +171,8 @@ API unsigned rejectUnknown(){
         self.assertEqual(self.dll.rendered(), 4)
         self.assertEqual(self.dll.retailView(), 4)
         self.assertEqual(self.dll.viewerCounts(), 0x101)
+        self.assertEqual(self.dll.graphicsCaptureCue(), 0x04)
+        self.assertEqual(self.dll.graphicsNativeView(), 0)
         self.dll.dispatch(1, 0)
         self.assertEqual(self.dll.currentView(), 0)
         self.assertEqual(self.dll.retailView(), 0)
@@ -175,6 +189,16 @@ API unsigned rejectUnknown(){
                 self.dll.dispatch(1, 0)
                 self.assertEqual(self.dll.currentView(), 0)
                 self.assertEqual(self.dll.retailView(), 0)
+
+    def test_watch_two_uses_its_focus_only_during_draw(self):
+        for flags, expected in ((32, 5), (32 | 4 | 8, 5), (32 | 16, 4), (32 | 2, 2)):
+            self.dll.reset(flags)
+            self.dll.dispatch(0x15, 0)
+            self.assertEqual(self.dll.rendered(), expected)
+            self.assertEqual(self.dll.retailView(), expected)
+            self.dll.dispatch(1, 0)
+            self.assertEqual(self.dll.currentView(), 0)
+            self.assertEqual(self.dll.retailView(), 0)
 
     def test_other_cameras_and_movement_do_not_capture_or_apply_draw_owners(self):
         self.dll.reset(1 | 2 | 4 | 8)

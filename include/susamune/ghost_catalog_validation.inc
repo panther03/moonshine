@@ -120,7 +120,8 @@ __attribute__((always_inline)) static inline bool validateCatalogSlot(const Susa
           raw.requiredFeatures == SUSAMUNE_GHOST_SUPPORTED_REQUIRED_FEATURES_V10)) &&
         raw.sampleCodec == SUSAMUNE_GHOST_CODEC_POSE_ATTACHMENTS;
     const bool streamed = (raw.flags & SUSAMUNE_GHOST_SLOT_STREAMED) != 0;
-    const bool streamedFields = !imported && raw.canonicalVersion == MS_RECORDING_CATALOG_VERSION &&
+    const bool streamedFields = raw.gameId == kGameId && raw.region == kRegion &&
+        raw.canonicalVersion == MS_RECORDING_CATALOG_VERSION &&
         raw.sampleCodec == MS_RECORDING_CODEC && (raw.requiredFeatures & 0x20000u) &&
         !(raw.requiredFeatures & 0xff000000u);
     const bool foreign = raw.gameId != kGameId;
@@ -140,7 +141,7 @@ __attribute__((always_inline)) static inline bool validateCatalogSlot(const Susa
         raw.sampleIntervalQf == SUSAMUNE_GHOST_TRANSFORM_INTERVAL_QF &&
         raw.sampleCount >= (streamed ? 1u : SUSAMUNE_GHOST_MIN_SAMPLE_COUNT) &&
         (streamed || raw.sampleCount <= SusamuneGhostPoseLimit(raw.canonicalVersion)) &&
-        raw.durationQf > 0 &&
+        (raw.durationQf > 0 || (streamed && imported)) &&
         raw.durationQf <= (streamed ? SUSAMUNE_GHOST_QF_MAX : SusamuneGhostDurationLimit(raw.canonicalVersion)) &&
         (streamed ? raw.payloadSize == MS_RECORDING_MANIFEST_BYTES : canonicalTeaching ? raw.payloadSize >= expectedCanonicalSize +
                                           SUSAMUNE_GHOST_TEACHING_HEADER_SIZE +

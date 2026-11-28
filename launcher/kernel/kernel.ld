@@ -52,6 +52,7 @@ SECTIONS
 		*(.text.*)
 		/* Immutable PPC bootstrap is copied, never used as mutable ARM data. */
 		*(.rodata.FakeEntryLoad)
+		*SusamuneCfg.c.obj(.rodata.SplitV8RouteFirst)
 		*GhostTraceStorage.c.obj(.rodata*)
 		*(.gnu.warning)
 		*(.gnu.linkonce.t*)

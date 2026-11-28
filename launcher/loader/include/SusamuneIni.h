@@ -53,6 +53,7 @@ typedef struct
 	u8   enableCheats;
 	u8   forceProgressive;
 	u8   disableRumble;
+	u8   powerButtonShutdown;
 	s32  language;                       // NIN_LAN_*, NIN_LAN_AUTO for auto
 } SusamuneIni;
 

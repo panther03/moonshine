@@ -24,10 +24,19 @@ Binds &gBinds=localBinds;
 enum {SETTING_ATTEMPT_COUNTER, SETTING_ATTEMPT_IN_STAGE_CONTROLS};
 struct Settings {bool counter; bool getBool(int){return counter;}} gSettings;
 static u32 saves,loads,cycles,holdMask,savedSlot;
-static bool sAwaitingLoadApproval;
+static bool sAwaitingLoadApproval,sBusy,archiveBusy;
+static u8 sDeferredSaveSlots;
+static u32 sDeferredStage,liveStageGeneration=1;
+namespace GhostStageContext {u32 generation(){return liveStageGeneration;}}
+namespace StateWorkLease {bool quiet(){return true;}}
+namespace GhostStorage {bool quiet(){return true;}}
+namespace GhostRecording {bool ownsSession(){return false;}}
+static bool sMetadataReady=true;
+static struct {u32 generation;} sSlots[3]={{123},{123},{123}};
 static u32 sLoadSlot,sPendingSlot,sPendingGeneration;
 static struct {u32 id;}sSelectedSD,sPendingSD;
 static int prepareRamCheckpointLoad(u32,u32){return 1;}
+static bool inLoadTransition(){return false;}
 namespace PracticeSession {void armLoadHold(u32 m){holdMask=m;}void cancelLoadHold(){holdMask=0;}}
 namespace WarpWheel {
 bool prompt,approved;
@@ -36,21 +45,29 @@ bool promptPending(){return prompt;}
 bool requestSavestateLoad(){return !prompt;}
 }
 #define SET_STATUS(x) ((void)0)
+namespace JUTGamePad {enum {A=0x100,B=0x200};}
 class SavestateManager {
 public:
+ enum {kSlotCount=3};
  bool mLoadPending;u32 mLoadWaitFrames;
- bool diskBusy(){return false;}
+ static bool diskBusy(){return archiveBusy;}
  struct Info{u32 generation;};Info slotInfo(u32){return {123};}
- void saveState(){++saves;}void saveSlotManual(u32 slot){++saves;savedSlot=slot;}
+ bool deferManualSave(u32 slot);void retryManualSave();
+ void saveState(){saveSlotManual(0);}
+ void saveSlotManual(u32 slot){if(archiveBusy||mLoadPending||sAwaitingLoadApproval||sBusy){deferManualSave(slot);return;}++saves;savedSlot=slot;}
  void cycleSlot(){++cycles;}void cycleSaveSlot(){++cycles;}void cycleLoadSlot(){++cycles;}
- void updateHook();
+ void feedback(const char *, const char *){}
+ bool checkLoadSlot(u32,u32,bool){return true;}
+ void updateHook(bool movie = false,bool rememberOnly = false);
 } manager,*gSavestateMgr=&manager;
 '''
         source += function_source(ROOT/'src/binds.cpp', 'bool Binds::wasPressed(')
-        source += function_source(ROOT/'src/savestate.cpp', 'void SavestateManager::updateHook()')
+        source += function_source(ROOT/'src/savestate.cpp', 'bool SavestateManager::deferManualSave(')
+        source += function_source(ROOT/'src/savestate.cpp', 'void SavestateManager::retryManualSave(')
+        source += function_source(ROOT/'src/savestate.cpp', 'void SavestateManager::updateHook(')
         source += r'''
 #define API extern "C" __declspec(dllexport)
-API void reset(){
+API void reset(){archiveBusy=false;sDeferredSaveSlots=0;liveStageGeneration=1;
  saves=loads=cycles=holdMask=0;savedSlot=99;sAwaitingLoadApproval=false;
  manager.mLoadPending=false;manager.mLoadWaitFrames=0;
  sLoadSlot=sPendingSlot=sPendingGeneration=0;sSelectedSD={};sPendingSD={};
@@ -79,6 +96,13 @@ API unsigned get(unsigned n){switch(n){case 0:return saves;case 1:return loads;
  case 2:return cycles;case 3:return holdMask;case 4:return localBinds.mHeld;
  case 5:return gBinds.wasPressed(BIND_FAST_FORWARD_4X)||gBinds.wasPressed(BIND_FAST_FORWARD_8X);
  case 6:return sPendingGeneration;case 7:return savedSlot;case 8:return sPendingSlot;case 9:return sLoadSlot;}return 0;}
+API void transferFrame(unsigned buttons,unsigned busy,unsigned generation){
+ archiveBusy=busy;liveStageGeneration=generation;
+ manager.retryManualSave();
+ localBinds.mPrevHeld=localBinds.mHeld;localBinds.mHeld=buttons;
+ manager.updateHook();
+}
+API unsigned queuedMask(){return sDeferredSaveSlots;}
 API void bind(unsigned save,unsigned load){localBinds.mMask[BIND_SAVESTATE_SAVE]=(u16)save;
  localBinds.mMask[BIND_SAVESTATE_LOAD]=(u16)load;}
 API void fixed(unsigned slot,unsigned save,unsigned load){
@@ -113,6 +137,46 @@ API void counter(unsigned on){gSettings.counter=on;
                 self.lib.frame(held|2, 0, 0)
                 self.assertEqual((self.lib.get(1),self.lib.get(3),self.lib.get(6)),(1,2,123))
                 self.assertEqual(self.lib.get(4),held|2)
+
+    def test_state_transfer_holds_the_pressed_slot_then_saves_without_another_edge(self):
+        self.lib.transferFrame(1,1,7)
+        self.assertEqual((self.lib.get(0),self.lib.queuedMask()),(0,1))
+        for _ in range(8):self.lib.transferFrame(0,1,7)
+        self.assertEqual((self.lib.get(0),self.lib.queuedMask()),(0,1))
+        self.lib.transferFrame(0,0,7)
+        self.assertEqual((self.lib.get(0),self.lib.queuedMask()),(1,0))
+        self.lib.transferFrame(0,0,7)
+        self.assertEqual(self.lib.get(0),1)
+
+    def test_multiple_queued_binds_keep_their_original_destinations(self):
+        self.lib.fixed(1,0x401,0x402)
+        self.lib.fixed(2,0x801,0x802)
+        self.lib.transferFrame(0x401,1,8)
+        self.lib.transferFrame(0,1,8)
+        self.lib.transferFrame(0x801,1,8)
+        self.assertEqual((self.lib.get(0),self.lib.queuedMask()),(0,6))
+        self.lib.transferFrame(0,0,8)
+        self.assertEqual((self.lib.get(7),self.lib.queuedMask()),(1,4))
+        self.lib.transferFrame(0,0,8)
+        self.assertEqual((self.lib.get(7),self.lib.queuedMask()),(2,0))
+        self.assertEqual(self.lib.get(0),2)
+
+    def test_new_stage_request_does_not_revalidate_a_previous_stages_queued_slot(self):
+        self.lib.fixed(1,0x401,0x402)
+        self.lib.fixed(2,0x801,0x802)
+        self.lib.transferFrame(0x401,1,7)
+        self.lib.transferFrame(0,1,8)
+        self.lib.transferFrame(0x801,1,8)
+        self.assertEqual(self.lib.queuedMask(),4)
+        self.lib.transferFrame(0,0,8)
+        self.assertEqual((self.lib.get(0),self.lib.get(7)),(1,2))
+
+    def test_stage_change_during_transfer_never_overwrites_a_slot_in_the_next_area(self):
+        self.lib.transferFrame(1,1,9)
+        self.lib.transferFrame(0,0,10)
+        self.assertEqual((self.lib.get(0),self.lib.queuedMask()),(0,0))
+        self.lib.transferFrame(1,0,10)
+        self.assertEqual(self.lib.get(0),1)
 
     def test_held_shortcut_does_not_repeat_or_fire_on_other_button_edges(self):
         self.lib.frame(0x301,0,0)

@@ -1,6 +1,7 @@
 #include "susamune/menu_theme.hxx"
 
 void Menu::drawGuidebook(J2DOrthoGraph *ortho) {
+    MenuThemeAssets::DrawScope assets(mShown);
     MenuTheme::begin(ortho);
     if (mShown && searchActive()) {
         mOrtho = ortho;
@@ -10,7 +11,7 @@ void Menu::drawGuidebook(J2DOrthoGraph *ortho) {
         if (mShown && gCreationExtras.editingMenuBackground()) {
             mOrtho = ortho;
             MenuTheme::frame(this, ortho, true);
-            MenuTheme::category(this,"Ghosts",4,67,164,false);
+            MenuTheme::category(this,"Records",4,67,164,false);
             MenuTheme::category(this,"Display",5,236,164,true);
             MenuTheme::category(this,"System",6,405,164,false);
             MenuTheme::shoulder(this,false);
@@ -80,4 +81,5 @@ void Menu::drawGuidebook(J2DOrthoGraph *ortho) {
     drawToast();
     drawAchievementBanner(this);
     bgmStatsDraw(this);
+    if (mHideAfterDraw) hide();
 }

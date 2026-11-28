@@ -171,7 +171,7 @@ extern "C" __declspec(dllexport) void nameClose(int mask,int rename,int accept,i
 
     def test_nested_checkpoint_name_is_localized_before_formatting(self):
         text = (ROOT / 'src/tas_menu.inc').read_text()
-        self.assertIn('JapaneseUi::text(TasProject::roleName(TasProject::pendingCheckpointRole()))', text)
+        self.assertIn('JapaneseUi::text(TasProject::roleName(TasProject::pendingCheckpointRole()), translation)', text)
 
     def test_checkpoint_in_another_area_is_not_presented_as_empty(self):
         text = (ROOT / 'src/tas_menu.inc').read_text()

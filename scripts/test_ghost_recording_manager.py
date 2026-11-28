@@ -8,6 +8,10 @@ ROOT=Path(__file__).resolve().parents[1];P=ROOT
 FIXTURE=r'''
 #define MOONSHINE_GHOST_TRACE 1
 #include "susamune/ghost_recording.hxx"
+#include "susamune/settings.hxx"
+static Settings savedSettings;
+Settings &gSettings=savedSettings;
+void Settings::set(SettingId id,u8 value){mValues[id]=value;}
 namespace GhostRecordingNative {void poll(){}}
 #include "susamune/ghost_trace.hxx"
 #include "susamune/ghost.hxx"
@@ -18,7 +22,14 @@ static unsigned prepareSupport,preparePhase,preparedRun;
 static bool waiting,resetPending,fail,installed,automaticPending;
 static unsigned worldOwner,pinnedRun,discardCalls;
 static int discardResult;
-namespace LevelWarp {u8 parentArea(u8 area){return area==7||area==14||area==40?6:255;}}
+namespace LevelWarp {
+u8 parentArea(u8 area){
+ if(area==7||area==14||area==40)return 6;
+ if(area==0x0d||area==0x3a)return 5;
+ if(area==0x2e||area==0x2f)return 2;
+ return 255;
+}
+}
 namespace GhostWorldRuntime {bool busy(){return worldOwner!=0;}bool active(){return worldOwner==1;}}
 namespace Ghost {bool observerPreparing(){return false;}bool observerStatsSuppressed(){return false;}}
 namespace GhostTraceFlat {bool active(){return false;}}
@@ -29,7 +40,7 @@ unsigned completedRunFlags(unsigned){return 0;}
 bool installCheckpoints(CheckpointController&c){c={};GhostCheckpoints::init(c.pins);return true;}
 CheckpointCapture captureCheckpoint(CheckpointSnapshot&){return CheckpointCapture::Unavailable;}
 void abandonCheckpoint(){}
-bool checkpointSaved(unsigned,unsigned){return true;}
+bool checkpointSaved(unsigned,unsigned,bool){return true;}
 void checkpointCleared(unsigned,unsigned){}
 int checkpointReady(const CheckpointSnapshot&){return -1;}
 bool checkpointSourceOwned(unsigned,unsigned run){return run==pinnedRun;}
@@ -39,6 +50,9 @@ bool beginContinuation(const CheckpointSnapshot&,unsigned,unsigned,unsigned){ret
 int continuationStatus(){return -1;}bool continuationPending(){return false;}unsigned continuationRun(){return 0;}
 bool commitContinuation(){return false;}void cancelContinuation(){}
 bool checkpointLoadValid(const CheckpointSnapshot&v,unsigned,unsigned){return checkpointValid(v)&&!v.magic;}
+void flushOrdinaryFinish(){}
+bool takeRewindRefusal(){return false;}
+bool ramContinuationBuffered(){return false;}unsigned bufferRamContinuation(const CheckpointSnapshot&){return 0;}
 int beginFastContinuation(const CheckpointSnapshot&,unsigned,unsigned,unsigned){return 0;}
 void stopFastContinuation(){reset();}bool fastContinuationUntracked(){return false;}bool continuationPublicationPending(){return false;}bool continuationBackgroundPending(){return false;}
 bool backendIdentity(unsigned&nonce){nonce=1234;return true;}
@@ -62,9 +76,11 @@ static bool load(const void*,unsigned,bool,bool){return true;}
 static bool checkpoint(GhostRecording::Checkpoint&,bool){return false;}
 static int discard(GhostRecording::Identity,bool){++discardCalls;return discardResult;}
 #define API extern "C" __declspec(dllexport)
+API void recordPreference(unsigned on){if(gSettings.ghostRecordingEnabled()!=bool(on))gSettings.toggleGhostRecording();}
 API void init(){
+ recordPreference(1);
  if(!installed){GhostRecording::Backend b={load,checkpoint,discard};installed=GhostRecording::install(runtime,1234,15,b);}
- GhostRecordingLifecycle::init(runtime.state,1234,15);runtime.scene=runtime.waitFrames=runtime.discardIssued=runtime.saveToken=runtime.saveProfile=runtime.saveOwner=0;runtime.session=runtime.warmDisabled=runtime.automatic=false;runtime.previousAutomatic=0;prepareSupport=preparedRun=0;preparePhase=1;
+ GhostRecordingLifecycle::init(runtime.state,1234,15);runtime.scene=runtime.waitFrames=runtime.discardIssued=runtime.saveToken=runtime.saveProfile=runtime.saveOwner=0;runtime.session=runtime.automatic=false;runtime.warmRetryFrames=0;runtime.previousAutomatic=0;prepareSupport=preparedRun=0;preparePhase=1;
  discardResult=0;pinnedRun=discardCalls=worldOwner=0;sourceRun=phase=starts=finishes=0;waiting=resetPending=fail=automaticPending=false;
 }
 API void warming(unsigned support,unsigned value){prepareSupport=support;preparePhase=value;}
@@ -77,6 +93,7 @@ API void world(unsigned owner){worldOwner=owner;}
 API int gate(unsigned scene,int selected){return GhostRecording::beforeDeparture(scene,selected!=0);}
 API void automatic_setup(unsigned scene){GhostRecording::automaticStageSetup(scene);}
 API void automatic_departure(unsigned scene){GhostRecording::automaticDeparture(scene);}
+API unsigned ordinary_hop(unsigned from,unsigned to){return GhostRecording::continueOrdinaryStage(from,to);}
 API unsigned automatic_scene(){return runtime.scene;}
 API void automatic_ack(){automaticPending=false;}
 API unsigned run(){return sourceRun;}
@@ -133,6 +150,49 @@ API int has_pb_ui(){return Ghost::hasUnsavedPB();}
 API int has_pb_token(unsigned token){return Ghost::hasUnsavedPBToken(token);}
 API int unprotect_ui(unsigned token){return Ghost::unprotectUnsavedPB(token);}
 '''
+# Drive the real onUpdate handoff block against the manager, with provisional
+# scene fields visible during the fade just as they are in retail.
+_main=(ROOT/'src/main.cpp').read_text()
+_begin=_main.index('    const auto directorState = stageDirector->mCurState;')
+_end=_main.index('    RecordsPersistence::update();',_begin)
+FIXTURE+=r''' 
+struct TMarDirector { enum { STATE_DEATH=7, STATE_STAGE_EXIT=9, STATE_STAGE_EXIT_2=12 }; unsigned mCurState; };
+struct TApplication {
+ enum { CONTEXT_DIRECT_MAIN_LOOP=1, CONTEXT_DIRECT_STAGE=5, CONTEXT_DIRECT_MOVIE=6 };
+ struct { unsigned mAreaID,mEpisodeID; } mNextScene;
+} gpApplication;
+API void retail_frame(int state,unsigned directorMode,unsigned next){
+ TMarDirector director={directorMode};TMarDirector*stageDirector=&director;
+ gpApplication.mNextScene={next>>8,next&255};
+'''+_main[_begin:_end]+"}\n"
+
+FIXTURE+=r'''
+namespace ManualGhostSave {
+struct Track { unsigned count,runFlags; bool valid,completed; } sRecord;
+struct Timer {
+ bool assisted;
+ bool practiceAssisted() const {return assisted;}
+ unsigned attemptSerial() const {return 1;}
+} gQFTTimer;
+bool sRecording,sStreamPastPoseLimit;
+unsigned sAttemptSerial;
+bool hasSaveableTrack(){return selection()!=0;}
+void prepareStreamDeparture(bool){
+ GhostRecording::Info i={};i.ownerToken=10;i.endQf=240;i.resultQf=SUSAMUNE_GHOST_RESULT_QF_NONE;
+ i.area=1;i.parent=255;i.runFlags=sRecord.runFlags|SUSAMUNE_GHOST_RUN_INCOMPLETE;
+ memcpy(i.name,"Delfino Plaza",14);GhostRecording::finish(i);
+}
+'''+function(_ghost,'void prepareStreamDeparture() {')+r'''
+}
+API void manualLatest(unsigned mode){
+ using namespace ManualGhostSave;
+ sRecord={100,0,true,false};gQFTTimer.assisted=mode==1;sRecording=mode!=3;sStreamPastPoseLimit=mode==3;
+ sAttemptSerial=mode==4?0:1;
+ if(mode>=2)sRecord.runFlags=SUSAMUNE_GHOST_RUN_TAS;
+ prepareStreamDeparture();
+}
+'''
+
 class NativeManagerTests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
@@ -164,6 +224,14 @@ class NativeManagerTests(unittest.TestCase):
  def test_last_reserved_identity_can_be_armed_when_counter_is_exhausted(self):
   self.assertEqual(self.lib.allocatorBoundary(),1)
 
+ def test_automatic_retries_a_failed_preparation_after_storage_recovers(self):
+  self.lib.warming(1,3);self.lib.poll();self.assertEqual(self.lib.reservedRun(),0)
+  self.lib.warming(1,2)
+  for _ in range(120):self.lib.poll()
+  self.assertEqual(self.lib.reservedRun(),0)
+  self.lib.poll();self.assertNotEqual(self.lib.reservedRun(),0)
+  self.lib.automatic_setup(0x603);self.lib.automatic_ack();self.lib.poll()
+  self.assertEqual(self.lib.capturing(),1)
  def test_automatic_only_starts_exact_warm_playable_scene_and_promotes_after_ack(self):
   self.lib.warming(1,1);self.lib.poll();reserved=self.lib.reservedRun()
   self.lib.automatic_setup(0x603)
@@ -189,6 +257,48 @@ class NativeManagerTests(unittest.TestCase):
   self.lib.automatic_setup(0x603);self.assertEqual(self.lib.start_count(),1)
   self.lib.discard_ack();self.lib.automatic_setup(0x603)
   self.assertEqual(self.lib.start_count(),2)
+ def start_automatic_take(self,scene):
+  self.lib.warming(1,2);self.lib.poll();self.lib.automatic_setup(scene)
+  self.lib.automatic_ack();self.lib.poll()
+  self.assertEqual(self.lib.capturing(),1)
+  return self.lib.run()
+ def test_waiting_for_retail_handoff_keeps_bianco_prefix(self):
+  run=self.start_automatic_take(0x0202)
+  for app,director,next_scene in ((0,9,0x0100),(1,12,0x0202),(0,9,0x2f00)):
+   self.lib.retail_frame(app,director,next_scene)
+   self.assertEqual(self.lib.capturing(),1)
+   self.assertEqual(self.lib.cancel_pending(),0)
+  self.lib.retail_frame(5,9,0x2fff)
+  self.assertEqual(self.lib.cancel_pending(),0)
+  self.lib.automatic_setup(0x2f00)
+  self.assertEqual(self.lib.run(),run)
+  self.assertEqual(self.lib.automatic_scene(),0x2f00)
+  self.assertEqual(self.lib.start_count(),1)
+ def test_pinna_one_keeps_beach_park_boss_and_shine_in_the_same_take(self):
+  run=self.start_automatic_take(0x0500)
+  for app,scene in ((5,0x0d00),(6,0x0d06),(5,0x3a01),(6,0x0d07)):
+   self.lib.retail_frame(app,9,scene);self.lib.automatic_setup(scene)
+   self.assertEqual(self.lib.run(),run)
+   self.assertEqual(self.lib.automatic_scene(),scene)
+   self.assertEqual(self.lib.start_count(),1)
+   self.assertEqual(self.lib.capturing(),1)
+   self.assertEqual(self.lib.cancel_pending(),0)
+ def test_explicit_bianco_hop_keeps_parent_as_retry_destination(self):
+  self.assertEqual(self.lib.gate(0x0202,1),1);self.lib.open_ack()
+  self.assertEqual(self.lib.gate(0x0202,1),0)
+  self.lib.stage_start();self.lib.poll()
+  self.assertEqual(self.lib.ordinary_hop(0x0202,0x2f00),1)
+  self.assertEqual(self.lib.ordinary_hop(0x2f00,0x2f00),0)
+  self.assertEqual(self.lib.ordinary_hop(0x2f00,0x0400),0)
+  self.assertEqual(self.lib.finish(),1);self.lib.finish_ack();self.lib.poll()
+  self.assertEqual(self.lib.gate(0x0202,0),1)
+ def test_death_title_restart_and_unrelated_park_episode_still_retire_take(self):
+  for app,director,scene in ((0,7,0x0d06),(4,12,0x0d06),(5,9,0x0d00),(5,9,0x0d01)):
+   with self.subTest(app=app,director=director,scene=scene):
+    self.lib.init();self.start_automatic_take(0x0d00)
+    self.lib.retail_frame(app,director,scene)
+    self.assertEqual(self.lib.cancel_pending(),1)
+    self.assertEqual(self.lib.capturing(),0)
  def test_automatic_keeps_previous_finished_and_protected_choice(self):
   self.capture();self.lib.finish();self.lib.protect();self.lib.finish_ack();self.lib.poll()
   self.assertEqual(self.lib.selection(),77)
@@ -253,6 +363,13 @@ class NativeManagerTests(unittest.TestCase):
   self.capture();self.lib.failure();self.lib.poll();self.assertEqual(self.lib.capturing(),0);self.assertEqual(self.lib.restored(),0)
  def test_unexpected_producer_reset_cannot_look_like_continued_recording(self):
   self.capture();self.lib.discard_ack();self.lib.poll();self.assertEqual(self.lib.capturing(),0);self.assertEqual(self.lib.active_slot(),3)
+ def test_capture_preference_stops_an_active_take_and_allows_normal_entry(self):
+  self.capture();self.lib.recordPreference(0);self.lib.poll()
+  self.assertEqual(self.lib.capturing(),0)
+  starts=self.lib.start_count()
+  self.assertEqual(self.lib.gate(0x203,1),0)
+  self.lib.automatic_setup(0x204);self.lib.poll()
+  self.assertEqual(self.lib.start_count(),starts)
  def test_active_recording_is_not_silently_finalized_by_save(self):
   self.capture();self.assertEqual(self.lib.selection(),0);self.assertEqual(self.lib.queue(1,0),0);self.assertEqual(self.lib.finish_count(),0)
  def test_discard_keeps_the_source_owned_by_a_saved_checkpoint(self):
@@ -312,6 +429,27 @@ class NativeManagerTests(unittest.TestCase):
   out=C.create_string_buffer(256);self.assertEqual(self.lib.exporting(out),1)
   self.assertEqual(self.lib.select(88),1);self.assertEqual(self.lib.selection(),88)
   self.assertEqual(self.lib.select(999),0);self.assertEqual(self.lib.selection(),88)
+ def test_manual_save_prefers_an_active_tas_and_preserves_the_prior_protected_pb(self):
+  for assisted in (0,1,2,3,4):
+   with self.subTest(assisted=assisted):
+    self.setUp()
+    self.capture();self.lib.finish_as(10);self.lib.protect_value(10,77)
+    self.lib.finish_ack();self.lib.poll()
+    self.lib.warming(1,2);self.lib.poll();self.lib.automatic_setup(0x100)
+    self.lib.automatic_ack();self.lib.poll()
+    self.assertEqual(self.lib.capturing(),1);self.assertEqual(self.lib.selection(),77)
+    self.lib.manualLatest(assisted)
+    if assisted in (0,4):
+     self.assertEqual(self.lib.capturing(),1);self.assertEqual(self.lib.selection(),77)
+     continue
+    self.assertEqual(self.lib.capturing(),0);self.assertNotEqual(self.lib.selection(),77)
+    self.lib.finish_ack();self.lib.poll()
+    out=C.create_string_buffer(256);self.assertEqual(self.lib.exporting(out),1)
+    flags=int.from_bytes(out.raw[28:32],'big')
+    self.assertEqual(flags&0x21,0x21)
+    self.assertEqual(self.lib.select(77),1)
+    self.assertEqual(self.lib.exporting(out),1)
+    self.assertEqual(int.from_bytes(out.raw[28:32],'big')&0x21,0)
  def test_default_latest_does_not_return_an_older_protected_pb(self):
   self.capture();self.lib.finish_as(10);self.lib.protect_value(10,77);self.lib.finish_ack();self.lib.poll()
   self.capture();self.lib.finish_as(11);self.lib.finish_ack();self.lib.poll()

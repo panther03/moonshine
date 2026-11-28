@@ -3,7 +3,7 @@ from timewarp_cold_cluster import native_storage_pointer,NATIVE_STORAGE_CALLBACK
 class Tests(unittest.TestCase):
  def setUp(self):
   self.source={'owners':['dolphin_ghost_account.cpp'],'symbols':['dolphinStorageCallbacks__0'],'kind':'rodata','attribution':'exclusive'}
-  self.symbols=[{'name':'dolphinStorageCallbacks__0','address':0x80001000,'size':84}]
+  self.symbols=[{'name':'dolphinStorageCallbacks__0','address':0x80001000,'size':4 * len(NATIVE_STORAGE_CALLBACKS)}]
   self.r={'site':0x80001000,'type':1,'addend':0,'symbol':NATIVE_STORAGE_CALLBACKS[0]}
  def test_exact_service_abi(self):
   for i,name in enumerate(NATIVE_STORAGE_CALLBACKS):

@@ -51,6 +51,9 @@ extern int dbgprintf( const char *fmt, ...);
 #endif
 
 struct ipcmessage DI_CallbackMsg;
+#define DI_ASYNC_PENDING (-1)
+#define DI_ISO_READ_FAILED (-2)
+static bool GuestISOReadActive, GuestISOReadFailed, ISOReadError;
 u32 DI_MessageQueue = 0xFFFFFFFF;
 static u8 *DI_MessageHeap = NULL;
 bool DI_IRQ = false;
@@ -172,21 +175,32 @@ bool DiscCheckAsync( void )
 {
 	if(RealDiscCMD)
 		RealDI_Update();
-	return (DI_CallbackMsg.result == 0);
+	if (DI_CallbackMsg.result == (u32)DI_ASYNC_PENDING)
+		return false;
+	// A subsequent audio read can reuse the callback before the guest IRQ runs.
+	if (GuestISOReadActive)
+	{
+		GuestISOReadActive = false;
+		GuestISOReadFailed = DI_CallbackMsg.result == (u32)DI_ISO_READ_FAILED;
+	}
+	return true;
 }
 
-static void DiscReadAsync(u32 Buffer, u32 Offset, u32 Length, u32 Mode)
+static void DiscReadAsync(u32 Buffer, u32 Offset, u32 Length, u32 Mode, bool guestRead)
 {
 	DIFinishAsync(); //if something is still running
-    DILastReadTick=read32(HW_TIMER);
-	DI_CallbackMsg.result = -1;
+	DILastReadTick = read32(HW_TIMER);
+	GuestISOReadActive = guestRead && !RealDiscCMD && !FSTMode;
+	DI_CallbackMsg.result = DI_ASYNC_PENDING;
 	sync_after_write(&DI_CallbackMsg, 0x20);
-	IOS_IoctlAsync( DI_Handle, Mode, (void*)Offset, 0, (void*)Buffer, Length, DI_MessageQueue, &DI_CallbackMsg );
+	if (IOS_IoctlAsync(DI_Handle, Mode, (void*)Offset, 0, (void*)Buffer, Length,
+	                  DI_MessageQueue, &DI_CallbackMsg) < 0)
+		DI_CallbackMsg.result = DI_ISO_READ_FAILED;
 }
 
 void DiscReadSync(u32 Buffer, u32 Offset, u32 Length, u32 Mode)
 {
-	DiscReadAsync(Buffer, Offset, Length, Mode);
+	DiscReadAsync(Buffer, Offset, Length, Mode, false);
 	DIFinishAsync();
 }
 
@@ -361,8 +375,11 @@ void DIInterrupt()
 	if(ReadSpeed_End() == 0)
 		return; //still busy
 	sync_before_read( (void*)DI_BASE, 0x40 );
+	const bool isoFailed = GuestISOReadFailed;
+	GuestISOReadFailed = false;
+	ISOReadError |= isoFailed;
 	/* Update DMA registers when needed */
-	if(read32(DI_CONTROL) & 2)
+	if(!isoFailed && (read32(DI_CONTROL) & 2))
 	{
 		if( TITLE_ID == 0x47544B || //Turok Evolution
 			TITLE_ID == 0x47514C || //Dora the Explorer
@@ -375,7 +392,7 @@ void DIInterrupt()
 	}
 	write32( DI_CONTROL, read32(DI_CONTROL) & 2 ); // finished command
 	u32 di_status = read32(DI_STATUS);
-	if(RealDiscError == 0)
+	if(RealDiscError == 0 && !isoFailed)
 	{
 		write32( DI_DMA_LEN, 0 ); // all data handled, clear length
 		write32( DI_STATUS, di_status | 0x10 ); //set TC
@@ -474,6 +491,7 @@ void DIUpdateRegisters( void )
 	sync_before_read( (void*)DI_BASE, 0x40 );
 	if( read32(DI_CONTROL) & 1 )
 	{
+		GuestISOReadFailed = false;
 		udelay(50); //security delay
 		write32( DI_STATUS, read32(DI_STATUS) & 0x2A ); //clear status
 #ifndef TRI_DI_PATCH
@@ -755,7 +773,12 @@ void DIUpdateRegisters( void )
 			} break;
 			case 0xE0:	// Get error status
 			{
-				if(WaitForRealDisc == 0 && RealDiscError == 0)
+				if(ISOReadError)
+				{
+					write32(DI_IMM, 0x00031100); // unrecovered read error
+					ISOReadError = false;
+				}
+				else if(WaitForRealDisc == 0 && RealDiscError == 0)
 					write32( DI_IMM, 0x00000000 );
 				else
 				{	//we just always say disc got removed as error
@@ -829,7 +852,7 @@ void DIUpdateRegisters( void )
 							ReadSegaBoot(Buffer, Offset, Length);
 						else
 						{
-							DiscReadAsync(Buffer, Offset, Length, 0);
+							DiscReadAsync(Buffer, Offset, Length, 0, true);
 							ReadSpeed_Start();
 						}
 					}
@@ -849,9 +872,12 @@ void DIUpdateRegisters( void )
 					if( useipltri )
 						ReadSegaBoot(Buffer, Offset, Length);
 					else
-						DiscReadSync(Buffer, Offset, Length, 0);
+					{
+						DiscReadAsync(Buffer, Offset, Length, 0, true);
+						DIFinishAsync();
+					}
 				}
-				DIOK = 1;
+				DIOK = GuestISOReadFailed ? 2 : 1;
 			} break;
 			case 0xF9:
 			{
@@ -950,7 +976,11 @@ u32 DIReadThread(void *arg)
 					else if( FSTMode )
 						di_src = FSTRead(GamePath, &Length, di_offset + Offset);
 					else
+					{
 						di_src = ISORead(&Length, di_offset + Offset);
+						if (!di_src || !Length)
+							break;
+					}
 					// Copy data at a later point to prevent MEM1 issues
 					if(((u32)di_dest + Offset) <= 0x31A0)
 					{
@@ -958,6 +988,19 @@ u32 DIReadThread(void *arg)
 						Patch31A0Backup = read32((u32)di_src + pos31A0);
 					}
 					memcpy( di_dest + Offset, di_src, Length > di_length ? di_length : Length );
+				}
+				if (Offset != di_length)
+				{
+					// The streaming decoder has no error channel. Give it silence.
+					if (di_msg->ioctl.command == 1)
+					{
+						memset(di_dest, 0, di_length);
+						Offset = di_length;
+					}
+					if (Offset)
+						sync_after_write(di_dest, Offset);
+					mqueue_ack(di_msg, DI_ISO_READ_FAILED);
+					break;
 				}
 				if(di_msg->ioctl.command == 0)
 				{

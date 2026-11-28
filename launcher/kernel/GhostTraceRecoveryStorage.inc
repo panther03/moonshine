@@ -64,7 +64,7 @@ int GhostTraceStateReferenceRecover(int begin) {
         if(r->phase||!retireRecover(b->parent.nonce,b->parent.run)||!prefixSource(b))return -1;
         if(w->active&&w->response.nonce==b->parent.nonce&&w->request.run==b->parent.run)return w->failed?-1:1;
         r->pin=*b;
-        _sprintf(path,sourceFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
+        _sprintf(path,GhostTraceCompletedPathFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
         result=f_open_char(&r->file,path,FA_READ|FA_OPEN_EXISTING);
         if(result==FR_OK) {r->open=1;return recoveryClose(r)?1:recoveryFail(r);}
         if(result!=FR_NO_FILE&&result!=FR_NO_PATH)return -1;
@@ -152,7 +152,7 @@ int GhostTraceStateReferenceRecover(int begin) {
         if(!r->hasFooter&&(f_lseek(&r->file,r->lastComplete)!=FR_OK||f_truncate(&r->file)!=FR_OK||
            f_write(&r->file,bytes,32,&done)!=FR_OK||done!=32||f_sync(&r->file)!=FR_OK))return recoveryFail(r);
         if(!recoveryClose(r))return recoveryFail(r);
-        _sprintf(finalPath,sourceFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
+        _sprintf(finalPath,GhostTraceCompletedPathFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
         strcpy(path,finalPath);strcpy(path+strlen(path)-4,"part");
         return f_rename_char(path,finalPath)==FR_OK?1:-1;
     }

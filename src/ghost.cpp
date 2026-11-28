@@ -1,10 +1,14 @@
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/ghost_world_runtime.hxx"
 #include "susamune/replay_session.hxx"
 #include "susamune/ghost_recording_native.hxx"
 #include "susamune/ghost.hxx"
+#include "susamune/ghost_trace_race_projection.hxx"
+#include "susamune/ghost_memory.hxx"
 #include "susamune/rng_control.hxx"
 #include "susamune/ghost_recording.hxx"
 #include "susamune/ghost_visual_provider.hxx"
+#include "susamune/glyphs.hxx"
 
 #include "Dolphin/MTX.h"
 #include "Dolphin/OS.h"
@@ -270,6 +274,8 @@ u16 sGhostHeldNameKey;
 u8 sGhostYoshi;
 u32 sGhostIdSerial;
 u32 sRecordToken;
+bool sStreamPastPoseLimit;
+s32 sStreamResultQf;
 u32 sRecordIdentityToken;
 u32 sPlaybackToken;
 u32 sPlaybackOriginRecordToken;
@@ -594,6 +600,8 @@ u32 nextPBToken() {
 
 void clearRecord() {
     clearTrack(sRecord);
+    sStreamPastPoseLimit = false;
+    sStreamResultQf = -1;
     sRestoredPrefix = false;
     sRestoredEndpoint = ILing::SAVED_GHOST_END_NONE;
     bumpRecordToken();
@@ -872,6 +880,32 @@ void sampleAttachments(const Track &track, const Sample &sample, u8 *yoshi,
     }
 }
 
+template <typename PoseTrack>
+void sampleAttachments(const PoseTrack &track, const Sample &sample, u8 *yoshi,
+                       u32 *objectId, u16 *nameKey) {
+    if (yoshi) *yoshi = sampleYoshi(sample, track.formatVersion);
+    if (objectId) *objectId = 0;
+    if (nameKey) *nameKey = 0;
+    const u8 held = sampleHeld(sample, track.formatVersion);
+    if (held == 0 || held == SUSAMUNE_GHOST_V4_HELD_UNKNOWN ||
+        held > track.attachmentCount) {
+        return;
+    }
+    const SusamuneGhostAttachmentDescriptor &descriptor =
+        track.attachments[held - 1];
+    if (objectId) {
+        *objectId = (static_cast<u32>(descriptor.objectId[0]) << 24) |
+                    (static_cast<u32>(descriptor.objectId[1]) << 16) |
+                    (static_cast<u32>(descriptor.objectId[2]) << 8) |
+                    static_cast<u32>(descriptor.objectId[3]);
+    }
+    if (nameKey) {
+        *nameKey = static_cast<u16>(
+            (static_cast<u16>(descriptor.nameKey[0]) << 8) |
+            descriptor.nameKey[1]);
+    }
+}
+
 void setSampleAnimation(Sample &sample, u16 id, u16 phase) {
     const u32 attachments = readU24(sample.animation) & 0x7fu;
     const u32 phaseV4 =
@@ -1045,7 +1079,7 @@ void rollbackBoundarySegment() {
     bumpRecordToken();
 }
 
-void dropLastEmptySegment() {
+__attribute__((noinline)) void dropLastEmptySegment() {
     Segment *segment = lastSegment(sRecord);
     if (!segment || segment->sampleCount != 0) return;
     memset(segment, 0, sizeof(*segment));
@@ -1076,20 +1110,19 @@ bool appendSample(s32 qf) {
         return false;
     }
 
-    if (sRecord.count != 0 &&
-        qf - static_cast<s32>(sRecord.startQf) >
-            static_cast<s32>(SusamuneGhostDurationLimit(sRecord.formatVersion))) {
+    const bool timeLimit = sRecord.count && qf - static_cast<s32>(sRecord.startQf) >
+        static_cast<s32>(SusamuneGhostDurationLimit(sRecord.formatVersion));
+    const bool poseLimit = sRecord.count >= SusamuneGhostPoseLimit(sRecord.formatVersion);
+    if (timeLimit || poseLimit) {
         dropLastEmptySegment();
         sRecording = false;
-        sClockPhase = CLOCK_FINISHED;
-        if (gMenu) gMenu->toast("Ghost: recording limit reached");
-        return false;
-    }
-    if (sRecord.count >= SusamuneGhostPoseLimit(sRecord.formatVersion)) {
-        dropLastEmptySegment();
-        sRecording = false;
-        sClockPhase = CLOCK_FINISHED;
-        if (gMenu) gMenu->toast("Ghost: sample capacity reached");
+        if (GhostRecording::capturing() && sRecord.valid) {
+            // Keep the attempt clock alive after the legacy pose bank fills.
+            sStreamPastPoseLimit = true;
+        } else {
+            sClockPhase = CLOCK_FINISHED;
+            if (gMenu) gMenu->toast(timeLimit ? "Ghost: recording limit reached" : "Ghost: sample capacity reached");
+        }
         return false;
     }
 
@@ -1330,11 +1363,17 @@ bool finishTrackAt(s32 qf) {
 }
 
 void finishStreamRecord(const Track &track);
+void finishStreamTail(s32 storedQf, bool completed);
 
 void finishRecording(s32 qf, bool completed) {
     const s32 storedQf = SusamuneGhostClockMap(&sRecordClock, qf);
     const bool clockWasActive = sClockPhase == CLOCK_ACTIVE;
-    if (sRecording && sRecord.count != 0) {
+    const bool pastLegacyLimit = sRecording && sRecord.valid && storedQf > static_cast<s32>(sRecord.startQf) &&
+        (static_cast<u32>(storedQf) - sRecord.startQf > SusamuneGhostDurationLimit(sRecord.formatVersion) ||
+         sRecord.count >= SusamuneGhostPoseLimit(sRecord.formatVersion));
+    const bool streamTail = GhostRecording::capturing() && (sStreamPastPoseLimit || pastLegacyLimit);
+    if (streamTail) finishStreamTail(storedQf, completed);
+    else if (sRecording && sRecord.count != 0) {
         bool bounded = clockWasActive;
         if (bounded && completed) bounded = finishTrackAt(storedQf);
         sRecord.valid = bounded && sRecord.count >= 2;
@@ -1351,7 +1390,7 @@ void finishRecording(s32 qf, bool completed) {
     sRecording = false;
     sClockLastQf = qf;
     sClockPhase = CLOCK_FINISHED;
-    if (sRecord.valid) finishStreamRecord(sRecord);
+    if (!streamTail && sRecord.valid) finishStreamRecord(sRecord);
 }
 
 void prepareClock(s32 qf) {
@@ -1430,7 +1469,7 @@ void beginAttempt(s32 qf, bool boundaryReset = false) {
     // A pinned library target stays in the playback slot while this independent
     // record slot captures a challenger. Once complete, preserve that challenger
     // across restarts until storage acknowledges it or the pin is released.
-    sRecording = !keepChallenger;
+    sRecording = !keepChallenger && gSettings.ghostRecordingEnabled();
     prepareClock(qf);
     if (sRecording && appendSegment()) startEpochSamples(qf);
     if (keepChallenger && !sChallengerNotified && gMenu) {
@@ -1606,7 +1645,8 @@ void updateProvisionalPlayback(s32 qf) {
     updatePlayback(qf);
 }
 
-bool sampleObserverTrack(const Track &track, u16 segmentIndex, s32 qf,
+template <typename PoseTrack>
+bool sampleObserverTrack(const PoseTrack &track, u16 segmentIndex, s32 qf,
                          u32 *cursor, s32 *cursorQf, TVec3f *position,
                          s16 *yaw, u16 *animationId, u16 *animationPhase,
                          u8 *yoshi, u32 *heldObjectId, u16 *heldNameKey) {
@@ -1615,7 +1655,7 @@ bool sampleObserverTrack(const Track &track, u16 segmentIndex, s32 qf,
         segmentIndex >= track.segmentCount) {
         return false;
     }
-    const Segment &segment = track.segments[segmentIndex];
+    const auto &segment = track.segments[segmentIndex];
     if (segment.sampleCount == 0 || qf < static_cast<s32>(segment.startQf) ||
         qf > static_cast<s32>(segment.endQf)) {
         return false;
@@ -2147,11 +2187,11 @@ const char *standaloneRouteName(u8 area) {
     }
 }
 
-void formatTrackName(const Track &track, char *out, u32 size) {
+__attribute__((noinline)) void formatTrackName(const Track &track, char *out, u32 size) {
     if (!out || size == 0) return;
     out[0] = '\0';
     const u32 duration = track.endQf - track.startQf;
-    const u32 millis = (duration * 1001u) / 120u;
+    const u32 millis = static_cast<u32>(static_cast<u64>(duration) * 1001u / 120u);
     char route[32];
     route[0] = '\0';
 
@@ -2203,13 +2243,46 @@ void formatTrackName(const Track &track, char *out, u32 size) {
     }
 }
 
-void finishStreamRecord(const Track &track) {
-    if (!GhostRecording::capturing() || !track.valid || track.count < 2) return;
+bool finishStreamRecord(const Track &track, u32 end, u32 result, u32 flags) {
+    if (!GhostRecording::capturing() || !track.valid || track.count < 2 || end <= track.startQf)
+        return false;
     GhostRecording::Info info = {};
-    info.ownerToken=sRecordToken;info.startQf=track.startQf;info.endQf=track.endQf;info.resultQf=track.resultQf;info.runFlags=track.runFlags;
-    info.routeVariant=track.parentEpisode;info.area=track.area;info.episode=track.episode;info.parent=track.routeParentArea;info.routeFlags=track.routeFlags;
-    info.sourceProfile=track.sourceProfile;info.splitCount=track.splitCount;memcpy(info.splits,track.splits,sizeof(info.splits));formatTrackName(track,info.name,sizeof(info.name));
-    GhostRecording::finish(info);
+    info.ownerToken = sRecordToken;
+    info.startQf = track.startQf;
+    info.endQf = end;
+    info.resultQf = result;
+    info.runFlags = flags;
+    info.routeVariant = track.parentEpisode;
+    info.area = track.area;
+    info.episode = track.episode;
+    info.parent = track.routeParentArea;
+    info.routeFlags = track.routeFlags;
+    info.sourceProfile = track.sourceProfile;
+    while (info.splitCount < track.splitCount && track.splits[info.splitCount].qf <= end) {
+        info.splits[info.splitCount] = track.splits[info.splitCount];
+        ++info.splitCount;
+    }
+    Track displayTrack = track;
+    displayTrack.endQf = end;
+    displayTrack.runFlags = flags;
+    formatTrackName(displayTrack, info.name, sizeof(info.name));
+    return GhostRecording::finish(info);
+}
+
+void finishStreamRecord(const Track &track) {
+    finishStreamRecord(track, track.endQf, track.resultQf, track.runFlags);
+}
+
+void finishStreamTail(s32 storedQf, bool completed) {
+    if (storedQf < static_cast<s32>(sRecord.endQf) || storedQf <= 0) return;
+    u32 flags = sRecord.runFlags;
+    if (gQFTTimer.practiceAssisted()) flags |= SUSAMUNE_GHOST_RUN_ASSISTED | SUSAMUNE_GHOST_RUN_TAS;
+    if (completed) flags &= ~SUSAMUNE_GHOST_RUN_INCOMPLETE;
+    else flags |= SUSAMUNE_GHOST_RUN_INCOMPLETE;
+    const u32 result = completed ? static_cast<u32>(storedQf) : SUSAMUNE_GHOST_RESULT_QF_NONE;
+    if (finishStreamRecord(sRecord, storedQf, result, flags) && completed &&
+        !(flags & (SUSAMUNE_GHOST_RUN_ASSISTED | SUSAMUNE_GHOST_RUN_TAS)))
+        sStreamResultQf = storedQf;
 }
 
 enum SaveSource {
@@ -2635,7 +2708,7 @@ void beforeDirect() {
     if (TMovieDirector *movie = RetailInput::movieDirector()) {
         // Watch is pose playback. Skip movies without feeding its raw exit bind
         // or accepting the movie's later dialogs.
-        if (observerRunning() && (movie->mFlags & 1) &&
+        if ((observerRunning() || GhostComparisonNative::displaying()) && (movie->mFlags & 1) &&
             movie->mState >= 0 && movie->mState <= 1 &&
             movie->mGamePad == gpApplication.mGamePads[0] && movie->mGamePad)
             movie->mGamePad->mFrameMeaning |= 0x20;
@@ -2678,6 +2751,24 @@ void afterDirect(s32 appState) {
 }
 
 void update() {
+    if (GhostComparisonNative::displaying()) {
+        auto *director = RetailInput::stageDirector();
+        const bool nativePause = director && director->mCurState == TMarDirector::STATE_PAUSE_MENU;
+        const bool settled = director && director->_260 != 0 &&
+            (director->mCurState == TMarDirector::STATE_NORMAL || nativePause ||
+             ((director->mCurState == TMarDirector::STATE_INTRO_CLOSING || director->mCurState == TMarDirector::STATE_GAME_STARTING) &&
+              GhostComparisonNative::introPlan())) && OSIsThreadTerminated(&gSetupThread);
+        if (settled) captureLiveRoute();
+        GhostComparisonNative::tick({static_cast<unsigned short>(sLiveArea << 8 | sLiveEpisode),
+                sLiveRouteParentArea, sLiveRouteFlags, static_cast<int>(sLiveParentEpisode)},
+            settled && sLiveRouteValid, director ? static_cast<int>(director->unk58) : 0,
+            sFrameFrozen || nativePause || (gMenu && gMenu->shown()), JUTGamePad::mPadStatus[0].mButton);
+        return;
+    }
+    if (GhostComparisonNative::loading()) {
+        sGhostVisible = sSecondaryGhostVisible = false;
+        return;
+    }
     if (ReplaySession::blocksResults()) {
         sRecording = false;
         sGhostVisible = sSecondaryGhostVisible = false;
@@ -2785,6 +2876,10 @@ void update() {
     }
 
     updateRestoredRecorder();
+    if (!gSettings.ghostRecordingEnabled() && (sRecording || sPendingContinueRecording)) {
+        sRecording = sPendingContinueRecording = false;
+        if (!sRecord.completed) clearRecord();
+    }
     s32 qf;
     bool stopped;
     if (!gQFTTimer.currentQf(&qf, &stopped) || !gpMarDirector) {
@@ -2893,7 +2988,7 @@ void update() {
         if (sRecording && !appendSample(qf)) {
             rollbackBoundarySegment();
             sBoundaryPending = false;
-            sClockPhase = CLOCK_FINISHED;
+            sClockPhase = sStreamPastPoseLimit ? CLOCK_ACTIVE : CLOCK_FINISHED;
             updatePlayback(qf);
             return;
         }
@@ -2982,6 +3077,13 @@ void update() {
 }
 
 void draw(Menu *menu) {
+    if (menu && !menu->shown() && GhostComparisonNative::displaying()) {
+        menu->fillBox(392, 22, 236, 42, JUtility::TColor(20, 45, 37, 220));
+        menu->drawText("Visual comparison", 402, 27, 15, 15, JUtility::TColor(255, 239, 165, 255));
+        menu->drawText("R Split Z Time " SUSAMUNE_GLYPH_LEFT " Rewind B+Start",
+                       402, 46, 10, 10, JUtility::TColor(242, 245, 229, 255));
+        return;
+    }
     if (!menu || menu->shown() ||
         !displayEnabled()) {
         return;
@@ -3001,7 +3103,6 @@ void draw(Menu *menu) {
                 drawObserverPath(menu, sObserverSecondary, sObserverSecondarySegment, true);
         }
     }
-    GhostScrub::drawStatus(menu);
 
     static const u8 opacity[] = {64, 128, 192, 255};
     u8 choice = gSettings.get(SETTING_GHOST_OPACITY);
@@ -3021,7 +3122,7 @@ void draw(Menu *menu) {
 }
 
 void invalidateForAssist() {
-    if (!sRecording || sAttemptSerial != gQFTTimer.attemptSerial() ||
+    if ((!sRecording && !sStreamPastPoseLimit) || sAttemptSerial != gQFTTimer.attemptSerial() ||
         (sRecord.runFlags & SUSAMUNE_GHOST_RUN_TAS)) return;
     sRecord.runFlags |= SUSAMUNE_GHOST_RUN_ASSISTED | SUSAMUNE_GHOST_RUN_TAS;
     bumpRecordToken();
@@ -3078,7 +3179,7 @@ void captureInput(const SusamunePracticeInput &input) {
 }
 
 void captureSplit(u16 route, u8 endpoint, s32 absoluteQf) {
-    if (observerStatsSuppressed() || (!sRecording && !sRecord.completed) ||
+    if (observerStatsSuppressed() || (!sRecording && !sRecord.completed && !sStreamPastPoseLimit) ||
         sAttemptSerial != gQFTTimer.attemptSerial() || absoluteQf < 0 ||
         route >= SUSAMUNE_SPLIT_STATS_ROUTE_COUNT ||
         endpoint != sRecord.splitCount ||
@@ -3205,11 +3306,81 @@ bool inspectFile(const void *data, u32 size, SusamuneGhostFileHeader *header) {
     (void)data;(void)size;if(header)*header={};return false;
 }
 
+bool pinProjectedRace(const GhostTraceRaceProjection::Track &projection,
+                      const void *manifest, u32 bytes, bool imported) {
+    if (GhostComparisonNative::displaying()) return false;
+    if (!manifest || bytes != MS_RECORDING_MANIFEST_BYTES ||
+        !projection.poses || !projection.segments || !projection.attachments ||
+        projection.poseCount < 2 || projection.poseCount > kMaxSamples ||
+        !projection.segmentCount || projection.segmentCount > kMaxSegments ||
+        projection.attachmentCount > SUSAMUNE_GHOST_V4_ATTACHMENT_DESCRIPTOR_COUNT ||
+        !GhostMemory::ready() || !sPlayback.samples || !sPlayback.segments ||
+        sObserverPhase != OBSERVER_OFF || GhostWorldRuntime::busy() ||
+        (sPlayback.valid && sPlayback.pb && !sPlayback.saved))
+        return false;
+    const auto *source = static_cast<const u8 *>(manifest);
+    if (MsRecordingWord(source) != MS_RECORDING_MANIFEST_MAGIC ||
+        MsRecordingWord(source + 32) != *reinterpret_cast<const volatile u32 *>(0x80000000u) ||
+        source[190] > SUSAMUNE_GHOST_SPLIT_MAX_COUNT)
+        return false;
+
+    // The projector exposes these borrowed buffers only after verified EOF.
+    const auto &first = projection.segments[0];
+    if (!GhostVisualProvider::stopActive()) return false;
+    clearTrack(sPlayback);
+    memcpy(sPlayback.samples, projection.poses, projection.poseCount * sizeof(Sample));
+    memcpy(sPlayback.segments, projection.segments, projection.segmentCount * sizeof(Segment));
+    memcpy(sPlayback.attachments, projection.attachments,
+           projection.attachmentCount * sizeof(sPlayback.attachments[0]));
+    sPlayback.formatVersion = SUSAMUNE_GHOST_FILE_VERSION_V4;
+    sPlayback.count = projection.poseCount;
+    sPlayback.segmentCount = projection.segmentCount;
+    sPlayback.attachmentCount = projection.attachmentCount;
+    sPlayback.area = first.routeArea;
+    sPlayback.episode = first.routeEpisode;
+    sPlayback.routeParentArea = first.routeParentArea;
+    sPlayback.routeFlags = first.routeFlags;
+    sPlayback.parentEpisode = first.routeVariant;
+    sPlayback.sourceRegion = source[37];
+    sPlayback.sourceProfile = source[38];
+    sPlayback.startQf = imported ? first.startQf : MsRecordingWord(source + 56);
+    sPlayback.endQf = imported ? projection.segments[projection.segmentCount - 1].endQf
+                               : MsRecordingWord(source + 60);
+    sPlayback.resultQf = imported ? SUSAMUNE_GHOST_RESULT_QF_NONE : MsRecordingWord(source + 52);
+    sPlayback.runFlags = MsRecordingWord(source + 28);
+    const u32 restricted = SUSAMUNE_GHOST_RUN_TAS | SUSAMUNE_GHOST_RUN_ASSISTED |
+        SUSAMUNE_GHOST_RUN_SAVESTATE_USED | SUSAMUNE_GHOST_RUN_FAST_FORWARD_USED |
+        SUSAMUNE_GHOST_RUN_CUSTOM_ROUTE;
+    const bool eligibleClock = !imported && (sPlayback.runFlags & restricted) == 0;
+    if (eligibleClock) {
+        const u32 schema = MsRecordingWord(source + 184);
+        const u16 route = MsRecordingHalf(source + 188);
+        sPlayback.splitCount = source[190];
+        for (u8 i = 0; i < sPlayback.splitCount; ++i)
+            sPlayback.splits[i] = {MsRecordingWord(source + 192 + 4 * i), schema, route, i, 0};
+    }
+    sPlayback.completed = sPlayback.resultQf != SUSAMUNE_GHOST_RESULT_QF_NONE &&
+        !(sPlayback.runFlags & SUSAMUNE_GHOST_RUN_INCOMPLETE);
+    sPlayback.valid = sPlayback.saved = true;
+    sPlaybackPinned = true;
+    sPinRouteCheckPending = false;
+    sGhostVisible = false;
+    bumpPlaybackToken();
+    sPlaybackRaceSource = eligibleClock && sPlayback.completed ? RACE_SOURCE_PERSONAL : RACE_SOURCE_NONE;
+    sPlaybackRaceToken = sPlaybackToken;
+    clearRaceContext();
+    captureLiveRoute();
+    captureRaceContext();
+    rewindPlayback();
+    return true;
+}
+
 bool importPlayback(const void *data, u32 size, bool imported) {
     (void)data;(void)size;(void)imported;return false;
 }
 
 bool beginObserverPreparation(bool twoGhosts) {
+    if (GhostComparisonNative::loading() || GhostComparisonNative::displaying()) return false;
     TMarioGamePad *pad = gpApplication.mGamePads[0];
     if (!gpMarDirector || !pad || !LevelWarp::readyForOnlineRace() ||
         gSettings.getBool(SETTING_DISABLE_WARPS)) {
@@ -3227,6 +3398,62 @@ bool beginObserverPreparation(bool twoGhosts) {
     sObserverPhase = twoGhosts ? OBSERVER_PREPARING_TWO
                                : OBSERVER_PREPARING_ONE;
     return true;
+}
+
+bool renderComparedPose(const GhostComparison::Sample &source, GhostVisualProvider::Frame &out) {
+    const auto &bank = *source.bank;
+    const auto &metadata = *source.metadata;
+    struct PoseTrack {
+        const SusamuneGhostPoseSample *samples;
+        const SusamuneGhostSegment *segments;
+        const SusamuneGhostAttachmentDescriptor *attachments;
+        unsigned segmentCount, attachmentCount;
+        u16 formatVersion;
+    };
+    const PoseTrack track = {bank.poses, bank.segments, metadata.attachments,
+        metadata.segmentCount, metadata.attachmentCount, SUSAMUNE_GHOST_FILE_VERSION_V4};
+    out = {};
+    auto &cursor = *source.cursor;
+    auto &visual = out.visual;
+    TVec3f position;
+    if (!sampleObserverTrack(track, static_cast<u16>(source.segment), source.qf,
+            &cursor.pose, &cursor.qf, &position, &visual.yaw, &visual.animationId,
+            &visual.animationPhase, &visual.yoshi, &visual.heldObjectId, &visual.heldNameKey))
+        return false;
+    visual.x = position.x;
+    visual.y = position.y;
+    visual.z = position.z;
+    visual.visualQf = static_cast<u32>(source.qf);
+    visual.visible = true;
+    out.runFlags = metadata.runFlags;
+    return true;
+}
+
+bool comparisonBanks(GhostComparisonLoad::Projection::Storage (&out)[2]) {
+    if (hasUnsavedPB() || (sRecord.pb && !sRecord.saved) || (sPlayback.pb && !sPlayback.saved) ||
+        observerRunning() ||
+        sObserverPhase == OBSERVER_PREPARING_ONE || sObserverPhase == OBSERVER_PREPARING_TWO ||
+        GhostWorldRuntime::busy() || ReplaySession::blocksResults() ||
+        gSettings.getBool(SETTING_DISABLE_WARPS) || !LevelWarp::readyForOnlineRace() ||
+        !sRecord.samples || !sPlayback.samples || !sRecord.segments || !sPlayback.segments)
+        return false;
+#if TIMEWARP_LIVE_RACING
+    if (LiveRace::status().active) return false;
+#endif
+    out[0] = {sPlayback.samples, reinterpret_cast<SusamuneGhostSegment *>(sPlayback.segments),
+        kMaxSamples, kMaxSegments};
+    out[1] = {sRecord.samples, reinterpret_cast<SusamuneGhostSegment *>(sRecord.segments),
+        kMaxSamples, kMaxSegments};
+    return true;
+}
+
+void comparisonBanksPublished() {
+    clearPlayback();
+    clearRecord();
+    sRecording = false;
+    StageLoader::cancel();
+    ILing::invalidateForAssist();
+    Records::invalidateAttempt();
 }
 
 bool importObserverTrack(const void *data, u32 size, bool secondary) {
@@ -3368,7 +3595,7 @@ bool takeOverObserver() {
 }
 
 bool displayEnabled() {
-    return observerRunning() || gSettings.getBool(SETTING_GHOST_DISPLAY);
+    return GhostComparisonNative::displaying() || observerRunning() || gSettings.getBool(SETTING_GHOST_DISPLAY);
 }
 
 bool observerActive() {
@@ -3561,6 +3788,7 @@ bool recordedCameraView(GhostCamera::View *out) {
 }
 
 bool observerStatsSuppressed() {
+    if (GhostComparisonNative::displaying()) return true;
     return observerRunning() || sObserverCleanupWarp;
 }
 
@@ -3569,6 +3797,7 @@ bool observerCleanupPending() {
 }
 
 bool observerPreparing() {
+    if (GhostComparisonNative::loading()) return true;
     return sObserverPhase == OBSERVER_PREPARING_ONE ||
            sObserverPhase == OBSERVER_PREPARING_TWO;
 }
@@ -3646,6 +3875,8 @@ bool bindRaceContext(s16 ilEntry, s32 startingPbQf) {
 #if TIMEWARP_LIVE_RACING
 bool renderVisualState(unsigned int runner, VisualState *out) {
     if (ReplaySession::blocksResults()) return false;
+    if (GhostComparisonNative::displaying())
+        return out && GhostComparisonNative::visual(runner, *out);
     if (const auto *group = LiveRace::groupState()) {
         if (!observerPreparing() && !observerStatsSuppressed())
             return runner + 1 < group->config.players && LiveGhost::visualStateFor(runner, out);
@@ -3790,13 +4021,27 @@ bool hasSaveableTrack() {
 }
 void prepareStreamDeparture(bool keepIncomplete) {
     if (!GhostRecording::capturing()) return;
+    if (keepIncomplete && sStreamPastPoseLimit) {
+        s32 qf;
+        if (!gQFTTimer.currentQf(&qf)) qf = sRecordClock.liveQf;
+        finishStreamTail(SusamuneGhostClockMap(&sRecordClock, qf), false);
+        return;
+    }
     if (sRecord.valid && sRecord.count>=2 &&
         (keepIncomplete || (sRecord.completed && sClockPhase==CLOCK_FINISHED)))
         finishStreamRecord(sRecord);
     else GhostRecording::cancelActive();
 }
 void prepareStreamDeparture() {
-    if (!GhostRecording::automaticCapture() || !hasSaveableTrack()) prepareStreamDeparture(true);
+    // Save Latest can be pressed before the first usable motion samples arrive.
+    if (!sStreamPastPoseLimit && (!sRecord.valid || sRecord.count < 2)) return;
+    // A normal retry can offer the previous completed ghost. An active TAS
+    // is itself the take the player is asking to save.
+    const bool currentTas = (sRecording || sStreamPastPoseLimit) && !sRecord.completed &&
+        sAttemptSerial == gQFTTimer.attemptSerial() &&
+        ((sRecord.runFlags & SUSAMUNE_GHOST_RUN_TAS) || gQFTTimer.practiceAssisted());
+    if (currentTas) sRecord.runFlags |= SUSAMUNE_GHOST_RUN_ASSISTED | SUSAMUNE_GHOST_RUN_TAS;
+    if (currentTas || !GhostRecording::automaticCapture() || !hasSaveableTrack()) prepareStreamDeparture(true);
 }
 
 bool copySaveableName(char *out, u32 size, u32 *outToken) {
@@ -3943,6 +4188,12 @@ bool discardUnsavedPB(u32 token) {
 }
 
 bool markCurrentRecordingPB(s32 resultQf) {
+    if (!gSettings.ghostRecordingEnabled()) return false;
+    if (resultQf >= 0 && resultQf == sStreamResultQf && GhostRecording::ownsSession()) {
+        if (!sRecord.pbToken) sRecord.pbToken = nextPBToken();
+        GhostRecording::protect(sRecordToken, sRecord.pbToken);
+        return GhostRecording::protectedToken(sRecord.pbToken);
+    }
     if (resultQf < 0 || !sRecord.valid || !sRecord.completed ||
         (sRecord.runFlags & (SUSAMUNE_GHOST_RUN_ASSISTED |
                              SUSAMUNE_GHOST_RUN_TAS)) ||
@@ -4173,10 +4424,14 @@ bool savestateRestoreSpans(const SavestateData &data,
 }
 
 bool captureSavestate(SavestateData &out,
-                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount]) {
+                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount], bool optionalTrack) {
     memset(spans, 0, sizeof(spans));
     StateCodec::ReadSpan (&core)[3] = *reinterpret_cast<StateCodec::ReadSpan (*)[3]>(spans);
-    if (!captureSavestate(out, core)) return false;
+    if (!captureSavestate(out, core)) {
+        if(!optionalTrack)return false;
+        out={};
+        memset(spans,0,sizeof(spans));
+    }
     if (!rngControlCaptureSavestate(out.words + kSavedRngWord, RNG_CONTROL_SAVESTATE_DATA_WORDS)) return false;
     if (out.words[126]) spans[3] = {GhostCamera::prefix(sRecord.samples), out.words[126]};
     if (out.words[124]) spans[4] = {GhostContext::prefix(sRecord.samples), out.words[124]};
@@ -4249,6 +4504,7 @@ void restoreSavestate(const SavestateData &data) {
 }
 
 void onSavestateLoaded() {
+    GhostComparisonNative::stop();
     GhostStageContext::invalidateAfterRestore();
     GhostCamera::beginFrame();
     memset(&sRecordClock, 0, sizeof(sRecordClock));

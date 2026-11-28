@@ -27,6 +27,9 @@ __declspec(dllexport) void warmSize(unsigned bytes){testFiles[WRITER->prepare.fi
 __declspec(dllexport) void warmSyncFailure(unsigned value){failSync=value;}
 __declspec(dllexport) void warmReaders(unsigned value){readerActive=value;}
 __declspec(dllexport) unsigned warmCloseCalls(void){return prepareCloseCalls;}
+static u32 warmPreviousDiscTick;
+__declspec(dllexport) void warmDiscRequest(void){warmPreviousDiscTick=DILastReadTick;pendingDisc=1;}
+__declspec(dllexport) void warmDiscDone(void){pendingDisc=DI_IRQ=0;DILastReadTick=warmPreviousDiscTick;}
 __declspec(dllexport) void warmClock(unsigned value){clockTick=value;}
 __declspec(dllexport) void warmCachePending(void){WRITER->references.valid=WRITER->references.failed=WRITER->references.active=0;}
 __declspec(dllexport) unsigned warmCacheValid(void){return WRITER->references.valid;}
@@ -272,6 +275,19 @@ class WarmWriterTests(unittest.TestCase):
             self.lib.warmBackground(12)
             self.assertEqual(self.response()[4],1,reason)
             self.assertIsNone(self.file())
+
+    def test_disc_request_takes_priority_over_preparing_a_new_file(self):
+        self.request()
+        try:
+            self.lib.warmPermit(1, 0)
+            self.lib.warmBackground(1)
+            self.lib.warmDiscRequest()
+            self.lib.warmPermit(1, 0)
+            self.lib.warmBackground(12)
+            self.assertEqual(self.response()[4], 1)
+            self.assertIsNone(self.file())
+        finally:
+            self.lib.warmDiscDone()
 
     def test_fresh_preparation_takes_priority_over_pending_bloom_scan(self):
         self.request()

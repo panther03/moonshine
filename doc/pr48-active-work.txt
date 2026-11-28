@@ -1,0 +1,458 @@
+PR48 active work, 2026-10-28 (local user date)
+
+User has authorized: one detailed 10-minute ghost format using reclaimed memory;
+shared faint menu separators; guidebook styling for SD states; fix failed
+savestate overwrites and slow fallback loads; a test-only remote Wii controller;
+a PC Capture RAM button that pauses gameplay until network transfer completes.
+Add useful diagnostics. No subagents. Do not drop original goals.
+
+SD is mounted D:. User exported three exact PAL snapshots, now preserved and
+fully CRC/decoded under build/pr48-state-overwrite/captures:
+state_00000022.mss = Gelato 8, Deflate 6386402 bytes;
+state_00000023.mss = Bianco 5, Quick 7569357;
+state_00000024.mss = Noki 1, Quick 8292974.
+Snapshots are version 18. RAM pool still 23461888 bytes. Both repeated overwrite
+attempts failed; clearing only slot 1 made the SAME Gelato save succeed slowly.
+Its resulting file was ~2.3 KiB smaller than the previous slot: final capacity
+was not the sole issue. User also reported slow load. A suspected crash was
+withdrawn immediately. Keep original SD files and all checkpoints intact.
+
+Actual PPC compressor benchmark in game-free owned Dolphin:
+build/pr48-state-overwrite/ppc-comparison.json. Normal acceleration 8 exactly
+reproduces exported Bianco/Noki streams. Gelato Quick is 8495202 bytes; tighter
+acceleration 1 is 7448719. Bianco a1=6695455, Noki a1=7392614. Candidate alone
+still did not fit physical banks. New retained-block LZ4 refinement plus a1
+candidate DID fit production pool with exact exports, preserving all raw bytes,
+generations and restore filters; 1944992 bytes tail free in host replay.
+See exact-pool-result.json and exact-pool-refined.log. Do not call this Wii timing.
+
+Implemented, not yet built/deployed:
+- state_codec.cpp: quickLz4Block optional acceleration default8; compact deferred
+  encoder; bounded refineQuickBlock that decodes one old block and re-encodes a1.
+- state_quick_replay.cpp/hxx: refineRetained uses existing Plan scratch, preflights
+  all roots, then only shrinks independently encoded blocks at their old offsets.
+  Preserves raw data and generations, updates every referencing root checksum/tag;
+  invalidates Adler cache. Every refusal precedes writes; commit deterministic.
+- savestate.cpp: QuickReplayContext.compact, compact callback; compact incoming
+  replay + retained refinement before slow Deflate fallback. Syncs sSlots metadata.
+- scripts/test_state_quick_replay.py fixed stale VerifyCache -> AdlerCache fixture
+  and added refinement shared-block, alias, corrupt-payload, no-gain tests: 14 pass.
+Need further targeted codec/integration tests and actual PPC/game/Wii run.
+
+Menu work implemented but NOT finished:
+- MenuTheme::listRow tracks prior row; shared drawValueRowColored and Creation use
+  faint separators, respecting section breaks, selected rows and multi-line rows.
+- Shared selectionFrame deduplicates three-layer gold trim; same alpha/colours.
+- SD states drawSD now calls MenuTheme::panel(..., TabPad) instead of old title.
+- fillMenuBox now uses existing MenuTheme::hand helper.
+- pinned_cold_extensions.py lists new listRow + selectionFrame; moved fullScreen
+  Online helper out of small menu extension to main cold span.
+All emulator builds passed BEFORE latest codec/SD/hand changes. JP console link
+passed but packing still 352 bytes over 651264 ceiling (651616). No larger
+reservation allowed. Need consolidate/pack enough code, especially new codec.
+Do not say all regional builds passed. Preserve builds and receipts.
+Fresh builds: build/pr48-menu-polish/{emu,console}. Normal telemetry OFF.
+Private preview script/client prepared there; NOT started yet. Reuses owned
+Dolphin fixture and creates ONE temp ISO, auto-deletes it after stop. No user
+credentials copied. Need visual review of dense lists, Creation, search/ghost
+multi-line rows, SD states. JP runtime script folder runtime-jp1 is not created.
+
+Memory pilot r4 IS installed and verified, 17 files:
+D:/Apps/moonshine_memory_monitor, backup build/pr48-qf-ghost/sd-before-r4.
+ZIP build/share/Moonshine-Memory-Monitor-r4.zip SHA256
+011c22aaa5331ea4f10b42210d7be7740777db427a50f27ec3c5e84a521f8c66.
+PAL/US only, new launcher and mod. Game memory test claims 1.875MiB upper +
+384KiB native ARAM tail, with real allocator ownership and live BAT checks.
+Actual Wii PAL passed 414+ complete write/read passes through many areas and
+savestates, zero mismatches. Export itself verified state data. Reset/title
+lifetime has NOT yet been separately confirmed by user. Pattern coverage proof
+is in wii-reservation-*.json and Gelato observations under pr48-qf-ghost.
+Current memory monitor has r4 decoder/DLL, same code CB28-ZYEZ-ZFAW-L2,
+http://127.0.0.1:8768/, PC192.168.2.10 UDP48223, Wii192.168.2.40.
+Service pid file under build/pr48-live-memory/live-session-20261028-1.
+Remote input / full RAM transfer NOT implemented yet. r4 has allocation capture
+OFF to save code; its page tells user checks run automatically.
+
+Next private build needs remote opt-in on Wii, physical pad override, packet
+expiry/release, source/session binding, and PC control API. Raw PADRead wrapper
+at JUTGamePad::read+0x1c can follow existing owned Dolphin fixture pattern, but
+must call real PADRead and preserve other pads. Do not accept remote commands
+from ordinary online opponents. No input means neutral, not a stuck button.
+Capture RAM needs bulk transfer (64-byte telemetry is much too slow), bounded
+readable ranges, explicit capture/CRC/missing-range metadata, cancellation and
+previous pause state preservation. Do not blindly flush MEM2: ARM/PPC cache
+ownership matters. No arbitrary-address read/write endpoint. Raw dumps may
+contain account tokens: keep private, never add them to release ZIPs.
+
+Original detailed QF recorder remains unfinished: ghost_qf.h drafted but not
+compiled/tested/integrated. Proposed external 32KiB CPU codec area and larger
+file streaming are still implementation work. Do not claim it is enabled.
+
+
+LATEST: Refine implementation is integrated into saveSharedCandidate now. The
+exact pool experiment passed after refining retained Quick roots: final high
+water 21516896, tail free 1944992. All raw states/restore filters/generations
+preserved. New helper uses two-pass preflight+deterministic shrinking in place;
+no allocations after commit starts. saveSharedCandidate tries normal Quick,
+compact Quick replay, refinement of other slots then compact replay, before
+old Deflate fallbacks. These code changes are not built/deployed yet. 14 replay
+unit tests pass (including new refinement cases); codec suite 37 passed with
+2 legacy skipped cases. Actual PowerPC comparison completed and both owned
+Dolphin benchmark processes were stopped. User reports slow loads too; do not
+claim hardware latency fixed until Wii test.
+
+User additionally explicitly authorized remote controller in next build and
+any needed diagnostics, then requested a full RAM network dump with pause
+until done; a PC button is acceptable. Promised PC Capture RAM with progress,
+Cancel, previous pause restoration and explicit captured/missing ranges.
+Remote controller and bulk RAM dump remain UNIMPLEMENTED. Current r4 only
+receives memory data, no remote PAD input, no full RAM transfer.
+
+User sent handoff-to-moonshine-dev-3.md; copied and SHA recorded under
+build/pr48-ghost-handoff; all 21 requests/feasibility caveats saved to
+doc/ghost-viewer-handoff-3-intake.txt. Optional future work, do not distract
+from current next-build work. Priorities 2 object hash, 5 RNG log, 1 Mario
+oracle, then 7 segment state and 13 disc identity. The file claims prior items
+done/underway but this is untrusted assumptions, not completion evidence.
+
+Most recent memory confidence told user: 9/10 for tested Wii/PAL, 2.25MiB
+(~2.36MB), 400+ clean passes, native ARAM allocation leaves ~46KiB. Need explicit
+reset/reboot and broader hardware tests before universal proof.
+
+Menu SD drawSD now explicitly calls MenuTheme::panel(... TabPad). fillMenuBox
+uses MenuTheme::hand helper. Common listRow tracking and shared selectionFrame
+remain implemented. Latest normal builds predate codec/refinement + SD changes;
+JP console still had 352-byte container overrun before these additions. Do not
+claim ready/build success. Need solve code budget, then visual QA and package.
+
+Possible architectural lead (NOT implemented): move whole immutable mod staging
+blob into newly verified upper MEM2, reclaim its OLD 0x9F000 staging window for
+QF data. A 0xA7000 maximum new blob allows 32KiB code growth while preserving
+exact proposed detailed-ghost bank budget: each bank gets upper remainder/2
+0x9C800 + old-code-window/2 0x4F800 + ARAM/2 0x30000 = 0x11C000. This avoids a
+separate ad-hoc codec sidecar. Must audit loader boot boundaries before any high
+write, instruction BATs (r4 checked data BATs only), warm-reset reinjection,
+model-asset vault owners, and Dolphin bootstrap. Unknown hardware must fail
+closed; private PAL/US first if needed. No actual memory-map changes yet.
+Alternative unused JP-font window on PAL/US was only considered; not implemented.
+Do not silently steal JP fonts or change MEM1 arena/state/cache capacities.
+
+Kernel space: text currently ~0x5EBD8 of0x60000; data/BSS exactly full. Avoid new
+static kernel buffers. Full RAM streaming likely needs a bulk TCP job using
+existing network/HTTPS worker stack/work buffers under exclusive ownership;
+ordinary 64-byte telemetry is too slow. Cache-line ownership is crucial.
+
+User steering 2026-10-29: drop the full per-tick Mario-state trace (handoff item 1). Compact action/momentum work and the one-off RAM dump remain in scope. Do not treat this as cancelling other ghost or diagnostic work.
+
+
+END-OF-NIGHT CHECKPOINT, 2026-10-29
+User needs to turn PC off for sleep. Told them realistically another hour or
+more, not ready for SD installation. Do NOT claim r5 is finished. Preserve the
+existing r4 SD app and original states. Latest stable delivered build is r4.
+
+Latest scope steering:
+- User reversed the earlier no-full-Mario-trace decision for an EXPERIMENTAL
+  streamed SD capture: wants broad state/sound/particle data, temp file deleted
+  on reset, background writes. Full-world playback inside Moonshine was briefly
+  requested, then explicitly deferred: "for now don't worry about that, just get
+  the ghost test working." Prioritize a working, honestly labelled capture test.
+- Remote controller and PC paused full-RAM dump remain authorized but queued;
+  do not delay the immediate SD capture build for those or implement playback.
+- Normal precise ten-minute ghost format remains an earlier active objective,
+  NOT enabled. Experimental .msgt traces are separate, not playable .smsghosts.
+
+New SD capture implementation (NOT validated/deployed):
+include/susamune/ghost_trace.h/.hxx, src/ghost_trace.cpp,
+launcher/kernel/GhostTraceStorage.c/.h.
+CMake option MOONSHINE_GHOST_TRACE (default OFF), requires guarded QF memory,
+telemetry and pattern pilot OFF. Hooked init/frame/movement and private session
+commands; native FAT service inserted only in the no-DI-IRQ branch.
+Two 512KiB buffers use each upper primary part (at +0x8000 and +0xF4000 relative
+to 0x93400000). Actor cache uses the native-owned 384KiB ARAM block, 1024 entries
+x384 bytes. Trace control moved to BUFFER0+512KiB (0x93488000), ARM writer at
++0x200, PPC state at +0x4000. Blob delta cache starts CONTROL+0x8000. Do not use
+the upper first32KiB as data: it is now an OPTIONAL EXECUTABLE CODE prefix.
+The trace format is MSTR v1, .part -> .msgt on explicit Keep, discard on attempt
+serial change. Header/chunk fields BE, checksum FNV1a32. 16KiB FatFS slices.
+Current captured streams: frame/VI/RNG seed, per-movement Mario prefix0x174 and
+camera prefix0x260, flags, delta actor base/SpineEnemy prefixes, full FLUDD/Yoshi
+blobs. Capabilities are explicit. Per-QF PAD inputs, sound/particle hooks are
+NOT yet added; do not claim "literally everything". Initial scope/coverage must
+be honest. Full-world playback is deliberately deferred.
+
+Trace lifecycle still needs tests/fixes:
+- Host fake FatFS tests for Start/Keep/Discard, two-buffer ACK ownership, stale
+  epochs, short writes, close failure, reset/cancel, canaries, no DI overlap.
+- Bootstrap/state-read guards added; producer source pointers bounded, native
+  list nodes validated before dereference. Recheck all flags/partial buffers.
+- A completed Keep leaves s.command=KEEP but Start checks terminal phase and
+  ack, so should permit another run. Saved/discarded buffers should be cleared
+  for accurate queue status (not done yet).
+- Failed IO currently leaves .part; current producer service still latches
+  error. Review reset/failed/Keep handling before shipping, and add stale-part
+  cleanup on boot. Avoid unlinking anything except owned temporary trace files.
+- Recording CPU metric currently covers frame scan but misses movement/flush
+  time; aggregate honestly before labelling CPU overhead.
+- Add per-QF actual raw/processed pad observations; existing controller source
+  phase must be documented. FrameClock source is pre-Mario/per-director ordering.
+- Record output is diagnostic and has incomplete stream coverage; no playback.
+
+PC monitor changes written, NOT activated:
+peer.cpp accepts MMT5 and operations3..5; monitor.py parses trace page4 and
+record_trace/save_trace/discard_trace; index.html has buttons and metrics,
+visible only with fresh trace telemetry. Need build new DLL, tests, UI check,
+restart into a NEW session directory (preserve r4 logs) with same join code.
+Fix mojibake in monitor.py level separator: read/write files explicitly UTF-8;
+default Windows read_text() was re-encoding it. Prefer ASCII separator.
+
+Code space / optional upper executable prefix:
+First new PAL/US trace build reached only ~500-609B MEM1 free and failed file
+packing around654720 >651264. Added optional TIMEWARP_UPPER_MENU_CODE to place
+compressed code at93400000 (Dolphin71C20000), capacity0x8000; first32KiB was
+already reserved in extra-memory plan. Normal default destination remains
+old0x91CF9000 size0x4100. File window, MEM1 arena, state pool and asset vault DO
+NOT grow. Code-only helpers selected via UPPER_MENU_CODE_FUNCTIONS.
+Updated mod_v4.h to whitelist both destinations and exact capacities;
+mod_bin.h adds MenuCodeAddress; Python mod_transport.menu_capacity and Dolphin
+bootstrap accept the bounded new profile. Kernel Patch.c requires fresh upper
+memory capability before installing this destination. Cache invalidation uses
+bit30 of existing COLD_FLUSH_LEN (bit31=menu present), no new mailbox words:
+0x13003434/38 are already owned by GCNCard/reset! FakeEntryLoad masks both high
+bits and selects93400000/0x400 lines or old91CF9000/0x208 lines.
+Native resetstub explicitly maps IBAT4+DBAT4 90000000->10000000 for256MiB and
+sets HID4 SBE. This supports the upper instruction range; still needs an actual
+runtime/console code-placement check, especially warm reset.
+5 old menu transport tests pass, but add NEW upper-profile install/reset/canary
+and malformed-mapping cases. Current header/global guards keep legacy behavior.
+
+New build: build/pr48-sd-trace/console, PAL/US, upper-code option ON, r5 version.
+Latest upper build failed strict selector inventory because unused event__10GhostTraceFUiPCvUi
+was selected; it has now been removed from selectors, but NOT rebuilt since.
+Normal r5 did not pack. Need solve remaining file space: moving NEW helpers
+from already-compressed MEM1 to upper compressed code mainly frees MEM1, not
+file bytes. Move suitable EXISTING raw cold routines into remaining upper span,
+or use freed MEM1 to retain/compress suitable new-cold routines.
+High-saving raw candidates from PAL receipt:
+ update__5GhostFv3580B (MODULES, not NEW),
+ update__12GhostStorageFv3632B (MODULES),
+ searchEntry__4MenuFUiRQ210MenuSearch5Entryb3468B (NEW_MODULES),
+ update__5ILingFv2972B (MODULES).
+UPPER_MENU_CODE_FUNCTIONS can select existing raw cold funcs; RETAIN_MEM1_PACKED_FUNCTIONS
+only applies to NEW selectors, so searchEntry is a candidate. Respect 32KiB
+extension capacity and protected timer checks. Do not enlarge other reservations.
+Do not claim broader JP build success; normal JP still exceeded its old budget.
+
+Other pending work: menu visual QA, upper-code boot tests, trace host/real-PPC
+capture validation, final Wii package/install/hash verification. Test-only RAM
+patterns are OFF with capture because they would overwrite buffers/code.
+Only after these pass should r5 replace D:/Apps/moonshine_memory_monitor.
+
+No full mod-staging relocation was implemented. Earlier alternative architectural
+ideas in this file were only exploration, not actual memory-map changes.
+
+
+2026-10-29 daytime: resumed and completed core SD trace correctness changes.
+Production PAL/US containers now fit (649952 / 650240 bytes), launcher built.
+PPC emulator capture and automatic restart discard passed; see pr48-sd-trace.
+Native SD hardware timing NOT tested. Preparing verified r5 package/deployment.
+Full details: doc/pr48-sd-capture-r5.txt. Full-world playback still deferred.
+
+R5 DELIVERED 2026-10-29: build/share/Moonshine-SD-Ghost-Capture-r5.zip
+SHA256 dea7d0254cc153d8ab310de6d1d7276177b5b964d0c113e6ca7d0b9f58efe1e1.
+Installed D:/Apps/moonshine_memory_monitor; all16 files verified; backup
+build/pr48-sd-trace/sd-before-r5; receipt sd-install-r5-receipt.json.
+Monitor new session build/pr48-sd-trace/live-session-r5, same port8768 and
+code CB28-ZYEZ-ZFAW-L2. Native peer build memory_peer_trace.dll.
+Owned Dolphin preview stopped; generated ISO removed via cleanup receipt.
+Next: user Wii SD-latency/queue test, actual state overwrite/load timing.
+Not done: full-world playback (deferred), all sound/particle coverage, normal
+precise10min ghosts, remotecontroller, full RAM dump, remaining custom separators.
+
+R6 2026-10-29: user reached game but reported Capture error3 before starting.
+Live page4 proved phaseFAILED,errorPROTOCOL,zero records/capabilities; no PC
+trace request. Found frame() unconditionally queued DISCARD before ARAM native
+ownership existed, with run0 -> backend rejected. Guard cancellation on an
+existing run+START, and service discard on nonzero run. New production-control
+test reproduces r5 fault and passes r6 boot/late-ready/loss/warm-reset lifecycle.
+PAL/US rebuilt with all96 protected timer guards; native writer unchanged.
+Installed r6 over same SD app,16files verified, backup sd-before-r6.
+Receipt build/pr48-sd-trace/sd-install-r6-receipt.json. ZIP r6 kept beside r5.
+Actual Wii startup/SD recording retry is next.
+
+R6 Wii recording succeeded in PAL Plaza:13882908B written,1511frames,108999
+records,zero capture errors,queue fully drained. Peak queue884020/1048576
+(84.3%),longest SD write560.5ms,longest measured capture hook6.139ms. User
+reports gameplay felt normal. Saved private telemetry summary; actual .msgt
+file not yet read from SD. User offered heavy level test; instructed Bianco5
+~1minute, start after entering, stop/save before leaving/reset (reset discards).
+
+R7 delivered2026-10-29. All three realWii tracefiles copied+SHA matched from
+D:/Moonshine data/traces to build/pr48-sd-trace/wii-captures and independently
+verified; verification.json includes record counts/hashes. User says B5/Sirena1
+also felt normal. B5 ~80seconds20.2MB, Sirena1 ~103seconds23.1MB, noerrors.
+Intro attempts had been silently discarded by QFT serialinitialization.
+Added beginAttempt/sameAttempt using read-only currentQf and existing native
+GhostStageContext generation: adopt exactly one intro timer start for same
+stage generation; actualrestart/newgeneration still discards. Tests cover
+this and bootreadiness; timer source/symbols unchanged. R7 installed+verified
+16files,backup sd-before-r7, receipt sd-install-r7-receipt.json.
+Prepared Moonshine-Experimental-SD-Trace-Sample.zip(2,712,725B) for user to
+send to ghostteam: Plaza native trace, schema notes, stdlib reader, capture-time
+source-layout references; experimentalformat/incomplete coverage explicit.
+It has NOT been sent to anyone. Noauthdata included. Ordinary ghostsunchanged.
+Next: optional intro-capture retry; furtherSDstress/full10minute test, then
+remaining remotecontrol/RAMdump/preciseghoststream/fullcapture work.
+
+R8 EXPANSION IN PROGRESS 2026-10-29 (NOT installed yet). User clarified keep
+SD connected and add more capture before another test build. Last installed r7.
+New source: full Mario runtime prefix0x574, camera0x350, native sound requests,
+JPA emitter creation/deletion request hooks (six transient original-word-guarded
+hooks including libc rand return), actual FLUDD water request data, settings
+changes and low-memory disc ID. V2 format accepts changed-word masks for blobs.
+RNG first trial384142calls/10s produced9.2MB just RNG; now losslessly batched
+up to512calls with caller dictionary, first/last seed and native LCG sequence.
+Explicit raw fallback preserves modified RNG returns/reseeds. Tests expand all
+calls byte-exact including reseeds, return overrides and interleaved events.
+
+Six entry shims save GPR3..12, LR, CR; sound/particle original mflr and native
+body continue, RNG return preserves r3. No floating arguments at these sites.
+Shims are enabled only during recording; original instructions restored after.
+Retail first/last words verified against all3 original discs, evidence JSON in
+build/pr48-sd-trace/hook-retail-evidence.json. ghost_trace_hooks.cpp is new.
+Existing water hook entry stays byte/address stable; capture call is inside
+GhostFludd::observe so the pinned native entry does not move.
+
+Optional trace code profile64KiB at93498000 (Dolphin71CB8000), in previously
+unused admitted trace gap AFTER metadata cache and BEFORE second transfer
+buffer. Old32KiB profile unchanged, normal ghost/state/cache capacity unchanged.
+CMake selects trace-menu-code only with private trace+upper profile. V4 whitelist,
+loader kernel grant+trace flag, bootstrap cache-flush bit29, Dolphin boot agree.
+Seven transport/canary tests pass. Kernel+loader built; update after any further
+shared-header changes. Containers fit: latest console/emu final logs present.
+Protected96 timer symbols unchanged. New code file selectors in pinned cold list.
+
+Actual pre-batching PPC runtime: all6 hooks active, 64retail rand calls exact,
+all6 entry words restored after save. Full V2file12.07MB/301frames verified;
+records include sound9460, particle196,RNG384142,expanded states. Water absent
+because private pad had analogR0; corrected final runtime pad to255. First
+capture during black loading discarded; improved stage generation getter now
+available before worker completion to handle the intro timer rebase without
+losing a new recording. Production control tests pass.
+
+Latest builds: r8-console-final.log, r8-emu-final.log; both packed.
+Final live runtime is launching from preview-r8-final.py into runtime-r8-jp2.
+Client-r8.py now points at jp2. Native probe testRandCompare lives in private
+pad+0x200. runtime-r8-trace.py bridges production PPC producer to real ARM writer
+compiled against memory-backed FatFS (not physical SD timing), now records
+runtime-r8-final-capture.msgt + runtime-r8-final-hooks.json. Need run it, verify
+all streams including water and grouped RNG exactness, intro-start and reset,
+then stop owned Dolphin and cleanup ISO, package/install r8 and restart monitor
+Python (new capabilitymask0x3fff). Monitor still running old r5 process/script.
+No full-world playback, raw particle trajectories or final sound mixer state.
+Normal .smsghost untouched. General LZ4 is only an offline screening so far:
+all3 Wii files73-74% reduction at64KiB fast LZ4, exactroundtrip. Not Wii speed.
+
+R8 DELIVERED2026-10-29. SD app16files verified; receipt sd-install-r8-receipt.json;
+ZIP build/share/Moonshine-SD-Ghost-Capture-r8.zip; backup sd-before-r8. Monitor
+restarted live-session-r8, same code CB28-ZYEZ-ZFAW-L2 and localhost8768; Python
+now supports capabilitymask0xffff. Native peerDLL unchanged ABI.
+Final producer includes RNG batching, extended native state, input deltas,
+inline contacts and camera child interpolation from decoder feedback. Final
+runtime-r8-jp3 captured1,608,865B with236085RNGcalls, all6hooks restored,64native
+RNGoutputs exact, independent reader passes. Receipt runtime-r8-delivery-capture.json
+and runtime-r8-delivery-hooks.json. Water capture supported but not exercised by
+fresh-save fixture; request spraying on Wii. R8 Wii performance untested.
+Owned preview stopped; cleanup removes its sole generatedISO. No mailbox work:
+user gave Aetherion28/agent-mailbox, GitHub connector404 but PC gh canread private
+repo. Read README only. Our recipient moonshine-dev/inbox, no polling. No
+messages/commits/posts made or authorized; user then deferred all mailbox work
+and explicitly prioritized finishing testbuild with4%usage. Continue honoring.
+DECODER_NOTES.md copied to build/pr48-sd-trace/decoder-notes-received.md. Position
+0x10/rotation0x30 staticverified, mode0x50, tween pointer0x6C child+4remaining,
+rendered eye0x124,target0x148; matrix1EC=viewmatrix, notworldposition. R8notes
+warn world-summary FNV includes native pointers/padding, notcanonical crossrun.
+Remaining: broadercapture completeness, fullRAMdump/remotecontroller, normal
+precise10minghosts; full-worldplayback deferred. No general LZ4 onWii yet.
+
+R8 REAL WII FOUR-TEST VERIFICATION: user recorded Bianco5 goop spraying, Gelato
+GBS IL, Plaza shine and Sirena4 full; all felt normal including transitions.
+SD connected; all4 v2 files copied and SHA matched to build/pr48-sd-trace/
+wii-r8-captures. Independent reader validated chunk/checksums, native/input
+deltas, RNG sequences and final boundaries. verification.json has actual
+water request counts, readable contacts, camera metadata and scene list.
+Sirena4 covers6:3 ->7:2 ->14:0 ->40:0 in one successful file. Telemetry all
+Saved/error0/queue0. Native storage peaks~0.6s did not cause perceived stalls.
+One brief earlier Plaza attempt was discarded; do not assume a bug without
+knowing whether the user reset then. No more code/build changes in this turn.
+
+R9 compression DELIVERED2026-10-30. User requires Nov5 release; prioritize
+finishing current work. ARM-side16KiB fast LZ4 added via GhostTraceCompression.c
+(vendored1.10 static specialization byU16, acceleration1). File formatMSTR3;
+PPC mailbox stays2 and PAL/US mods exactly match Wii-testedr8 (hashverified).
+Scratch64KiB in admitted free gap at134A8000; never touches state/cache buffers.
+Stored blockraw fallback; all previous ack/nonce/checksum and ownership rules.
+Raw cumulative and stored-file limits enforced. CPU max/total elapsedticks and
+blockcount in DONEfooter words5..7. No liveCPUmetric; read saved file afterWii.
+Host production writer replayed fouractualWii files, compressed55-60% further;
+each --unpack output SHA matches entire original. Tests passed storage12,
+worddelta4,RNG1. Replay evidence r9-replay/{verification,unpack-verification}.json.
+Synthetic replay timer values are NOT realWii performance evidence.
+Kerneltext5FE60 (<60000), data unchanged; actualhardwaretest pending.
+Installed16files to D:/Apps/moonshine_memory_monitor, backup sd-before-r9,
+receipt sd-install-r9-receipt.json, ZIP Moonshine-SD-Ghost-Capture-r9.zip.
+Small Moonshine-MSTR-v3-Decoder-Update-r9.zip has stdlibreader+schema and
+--unpack compatibility for existingv2decoders. No externalmessages sent.
+Existing normalghost playback remains .smsghost; new.msgt playback NOTyet
+implemented (explained explicitly to user). Streamed Mario playback proposed
+next for deadline; fullworld replay remains deferred. No otherfeaturechanges.
+
+R9 monitor restarted in live-session-r9 after overnight PC shutdown; endpoint8768 and code unchanged. No active hardware recording yet.
+
+2026-10-30 launcher/playback work: found global SLock in FPad blocked fresh
+A/B while stick held. Replaced with independent button edges, held queries
+side-effect-free; time-based300ms/85ms nav repeat. Added LauncherInput.h and
+7 passing production FPAD/query/repeat tests; native launcher built. R10ZIP
+prepared, NOT installed yet (preserved user's r9 while recording). Package
+receipt r10-package.json. deliver-r10.py cannot be run unchanged now because
+ZIP already exists; install FROM verified ZIP with separate backup/hash receipt.
+No game code/capture/playback changes. Hardware launcher feel needs checking.
+On-Wii playback researched, not implemented; report doc/pr48-on-wii-playback-
+assessment.txt explains missing portable animation phase/QFT route timeline,
+existing renderer reuse, buffered Watch and seek requirements. DeadlineNov5.
+User r9 batch:10 savedfiles verified in wii-r9-captures/verification.json. All
+felt normal. LongB8~594sec198.65MB raw->84.25MB; queue peak98.1%, only~20KiB
+headroom; compression~14ms/16KiB onARM, not game thread. Don't promise CPU-free.
+Pinna1 exact visits13:0->13:6->58:1->13:7,1932 sequential frame records, all
+valid; details pinna-1-r9-transitions.json. Further offlineDeflate gives28-32%
+reduction (B8~57.5MB, Pinna~2.78MB). User accepts~3MB/50s as useful target;
+clarified scene-dependent, no heavier live compression added.
+
+R10 subsequently INSTALLED after user finished captures and SD returned.
+All16 files verified from prepared ZIP, backup sd-before-r10, install receipt
+sd-install-r10-receipt.json. No capture/game-code changes, input logic only.
+Hardware feel not yet confirmed. User accepted~3MB/50s size target, with caveat
+that busyB8 still~58MB/10min after offline compression. Heavier compression
+not added. Prioritize buffer headroom and Watch/playback readiness.
+
+R11 scope authorized: fix launcherD-pad misses; fully replace new ghost
+recording with on-board MSGT automatic normal-ghost Save/Discard; recorder
+and playback must share one MEM2 pool. User now requests memory estimate ASAP
+to provide concrete build requirements. No r11 recorder rewrite edits yet.
+Audited reclaimable old payload prefixes2*(0x695e0+0xd2f00)=2591168B=2.471MiB,
+plus already-admitted extra2.25MiB gives4.721MiB design space. Budget2.25-2.5MiB
+TOTAL sharedMSGT system ->2.22-2.47MiB reusable beyond current allocation.
+Requires streaming playback, preserving non-ghost tails/models/shared state
+transferbank; no claim whole64MiB free. doc/pr11-memory-estimate.json.
+Wait for user concrete requirements before committing to finalpool/layout.
+
+NEW PR12 RULES2026-10-30: full-world on-Wii MSGT playback is now explicitly
+required (supersedes deferral), shared arena recording/playback/racing, launcher
+Dpad missed taps, allocate1.5MiB extra cache and benchmarkSirena4, experiment
+with500KiB savestate save acceleration; keep only if >=2frames faster ON WII,
+otherwise cache getsit. User will provide/reconnectSD afterbaseline; do not
+request it immediately. Baseline external1.334 reset,1.635hotel,1.167casino,
+0.600secret; breakdown1.655/1.206/0.657 keptseparate. SameWii/region/ISO/SD/settings
+only forspeed, Dolphinfunctionalproofnotloadspeed. Prior2.2-2.5MiBestimate was
+forstreamedghostrenderer, notfull-world startingstate/checkpoint needs; budget
+mustberevalidated. No memory handed tocacheyet. LastPRlabel47; adding12private
+revisionssuggestsPR59 buildlabel; actualGitHubPRnumber is separate.

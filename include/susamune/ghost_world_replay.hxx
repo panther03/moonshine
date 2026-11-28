@@ -38,12 +38,18 @@ struct NativeFrame {
     // Omit unavailable witnesses in experimental runs; omissions remain in the report.
     const Trace::Visual *visual;
     const GhostWorldWitness::Record *world;
+#if IS_EMULATOR
+    const volatile unsigned *rngSeed;
+#endif
 };
 struct FrameView {
     const Trace::Frame *frame;
     const Trace::Input *boundary;
     const Trace::Visual *visual;
     unsigned sourceFrame, sourceTick, movements;
+#if IS_EMULATOR
+    bool alignPosition;
+#endif
 };
 struct Report {
     Error error;
@@ -57,8 +63,8 @@ struct Replay {
     RandomCall *random;
     GhostSpinObservation::Queue *spin;
     unsigned spinLastSequence;
-    unsigned movementCapacity, randomCapacity, randomHead, randomCount;
-    unsigned randomUsed, randomIndex;
+    unsigned movementCapacity, randomCapacityBytes, randomHead, randomCount;
+    unsigned randomUsed, randomIndex, randomMeta;
     RandomCall randomFront;
     Trace::StageStart stage, pendingStage;
     unsigned char flagBytes[896], settings[64];
@@ -70,7 +76,9 @@ struct Replay {
     unsigned loadingFrames, playedFrames, movementCalls, randomCalls;
     unsigned movieScene, movieFrames;
     bool movieRandom, inheritedClockPending;
-    unsigned clockOrigin, clockAttempt;
+    unsigned clockOrigin, clockAttempt, holdReasons;
+    unsigned firstReadyGeneration;
+    GhostWorldWitness::PinnaFireStartup pinnaFireStartup;
     bool haveStage, haveSettings, initialized, haveFrame, haveBoundary, haveVisual;
     bool sealed, running, pendingInput, ended, sawReady, haveWorld, worldMatched;
 };
@@ -94,6 +102,8 @@ FeedResult sealBoundary(Replay &, unsigned frame, unsigned tick);
 bool continueSource(Replay &, const MsTraceContinuation &);
 // Old captures identify skipped movies but do not record their readiness/timing.
 bool acceptSkippedMovie(Replay &);
+// A frozen practice frame may be validated without advancing native simulation.
+bool isolatedPracticeHold(const Replay &);
 bool finishSource(Replay &);
 State state(const Replay &);
 bool initialView(const Replay &, InitialView &);

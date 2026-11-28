@@ -152,11 +152,11 @@ TAS projects share the three memory slots with ordinary states. If an occupied o
 
 Saving over a checkpoint asks first: A replaces it, B keeps it. This also applies to checkpoint shortcuts. Save TAS updates your named SD project directly.
 
-Continue, Replay, Beginning and checkpoint actions have optional shortcuts. Select a row, then X to assign or Z to clear. They start unbound. The project name also shows recorded frames and the 4096-frame limit.
+Continue, Replay, Beginning and checkpoint actions have optional shortcuts. Select a row, then X to assign or Z to clear. They start unbound. The project name shows the recorded frame count and the current limit.
 
 In Open TAS, Start renames the highlighted file. X asks to delete its SD copy. Memory checkpoints stay; save again to keep that work after closing the game.
 
-Normal area changes keep the recording. Intro, fade, conversation and movie inputs are recorded too, including skips and FLUDD's movies. Loading waits use no input frames; ready intro and movie frames count toward the 4096-frame limit. A take holds 32 area/movie transitions. A reached limit or unsupported transition keeps the take for saving.
+Normal area changes keep the recording. Intro, fade, conversation and movie inputs are recorded too, including skips and FLUDD's movies. Loading waits use no input frames. Ready intro and movie frames count. A take holds at least 4,096 frames and can reach 8,192 if repeated inputs compress well. A take holds 32 area and movie transitions. A reached limit or unsupported transition keeps the take for saving.
 
 Your usual Close shortcut works inside Checkpoints and the other TAS pages. While assigning a new shortcut, the recorder owns those buttons. Finish or cancel the edit, release the buttons, then press Close again.
 

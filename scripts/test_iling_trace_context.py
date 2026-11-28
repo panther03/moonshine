@@ -113,9 +113,9 @@ API int observe(unsigned out[6]) {
                          (0,27,149,0x20000003,0,0))
 
     def test_selected_entry_zero_and_last_entry_have_unambiguous_encoding(self):
-        for entry in (0,132):
+        for entry in (0,133):
             self.assertEqual(self.capture(entry=entry,flags=1)[1],entry+1)
-        for entry in (-1,133,500):
+        for entry in (-1,134,500):
             self.assertEqual(self.capture(entry=entry,flags=1)[1],0)
 
     def test_exact_start_keeps_plaza_marker_and_leaves_middle_byte_zero(self):

@@ -7,6 +7,7 @@
 #include "susamune/features.hxx"
 #include "susamune/retail_input.hxx"
 #include "SMS/System/MarDirector.hxx"
+#include "SMS/System/GameSequence.hxx"
 
 extern "C" s32 susamuneGhostStageSetup(TMarDirector *, JDrama::TDisplay *,
                                       TMarioGamePad **, u8, u8);
@@ -47,6 +48,19 @@ bool sample(Sample *out) {
     return true;
 }
 
+bool fastTextSuppressed() {
+    const TMarDirector *director = RetailInput::stageDirector();
+    if (!director) return false;
+
+    // Setup provides the target IDs before the director fills its own fields.
+    // The director, unlike the app scene, keeps its IDs throughout departure.
+    const unsigned area = director == sDirector ? sArea : director->mAreaID;
+    const unsigned episode = director == sDirector ? sEpisode : director->mEpisodeID;
+    const bool chucksterStage = area == TGameSequence::AREA_MONTEEX0 ||
+                                (area == TGameSequence::AREA_MONTE && episode == 4);
+    return chucksterStage && !GhostWorldRuntime::recordedFastText((area << 8) | episode);
+}
+
 void invalidateAfterRestore() {
     // A restored heap may have been constructed with a different seed.
     sDirector = nullptr;
@@ -66,6 +80,7 @@ extern "C" s32 susamuneGhostStageSetup(TMarDirector *director, JDrama::TDisplay 
     sArea = area;
     sEpisode = episode;
     GhostWorldRuntime::stageSetup(area, episode, sGeneration);
+    featuresApplyStageFastText();
     sSeed = *reinterpret_cast<volatile const u32 *>(SUSAMUNE_ADDR_LIBC_RAND_SEED);
     GhostRecording::automaticStageSetup((unsigned(area)<<8)|episode);
     GhostTrace::stageSetup(area, episode, sGeneration);

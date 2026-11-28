@@ -16,9 +16,10 @@
 // =====================================================================
 
 #include "susamune/features.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/ghost.hxx"
 #include "susamune/settings.hxx"
-#include "susamune/stage_loader.hxx"
+#include "susamune/ghost_stage_context.hxx"
 #include "susamune/addresses.hxx"  // SUSAMUNE_MEM1_ADDR
 #include "susamune/mem2_map.h"
 #include "Dolphin/OS.h"            // DCFlushRange, ICInvalidateRange
@@ -588,7 +589,7 @@ u8 gPiantissimoMode;
 
 bool featureEnabled(SettingId id) {
     return gSettings.getBool(id) &&
-           (id != SETTING_FAST_TEXT || !StageLoader::fastTextSuppressed());
+           (id != SETTING_FAST_TEXT || !GhostStageContext::fastTextSuppressed());
 }
 
 void releaseShineMario(TMario *mario) {
@@ -624,16 +625,19 @@ void setupFastTextBox(void *talk, const void *data, const u32 *entry) {
     retailSetupTextBox(talk, data, entry);
 }
 
-void applyPatches(bool early) {
+void applyPatches(bool early, SettingId only = SETTING_COUNT) {
     int  idx          = 0;
     bool featureEarly = false;
+    bool selected     = false;
     bool on           = false;
     for (int pidx = 0; pidx < kNumFeaturePatches; pidx++) {
         Patch &p   = gFeaturePatches[pidx];
         u32    tag = (p.addrState & kPatchFeatureMask) >> 24;
         if (tag != 0) {
             featureEarly = (p.addrState & kPatchEarly) != 0;
-            on = featureEnabled((SettingId)(tag - 1));
+            const auto id = (SettingId)(tag - 1);
+            selected = only == SETTING_COUNT || id == only;
+            on = selected && featureEnabled(id);
         }
         if (featureEarly != early) {
             continue;
@@ -649,7 +653,7 @@ void applyPatches(bool early) {
             word = *reinterpret_cast<volatile u32 *>(addr);
         } else {
             int i = idx++;
-            if (addr == 0) {
+            if (!selected || addr == 0) {
                 continue;
             }
 
@@ -799,8 +803,9 @@ void applyHooks() {
                       ? piantissimoMode != 0
                       : gSettings.getBool(id);
         // Watch owns its destination and cannot wait on secret-stage input.
-        if (id == SETTING_STAGE_INTRO_SKIP && Ghost::observerActive()) {
-            on = true;
+        if (id == SETTING_STAGE_INTRO_SKIP) {
+            if (GhostComparisonNative::displaying()) on = GhostComparisonNative::fastIntro();
+            else if (Ghost::observerActive()) on = true;
         }
         if (on == ((state & kHookOn) != 0) && !piantissimoChanged) {
             continue;
@@ -999,6 +1004,8 @@ void featuresApply() {
     applyHooks();
     applyChoices();
 }
+
+void featuresApplyStageFastText() { applyPatches(false, SETTING_FAST_TEXT); }
 
 void featuresOnStageLoad() {
     // Upstream clears its shine-touch timestamp from a hook in setupObjects;

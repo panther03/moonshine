@@ -20,6 +20,7 @@ bool configureNativeAndBegin(GhostTraceIo::File source,GhostTraceIo::File target
     auto*work=reinterpret_cast<GhostTraceLogical::Workspace*>(MS_TRACE_UPPER_PPC+MS_TRACE_EXPORT_PLAN_OFFSET);
     const GhostTraceLogical::Plan plan={work->segments,capacity,capacity>32?work->hash:nullptr,capacity>32?8192u:0u,0};
     if(!begin(n->task,n->logical,plan,n->maps,n->physical,n->transport,n->writer,0,1,source,target,game,destination)){GhostTraceExportIo::close(n->writer);return false;}
+    n->task.workspaceBytes=sizeof(*work);
     installed=n;return true;
 #else
     (void)source;(void)target;(void)game;(void)destination;(void)capacity;return false;

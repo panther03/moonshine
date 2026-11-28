@@ -1132,6 +1132,81 @@ static bool PreloadLauncherTheme(void)
 	return loaded;
 }
 
+static bool ReadPlaylogBytes(FIL *image, FSIZE_t offset, void *out, UINT size)
+{
+	const FSIZE_t imageSize = f_size(image);
+	UINT read = 0;
+	return offset <= imageSize && size <= imageSize - offset &&
+		f_lseek(image, offset) == FR_OK &&
+		f_read(image, out, size, &read) == FR_OK && read == size;
+}
+
+static u32 PlaylogDiscWord(const u8 *p)
+{
+	return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+
+static void ReadIsoPlaylogTitle(FIL *image, const u8 *header)
+{
+	static const char bannerName[] = "opening.bnr";
+	u8 entry[12], title[0x20];
+	char name[sizeof(bannerName)], magic[4];
+	const FSIZE_t imageSize = f_size(image);
+	const u32 fstOffset = PlaylogDiscWord(header + 0x424);
+	const u32 fstSize = PlaylogDiscWord(header + 0x428);
+	u32 count, tableSize, namesSize, index, visited;
+
+	memcpy(playlog_name, header + 0x20, sizeof(playlog_name) - 1);
+	playlog_name[sizeof(playlog_name) - 1] = 0;
+	if (fstOffset < 0x440u || fstOffset > imageSize || fstSize < sizeof(entry) ||
+		fstSize > imageSize - fstOffset ||
+		!ReadPlaylogBytes(image, fstOffset, entry, sizeof(entry)) || entry[0] != 1)
+		return;
+	count = PlaylogDiscWord(entry + 8);
+	if (!count || count > fstSize / sizeof(entry))
+		return;
+	tableSize = count * sizeof(entry);
+	namesSize = fstSize - tableSize;
+
+	// opening.bnr belongs at the disc root. Skip subtrees and bound optional I/O.
+	for (index = 1, visited = 0; index < count && visited < 128; ++visited)
+	{
+		u32 nameOffset, offset, size;
+		const FSIZE_t at = (FSIZE_t)fstOffset + index * sizeof(entry);
+		if (!ReadPlaylogBytes(image, at, entry, sizeof(entry)))
+			return;
+		if (entry[0] == 1)
+		{
+			const u32 end = PlaylogDiscWord(entry + 8);
+			if (end <= index || end > count)
+				return;
+			index = end;
+			continue;
+		}
+		++index;
+		nameOffset = PlaylogDiscWord(entry) & 0xffffffu;
+		if (entry[0] || nameOffset > namesSize || sizeof(name) > namesSize - nameOffset)
+			continue;
+		if (!ReadPlaylogBytes(image, (FSIZE_t)fstOffset + tableSize + nameOffset,
+			name, sizeof(name)))
+			return;
+		if (memcmp(name, bannerName, sizeof(name)))
+			continue;
+
+		offset = PlaylogDiscWord(entry + 4);
+		size = PlaylogDiscWord(entry + 8);
+		if (size < 0x1820u + sizeof(title) || offset > imageSize ||
+			size > imageSize - offset ||
+			!ReadPlaylogBytes(image, offset, magic, sizeof(magic)) ||
+			(memcmp(magic, "BNR1", sizeof(magic)) && memcmp(magic, "BNR2", sizeof(magic))) ||
+			!ReadPlaylogBytes(image, (FSIZE_t)offset + 0x1820u, title, sizeof(title)))
+			return;
+		memset(playlog_name, 0, sizeof(playlog_name));
+		memcpy(playlog_name, title, sizeof(title));
+		return;
+	}
+}
+
 /**
  * Get multi-game and region code information.
  * @param CurDICMD	[in] DI command. (0 == disc image, DIP_CMD_NORMAL == GameCube disc, DIP_CMD_DVDR == DVD-R)
@@ -1182,56 +1257,11 @@ static u32 CheckForMultiGameAndRegion(u32 CurDICMD, u32 *ISOShift, u32 *BI2regio
 				free(MultiHdr);
 				return 1;
 			}
-			
-			// Get internal title from game image
-			if(!wiiVCInternal) {
-				//for patch.txt
-				//f_read(&f, patchID, 0x6, &read);
-				
-				//reads the internal title, fast but not good
-				//f_lseek(&f, 0x20);
-				//f_read(&f, playlog_name, 0x2A, &read);
-				
-				// Find short name from opening.bnr
-				unsigned fstPos = 0;
-				//unsigned fstSize = 0;
-				unsigned fstEntries = 0;
-				f_lseek(&f, 0x424);
-				f_read(&f, &fstPos, 4, &read);
-				//f_read(&f, &fstSize, 4, &read);
-				if(fstPos) {
-					int i;
-					f_lseek(&f, fstPos + 8);
-					f_read(&f, &fstEntries, 4, &read);
-					
-					for(i = 1; i < fstEntries; ++i) {
-						int isDir = 0;
-						char entryName[16] = {0};
-						f_lseek(&f, fstPos + (i*0xC));
-						f_read(&f, &isDir, 4, &read);
-						if((isDir & 0xF000000) == 0x1000000)
-							continue;
-						
-						f_lseek(&f, fstPos + (fstEntries * 0xC) + isDir);
-						f_read(&f, &entryName, 11, &read);
-						if(strncmp(entryName, "opening.bnr", 11) == 0) {
-							f_lseek(&f, fstPos + (i*0xC) + 4);
-							f_read(&f, &fstPos, 4, &read);
-							
-							// Short title
-							f_lseek(&f, fstPos + 0x1820);
-							f_read(&f, &playlog_name, 0x20, &read);
-							break;
-						}
-					}
-				}
-				f_lseek(&f, 0);
-			}
 		}
 		if(wiiVCInternal)
 			read = WDVD_FST_Read(MultiHdr, 0x800);
-		else
-			f_read(&f, MultiHdr, 0x800, &read);
+		else if (f_read(&f, MultiHdr, 0x800, &read) != FR_OK)
+			read = 0;
 		if (read != 0x800)
 		{
 			// Error reading from the file.
@@ -1387,6 +1417,8 @@ static u32 CheckForMultiGameAndRegion(u32 CurDICMD, u32 *ISOShift, u32 *BI2regio
 
 	if (!IsMultiGameDisc((const char*)MultiHdr))
 	{
+		if (!CurDICMD && !wiiVCInternal)
+			ReadIsoPlaylogTitle(&f, MultiHdr);
 		*discRevision = MultiHdr[7];
 		memcpy(&ncfg->GameID, MultiHdr, 4);
 		// Not a multi-game disc.

@@ -139,7 +139,7 @@ def validate_observation(body):
  if len(body)<8:raise ValueError('Invalid observation header')
  schema,kind=struct.unpack_from('>2I',body)
  if schema!=1 or not kind:raise ValueError('Unknown observation schema')
- if kind not in (1,2,3,4,5):return kind
+ if kind not in (1,2,3,4,5,6):return kind
  if len(body)%4:raise ValueError('Invalid observation alignment')
  w=struct.unpack('>'+str(len(body)//4)+'I',body)
  if w[0]!=1 or not w[1]:raise ValueError('Unknown observation schema')
@@ -150,6 +150,7 @@ def validate_observation(body):
  elif kind==3:valid=len(w)==26 and w[2]<5 and w[4]<=32767 and not w[5]&~3
  elif kind==4:valid=len(w)==7 and w[2]!=0 and 1<=w[3]<=9 and w[4]<=1 and w[6]==1 and (w[5] in (2,3) if w[4] else w[5]==4)
  elif kind==5:valid=len(w)==7 and w[2]<=1 and w[3]<=65535 and (not w[2] or (w[4]&0x7f800000!=0x7f800000 and w[5]&0x7f800000!=0x7f800000 and w[6]<=32767))
+ elif kind==6:valid=len(w)>=6 and 0<w[2] and 0<w[3]<=24 and len(w)==4+2*w[3] and all(v<=65535 for v in w[4::2])
  else:valid=True
  if not valid:raise ValueError('Invalid observation payload')
  return kind

@@ -1,5 +1,8 @@
 #include "susamune/kana_text.h"
+#define MOONSHINE_HUD_STYLE_OWNER
 #include "susamune/creation_extras.hxx"
+#include "susamune/extra_hud_styles.h"
+#include "susamune/split_stats.hxx"
 #include "susamune/menu_palette.hxx"
 #include "susamune/hud_editor_preview.hxx"
 #include "susamune/gradient_motion.hxx"
@@ -136,9 +139,13 @@ const char kWallkickNames[] =
 const char kRolloutNames[] = "1f\0" "2f\0" "3f\0" "4f\0" "5f";
 const char kGbTimingNames[] = "Early\0On time\0Late\0Check jump";
 const char kButtslideNames[] = "Ready\0Waiting";
-const u8 kPracticeColors[] = {4, 7, 2};
+const char kSwimTimingNames[] = "0f\0" "1f\0" "2f\0" "3f\0" "4f\0" "5f\0" "6f or later";
+const char kDeltaNames[] = "Behind\0Tied\0Ahead\0Gold";
+const u8 kPracticeColors[] = {4, 7, 2, 7, 4};
 
 const char *practiceColorNames(unsigned display) {
+    if (display == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_SWIM) return kSwimTimingNames;
+    if (display == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA) return kDeltaNames;
     return display == 0 ? kGbTimingNames : display == 1 ? kWallkickNames : kButtslideNames;
 }
 
@@ -236,6 +243,8 @@ const char *wallkickDisplayLabel(int index) {
 }
 
 const char *practiceDisplayName(unsigned display) {
+    if (display == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_SWIM) return Settings::name(SETTING_SWIM_DISPLAY);
+    if (display == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA) return Settings::name(SETTING_STAGE_DELTA);
     return display == 0 ? Settings::name(SETTING_GB_SKIP_DISPLAY) :
            display == 1 ? Settings::name(SETTING_JUMP_DISPLAY) : "Buttslide";
 }
@@ -247,15 +256,18 @@ void formatPracticeDisplay(char *out, unsigned capacity, unsigned display,
 #else
 #define practiceFormat snprintf
 #endif
-    if (display == SUSAMUNE_PRACTICE_DISPLAY_GB) {
+    JapaneseUi::TextBuffer translation;
+    if (display == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_SWIM) {
+        practiceFormat(out, capacity, "Swim %uf", frames);
+    } else if (display == SUSAMUNE_PRACTICE_DISPLAY_GB) {
         practiceFormat(out, capacity, "%s %u%sf Y%.0f V%.1f",
-            JapaneseUi::text(PackedText::at(kGbTimingNames, color)),
+            JapaneseUi::text(PackedText::at(kGbTimingNames, color), translation),
             frames, frames == 255 ? "+" : "", y, v);
     } else {
         const char frame[] = {static_cast<char>('0' + frames), 'f', 0};
         const bool jump = display == SUSAMUNE_PRACTICE_DISPLAY_JUMP;
         const char *label = jump ? color == 6 ? "Late" : frame : PackedText::at(kButtslideNames, color);
-        practiceFormat(out, capacity, jump ? "%s qf%u" : "%s", JapaneseUi::text(label), qf);
+        practiceFormat(out, capacity, jump ? "%s qf%u" : "%s", JapaneseUi::text(label, translation), qf);
     }
 #undef practiceFormat
 }
@@ -301,9 +313,11 @@ void drawCreationKeyboard(Menu *menu, const char *title, const char *text,
     }
     menu->drawText("D-pad Select   A Type   B Delete   X Space",86,379,10,10,muted);
     char label[64];
+    JapaneseUi::TextBuffer current, alternate;
     snprintf(label,sizeof(label),"L" SUSAMUNE_GLYPH_SLASH "R: %s %u/%u   Y: %s",
-        JapaneseUi::text(page < 2 ? "English" : uppercase ? "Katakana" : "Hiragana"),
-        page < 2 ? page + 1 : page - 1, page < 2 ? 2u : 3u, page < 2 ? "a/A" : JapaneseUi::text(uppercase ? "Hiragana" : "Katakana"));
+        JapaneseUi::text(page < 2 ? "English" : uppercase ? "Katakana" : "Hiragana", current),
+        page < 2 ? page + 1 : page - 1, page < 2 ? 2u : 3u,
+        page < 2 ? "a/A" : JapaneseUi::text(uppercase ? "Hiragana" : "Katakana", alternate));
     menu->drawText(label,86,392,10,10,muted);
     menu->drawText("START: Keep   " SUSAMUNE_GLYPH_X " " SUSAMUNE_GLYPH_AMP " START: Cancel   " SUSAMUNE_GLYPH_Z ": Clear",
                    86,407,10,10,ink);
@@ -413,6 +427,8 @@ const CreationStyle &CreationExtras::defaultPracticeStyle(unsigned display) {
         {300, 106, 90, 255, 0, 0, 0, 185, 100, 5},
         {300, 132, 90, 255, 0, 0, 0, 185, 100, 5},
         {300, 156, 70, 255, 0, 0, 0, 128, 100, 2},
+        {300, 180, 90, 255, 0, 0, 0, 185, 100, 5},
+        {262, 412, 100, 255, 0, 0, 0, 185, 100, 5},
     };
     return styles[display];
 }
@@ -442,6 +458,7 @@ __attribute__((section(".foxtrot.text"))) void CreationExtras::resetDefaults() {
     Creation::fillWhite(mRolloutRgb, SUSAMUNE_ROLLOUT_STYLE_COLOR_COUNT);
     mDustStyle = defaultWallkickStyle();
     Creation::fillWhite(mDustRgb, SUSAMUNE_DUST_STYLE_COLOR_COUNT);
+    MoonshineHudStylesInit(MOONSHINE_HUD_STYLES_LIVE);
     memset(mPracticeDisplays, 0, sizeof(mPracticeDisplays));
     for (unsigned i = 0; i < SUSAMUNE_PRACTICE_DISPLAY_COUNT; ++i) {
         storeStyle(&mPracticeDisplays[i].x, defaultPracticeStyle(i));
@@ -1208,7 +1225,7 @@ void CreationExtras::restoreHudDefaults() {
 }
 
 __attribute__((section(".foxtrot.text"))) void CreationExtras::beginOverlayEditor(EditMode mode, unsigned display) {
-    if (editing() || display >= SUSAMUNE_PRACTICE_DISPLAY_COUNT) return;
+    if (editing() || display >= sizeof(kPracticeColors)) return;
     struct Target { u16 style, rgb; u8 colors; };
 #define OVERLAY_TARGET(style, rgb, count) {__builtin_offsetof(CreationExtras, style), __builtin_offsetof(CreationExtras, rgb), count}
     static const Target targets[] = {
@@ -1235,7 +1252,8 @@ __attribute__((section(".foxtrot.text"))) void CreationExtras::beginOverlayEdito
         mEditCount = 1;
         mEditTitle = "Streak failure banner";
     } else if (mode == EDIT_PRACTICE_DISPLAY) {
-        SusamunePracticeDisplayStyle &cfg = mPracticeDisplays[display];
+        SusamunePracticeDisplayStyle &cfg = display < SUSAMUNE_PRACTICE_DISPLAY_COUNT
+            ? mPracticeDisplays[display] : MOONSHINE_HUD_STYLES_LIVE->entries[display - SUSAMUNE_PRACTICE_DISPLAY_COUNT];
         style = reinterpret_cast<CreationStyle *>(&cfg.x);
         rgb = cfg.rgb;
         mEditCount = kPracticeColors[display];
@@ -1329,8 +1347,9 @@ void CreationExtras::drawDustDisplay(Menu *menu, const char *message,
 
 void CreationExtras::drawPracticeDisplay(Menu *menu, const char *message,
                                         unsigned display, int color) const {
-    if (display >= SUSAMUNE_PRACTICE_DISPLAY_COUNT) return;
-    const SusamunePracticeDisplayStyle &cfg = mPracticeDisplays[display];
+    if (display >= sizeof(kPracticeColors)) return;
+    const SusamunePracticeDisplayStyle &cfg = display < SUSAMUNE_PRACTICE_DISPLAY_COUNT
+        ? mPracticeDisplays[display] : MOONSHINE_HUD_STYLES_LIVE->entries[display - SUSAMUNE_PRACTICE_DISPLAY_COUNT];
     drawMovementFeedback(menu, message, *reinterpret_cast<const CreationStyle *>(&cfg.x),
                          cfg.rgb, color, kPracticeColors[display]);
 }
@@ -1493,7 +1512,10 @@ void CreationExtras::updateEditor(TMarioGamePad *pad) {
     static const u8 kOverlayDefaults[1][3] = {{255, 255, 255}};
     const bool overlayStyle = (mEditMode >= EDIT_RECENT_ILS && mEditMode <= EDIT_STAGE_SESSION) ||
                               mEditMode == EDIT_PRACTICE_DISPLAY || mEditMode == EDIT_FAILURE_BANNER;
-    const u8 (*defaults)[3] = mEditMode == EDIT_WORD_STYLE
+    const bool stageDelta = mEditMode == EDIT_PRACTICE_DISPLAY &&
+        mEditFirst == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA;
+    static const u8 deltaColors[][3] = MOONSHINE_LEVEL_SPLIT_COLOURS;
+    const u8 (*defaults)[3] = stageDelta ? deltaColors : mEditMode == EDIT_WORD_STYLE
                                   ? mDefaultColors
         : overlayStyle ? kOverlayDefaults : mDefaultColors + mEditFirst;
     const CreationStyle defaultStyle =
@@ -1512,7 +1534,7 @@ void CreationExtras::updateEditor(TMarioGamePad *pad) {
                                           : mColorStyle;
     const u8 result = mEditor.update(
         pad, defaultStyle, defaults,
-        mEditMode != EDIT_WORD_STYLE && !overlayStyle ? mEditCount : 1);
+        stageDelta || (mEditMode != EDIT_WORD_STYLE && !overlayStyle) ? mEditCount : 1);
     if (result & CreationEditor::UPDATE_CHANGED) {
         if (mEditMode == EDIT_WORD_STYLE) {
             clampWord(mEditWord);
@@ -1643,7 +1665,17 @@ __attribute__((section(".foxtrot.text"))) void CreationExtras::drawEditor(Menu *
         const int color = target ? target - 1 : 0;
         char formatted[80];
         const char *preview;
-        if (mEditMode == EDIT_PRACTICE_DISPLAY) {
+        if (mEditMode == EDIT_PRACTICE_DISPLAY && mEditFirst == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA) {
+            static const char previews[] = "+1.250\0" "0.000\0-1.250\0-2.000";
+            preview = PackedText::at(previews, color);
+            SplitStats::drawStageDeltaText(menu, preview, color);
+            mEditor.draw(menu, mEditTitle, nullptr);
+            return;
+        }
+        if (mEditMode == EDIT_PRACTICE_DISPLAY && mEditFirst == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_SWIM) {
+            formatPracticeDisplay(formatted, sizeof(formatted), mEditFirst, color, color, 0, 0.0f, 0.0f);
+            preview = formatted;
+        } else if (mEditMode == EDIT_PRACTICE_DISPLAY) {
             const unsigned frames = mEditFirst == SUSAMUNE_PRACTICE_DISPLAY_GB ?
                 (color == 0 ? 8 : color == 2 ? 10 : 9) : color + 1;
             formatPracticeDisplay(formatted, sizeof(formatted), mEditFirst, color, frames, 0,

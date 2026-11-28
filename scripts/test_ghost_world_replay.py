@@ -36,6 +36,7 @@ def first_frame(inputs=True,rng=False,moves=0,flags=0,shared=True):
  return out
 
 FIXTURE=trace.FIXTURE+r'''
+#define IS_EMULATOR 1
 #include "src/ghost_world_replay.cpp"
 namespace W=GhostWorldReplay;
 static W::Replay replay;
@@ -55,6 +56,7 @@ API unsigned worldError(){return replay.error;}
 API unsigned worldDetail(){return replay.detail;}
 API unsigned worldMissing(){return replay.missingEvidence;}
 API int worldInitial(){W::InitialView initial;return W::initialView(replay,initial);}
+API unsigned worldSetting(unsigned field){return replay.settings[field];}
 API int worldConfirm(unsigned coverage,int blocked){return W::confirmInitialization(replay,coverage,blocked);}
 API int worldStart(unsigned scene,unsigned context,unsigned director,unsigned setup,int visual){
  Trace::Visual actual=replay.visual;
@@ -87,9 +89,65 @@ API unsigned worldStats(unsigned field){W::Report r=W::report(replay);switch(fie
 API unsigned worldQueued(){return replay.randomCount;}
 API unsigned worldQueueBytes(){return replay.randomUsed;}
 API unsigned worldSourceFrame(){return replay.sourceFrame;}
+API unsigned worldPinnaFireCounter(unsigned actor){
+ return actor<replay.pinnaFireStartup.count?replay.pinnaFireStartup.actors[actor].counter:0;
+}
+API int positionCase(unsigned changed) {
+ W::Replay r={}; W::FrameView out={};
+ r.initialized=r.sealed=r.haveVisual=r.haveWorld=true;r.playedFrames=1;
+ r.stage.scene=r.frame.scene=r.visual.scene=0x2f00;r.frame.context=5;r.frame.directorState=4;
+ r.mode=W::EXPERIMENTAL;r.frame.flags=6;r.visual.flags=3;
+ r.world={GhostWorldWitness::kScope,GhostWorldWitness::COMPLETE,99,0xba6c0000};
+ unsigned bits=0x45991899, seed=0x12345;
+ __builtin_memcpy(&r.visual.x,&bits,4);r.frame.rngSeed=seed;
+ D::Visual display=r.visual;GhostWorldWitness::Record world=r.world;
+ ++bits;
+ switch(changed){
+ case 1:++bits;break;
+ case 2:++world.hash;break;
+ case 3:world.status=GhostWorldWitness::ARGUMENT;break;
+ case 4:++display.animationId;break;
+ case 5:r.mode=W::REQUIRE_EVIDENCE;break;
+ case 6:++seed;break;
+ case 7:r.playedFrames=0;break;
+ case 8:bits=0x7f800000;break;
+ case 9:r.visual.x=65536.0f;bits=0x47800001;break;
+ case 10:r.haveWorld=false;break;
+ case 11:r.visual.x=0.0f;bits=0x80000001u;break;
+ }
+ __builtin_memcpy(&display.x,&bits,4);
+ W::NativeFrame native={r.frame.scene,5,4,true,true,&display,&world,&seed};
+ const auto advance=W::beginFrame(r,native,out);
+ return advance==W::FRAME_STARTED && out.alignPosition;
+}
+API int worldPracticeHoldGate(unsigned changed, unsigned mode) {
+ W::Replay x={};x.mode=mode;
+ x.sealed=x.initialized=x.haveBoundary=x.haveVisual=x.haveWorld=true;
+ x.frame.flags=2;x.frame.context=5;x.frame.directorState=4;
+ x.holdReasons=MS_HOLD_DIRECT|MS_HOLD_PRACTICE;
+ x.boundary.flags=GhostTraceDecode::kFrameInput|GhostTraceDecode::kInputFrozen;
+ x.boundary.valid=x.boundary.sharedKnown=1;
+ x.visual.flags=3;x.world.status=GhostWorldWitness::COMPLETE;x.world.scope=GhostWorldWitness::kScope;
+ switch(changed) {
+ case 1:x.running=true;break;
+ case 2:x.pendingStage.generation=2;break;
+ case 3:x.holdReasons|=MS_HOLD_MENU;break;
+ case 4:x.boundary.flags|=GhostTraceDecode::kInputSuppressed;break;
+ case 5:x.boundary.sharedKnown=0;break;
+ case 6:x.visual.flags=1;break;
+ case 7:x.haveWorld=false;break;
+ case 8:x.movementCount=1;break;
+ case 9:x.randomCount=1;break;
+ case 10:x.frame.directorState=2;break;
+ case 11:x.holdReasons|=MS_HOLD_MENU|MS_HOLD_INPUT;x.boundary.flags|=GhostTraceDecode::kInputSuppressed;break;
+ case 12:x.holdReasons=MS_HOLD_DIRECT|MS_HOLD_MENU|MS_HOLD_INPUT;x.boundary.flags|=GhostTraceDecode::kInputSuppressed;break;
+ case 13:x.holdReasons|=MS_HOLD_DISK;break;
+ }
+ return W::isolatedPracticeHold(x);
+}
 API int worldRandomGuard(){
  for(unsigned i=0;i<32;++i)if(randomMemory[i]!=0xa5)return 0;
- for(unsigned i=32+replay.randomCapacity*24;i<sizeof(randomMemory);++i)if(randomMemory[i]!=0xa5)return 0;
+ for(unsigned i=32+replay.randomCapacityBytes;i<sizeof(randomMemory);++i)if(randomMemory[i]!=0xa5)return 0;
  return 1;
 }
 API int worldPeek(W::RandomCall *out){const W::RandomCall *q=W::head(replay);if(!q)return 0;*out=*q;return 1;}
@@ -138,7 +196,7 @@ class ReplayTests(unittest.TestCase):
   previous=trace.FIXTURE;trace.FIXTURE=FIXTURE
   try:trace.DecodeTests.setUpClass.__func__(cls)
   finally:trace.FIXTURE=previous
-  cls.lib.worldBoundary.restype=C.c_uint
+  cls.lib.worldBoundary.restype=cls.lib.worldPinnaFireCounter.restype=C.c_uint
   cls.lib.worldPeek.argtypes=[C.c_void_p]
   cls.lib.worldRunExpected.argtypes=[C.c_void_p,C.c_uint]
  def setUp(self):
@@ -170,6 +228,48 @@ class ReplayTests(unittest.TestCase):
    ok=self.lib.worldRandom(0x80012340 if i%2==0 else 0x80201000,((seed>>16)&32767)+(1 if bad and i==0 else 0),seed)
    if bad:return ok
    self.assertEqual(ok,1,f'world RNG error {self.lib.worldError()}')
+ def test_dolphin_position_alignment_requires_matching_witnesses_and_one_float(self):
+  self.assertEqual(self.lib.positionCase(0),1)
+  for changed in range(1,12):
+   with self.subTest(changed=changed):self.assertEqual(self.lib.positionCase(changed),0)
+
+ def test_practice_holds_without_simulation_are_condensed(self):
+  for mode in (0,1):
+   self.assertEqual(self.lib.worldPracticeHoldGate(0,mode),1)
+   for changed in range(1,14):
+    with self.subTest(changed=changed,mode=mode):
+     allowed=changed==11 or (mode==0 and changed in (5,6,7))
+     self.assertEqual(self.lib.worldPracticeHoldGate(changed,mode),int(allowed))
+
+ def test_pinna_startup_observation_preserves_zero_and_stale_counters(self):
+  body=record(0,0,trace.stage(scene=0x500),22)+record(1,0,frame(scene=0x500),2)
+  event=record(1,0,struct.pack('>8I',1,6,3,2,0x6f4f,0,0x6f50,0x3e8c92de),29)
+  self.assertEqual(self.push(body+event),0)
+  self.assertEqual(self.lib.worldPinnaFireCounter(0),0)
+  self.assertEqual(self.lib.worldPinnaFireCounter(1),0x3e8c92de)
+
+ def test_pinna_startup_rejects_extra_or_wrong_stage_markers(self):
+  event=record(1,0,struct.pack('>6I',1,6,3,1,0x6f4f,7),29)
+  other=record(0,0,trace.stage(),22)+record(1,0,frame(),2)
+  self.assertEqual(self.push(other+event),2)
+  self.assertEqual(self.lib.worldError(),2)
+  beach=record(0,0,trace.stage(scene=0x500),22)+record(1,0,frame(scene=0x500),2)
+  for invalid in (event+event,record(1,0,struct.pack('>6I',1,6,4,1,0x6f4f,7),29)):
+   self.reset();self.assertEqual(self.push(beach+invalid),2)
+   self.assertEqual(self.lib.worldError(),2)
+
+ def test_pinna_startup_cannot_mutate_a_running_stage_late(self):
+  body=record(0,0,trace.stage(scene=0x500),22)+record(1,0,frame(scene=0x500),2)
+  body+=record(1,0,trace.visual(scene=0x500),23)+record(1,0,settings(),1)
+  body+=record(1,0,trace.mirror_literal(trace.mirrors(boundary())),24)+record(1,0,boundary(),14)
+  self.assertEqual(self.push(body),0)
+  self.initialize()
+  self.assertEqual(self.lib.worldSeal(1,0),1)
+  self.assertEqual(self.lib.worldRunRecordedFrame(),1)
+  tail=record(2,0,frame(scene=0x500),2)+record(2,0,struct.pack('>6I',1,6,3,1,0x6f4f,7),29)
+  self.assertEqual(self.push(tail),2)
+  self.assertEqual(self.lib.worldError(),2)
+
  def test_feedback_uses_literal_value_without_advancing_rng_seed(self):
   for bit in (0,1):
    self.ready(first_frame()+record(1,0,struct.pack('>3I',0x8002a1d8,bit,123),15));self.assertEqual(self.start(),0);self.assertEqual(self.lib.worldApplied(1),1)
@@ -453,6 +553,25 @@ class ReplayTests(unittest.TestCase):
   self.assertEqual(self.drain(),2);self.assertEqual(self.lib.worldError(),9)
   self.reset();changed=bytearray(settings());changed[0]=1
   self.assertEqual(self.push(first_frame()+record(1,0,changed,1)),2);self.assertEqual(self.lib.worldError(),10)
+ def test_slowdown_changes_keep_the_initial_lease_and_play_both_frames(self):
+  initial=bytearray(settings());initial[38:40]=bytes([35,50])
+  toggled=bytearray(initial);toggled[38:40]=bytes([0,70])
+  next_frame=(record(2,0,frame(),2)+record(2,0,trace.visual(),23)+record(2,0,toggled,1)+
+              record(2,0,trace.mirror_literal(trace.mirrors(boundary())),24)+record(2,0,boundary(),14))
+  data=first_frame().replace(record(1,0,settings(),1),record(1,0,initial,1))
+  self.assertEqual(self.push(data+next_frame),1)
+  self.initialize();self.assertEqual(self.lib.worldRunRecordedFrame(),1)
+  self.assertEqual(self.drain(),0);self.assertEqual(self.lib.worldFinish(),1)
+  self.assertEqual(self.lib.worldRunRecordedFrame(),1)
+  self.assertEqual((self.lib.worldSetting(38),self.lib.worldSetting(39)),(35,50))
+ def test_timing_toggle_cannot_mask_another_setting_change(self):
+  for field in (0,37,40,44,45,46,51,55):
+   with self.subTest(field=field):
+    self.reset();initial=bytearray(settings())
+    if field==40:initial[0]=1
+    changed=bytearray(initial);changed[38]=35;changed[field]=1
+    self.assertEqual(self.push(record(0,0,initial,1)+record(0,0,changed,1)+prefix()),2)
+    self.assertEqual(self.lib.worldError(),10)
  def test_cancel_and_world_desync_are_terminal(self):
   self.ready();self.assertEqual(self.start(),0);self.assertEqual(self.lib.worldApplied(1),1)
   self.assertEqual(self.lib.worldEnd(1,0),0);self.assertEqual(self.lib.worldError(),19)

@@ -16,4 +16,5 @@ bool append(Client&,unsigned bytes);
 bool commit(Client&,unsigned finalAdler);
 Phase poll(Client&);
 bool close(Client&);
+bool discardUpload(Client&,unsigned nonce,unsigned run,unsigned game);
 }

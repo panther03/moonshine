@@ -50,6 +50,7 @@ bool openSegment(Stream&s){
     const P::Limit limit={c.chunk,c.bytes,c.hash,c.fileOffset,c.fileEnd,c.frame,c.tick,segment.identity.headerHash};
     if(!P::open(*s.physical,*s.transport,s.channel,segment.file,s.game,s.required))return false;
     if(!P::constrain(*s.physical,segment.identity,limit)){fail(s,IDENTITY);return false;}
+    if(s.encoded.data&&!P::retainEncoded(*s.physical,s.encoded)){fail(s,ARGUMENT);return false;}
     s.first=1;s.phase=READING;return true;
 }
 bool continuation(const Stream&s,const MsTraceContinuation&c,unsigned frame,unsigned tick){
@@ -126,6 +127,21 @@ Result nextChunk(Stream&s,A::View&out,P::Cursor&where,unsigned&ticket){
         }
     }
     s.first=0;s.lastFrame=where.frame;s.lastTick=where.tick;s.runFlags|=P::runFlags(*s.physical);return EVENT;
+}
+bool retainEncoded(Stream &s,unsigned workspaceBytes) {
+    if(s.phase!=READING||s.mode||s.borrowed||!s.plan.count||workspaceBytes>sizeof(Workspace)||
+       workspaceBytes<s.plan.capacity*sizeof(Segment))return false;
+    const unsigned live=(s.plan.count*sizeof(Segment)+31u)&~31u;
+    if(live>=workspaceBytes)return false;
+    const A::Span storage={reinterpret_cast<unsigned char*>(s.plan.segments)+live,(workspaceBytes-live)&~63u};
+    if(storage.bytes<2*MS_TRACE_READ_MAX_BYTES||!P::retainEncoded(*s.physical,storage))return false;
+    s.encoded=storage;
+    s.plan.capacity=s.plan.count;s.plan.hash=nullptr;s.plan.hashCapacity=0;
+    return true;
+}
+A::View encodedChunk(const Stream &s,unsigned ticket) {
+    if(s.mode!=2||!ticket||s.borrowed!=ticket)return {};
+    return P::encodedChunk(*s.physical,ticket);
 }
 bool releaseChunk(Stream&s,unsigned ticket){if(s.mode!=2||!ticket||s.borrowed!=ticket||!P::releaseChunk(*s.physical,ticket))return false;s.borrowed=0;return true;}
 bool close(Stream&s){s.closing=1;if(s.maps)M::cancel(*s.maps);if(s.physical)P::close(*s.physical);return cleanup(s);}

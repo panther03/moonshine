@@ -73,7 +73,7 @@ API unsigned get(unsigned key){auto s=GhostTraceStream::status(stream);
  switch(key){case 0:return s.phase;case 1:return s.error;case 2:return s.detail;case 3:return s.fileBytes;case 4:return s.chunks;case 5:return s.buffered;
  case 6:return s.borrowed;case 7:return s.pending;case 8:return ticket;case 9:return GhostArena::available(arena);case 10:return publications;case 11:return violations;
  case 12:return event.type;case 13:return event.frame;case 14:return event.tick;case 15:return event.offset;case 16:return event.kind;case 17:return transport.channels[0].sequence;
- case 18:return transport.channels[0].lease.serial;case 19:return stream.current;case 20:return stream.fill;case 21:return sizeof(stream);case 22:return sizeof(transport);}
+ case 18:return transport.channels[0].lease.serial;case 19:return stream.current;case 20:return stream.fill;case 21:return sizeof(stream);case 22:return sizeof(transport);case 23:return stream.cacheBytes;}
  return 0;
 }
 API int getCursor(void*p){return GhostTraceStream::cursor(stream,ticket,*static_cast<GhostTraceStream::Cursor*>(p));}
@@ -211,6 +211,15 @@ class StreamTests(unittest.TestCase):
                 self.setUp();data=files.capture(chunks,game=records.GAME,compressed=compressed);self.install(data)
                 events=self.drain();self.assertEqual([e[1] for e in events],[1,2,3,4]);self.assertLessEqual(self.arm.stat(2),0x4000)
                 self.assertEqual(self.ppc.get(4),4);self.finish()
+
+    def test_large_trace_does_not_prefetch_body_before_checking_footer(self):
+        data=files.capture(self.synthetic(1),game=records.GAME)
+        self.assertGreater(len(data),0x4000)
+        self.install(data)
+        self.tick(1)
+        self.assertEqual(self.ppc.get(23),64)
+        self.assertEqual([event[1] for event in self.drain()],[1])
+        self.finish()
 
     def test_adjacent_compressed_headers_reuse_transport_read_ahead(self):
         chunks=self.synthetic(2)

@@ -15,6 +15,9 @@
 // frame (from onUpdate); early-outs on patches already holding the right word.
 void featuresApply();
 
+// Sync scene-dependent Fast Text before retail starts its stage setup worker.
+void featuresApplyStageFastText();
+
 // Apply the features that have to be live before the app state machine runs
 // (Intro Skip). Call once from onAppInit, right after gSettings.init().
 // featuresApply() does not touch these rows and nothing restores them: their

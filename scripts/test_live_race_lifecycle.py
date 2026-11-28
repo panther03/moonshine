@@ -35,6 +35,12 @@ class LiveRaceLifecycleTests(unittest.TestCase):
 #include "susamune/live_group.hxx"
 #include "susamune/live_invites.hxx"
 #include "susamune/ghost_format.h"
+#define SUSAMUNE_LIVE_ROOM_SIZE 0x800u // Host pointers are wider than PPC pointers.
+#define SUSAMUNE_LIVE_AUX_SIZE 0x180u
+alignas(32) static unsigned char roomStorage[SUSAMUNE_LIVE_ROOM_SIZE];
+alignas(32) static unsigned char auxStorage[SUSAMUNE_LIVE_AUX_SIZE];
+#define SUSAMUNE_LIVE_ROOM_PPC_BASE ((__UINTPTR_TYPE__)roomStorage)
+#define SUSAMUNE_LIVE_AUX_PPC_BASE ((__UINTPTR_TYPE__)auxStorage)
 extern "C" void* memcpy(void*d,const void*s,__SIZE_TYPE__ n){auto*a=(u8*)d;auto*b=(const u8*)s;while(n--)*a++=*b++;return d;}
 extern "C" void* memset(void*d,int c,__SIZE_TYPE__ n){auto*a=(u8*)d;while(n--)*a++=(u8)c;return d;}
 static unsigned clockMs,polled,received,sessionTicks,transportStops,ghostResets;
@@ -98,7 +104,7 @@ Status status(const Session&s){return s.info;}
 void stop(Session&s){++sessionStops;s.info.connected=false;s.info.state=STOPPED;}
 }
 namespace LiveContacts {void remember(const char*,const LiveP2P::Code&) {}}
-namespace LiveGhost {void resetAll(){++ghostResets;}bool setName(const char*,unsigned){return true;}}
+namespace LiveGhost {void reset(){++ghostResets;}void resetAll(){reset();}bool setName(const char*,unsigned){return true;}}
 namespace LiveGroup {
 bool host(Room&,LiveRaceSession::Session&,const Config&,const LivePlaylist::Plan*,const Hooks&,unsigned){return true;}
 void replacePeer(Room&,const TWLiveEndpoint&,const TWLiveEndpoint&,unsigned){}
@@ -126,7 +132,7 @@ void serviceGroup(u32){}
 const LiveGroup::Hooks kGroupHooks={};
 LiveGroup::Config groupConfig(){return {};}
 '''
-        for name in ("resetRound", "acceptConnection", "sendControl", "sendPose", "canReplaceSetup", "canConfigureRace", "canEndRace", "begin", "startSession", "usePeer", "sampleAttempt",
+        for name in ("resetRound", "acceptConnection", "sendControl", "sendPose", "canReplaceSetup", "replacingUnstartedSetup", "canConfigureRace", "canEndRace", "begin", "startSession", "usePeer", "sampleAttempt",
                      "freshSecret", "today", "roomSecret"):
             code += function(source, name) + "\n"
         code += "}\n"
@@ -347,7 +353,7 @@ API unsigned scenario(unsigned test){
   s.session.info.connected=false;s.session.info.state=LiveRaceSession::FAILED;s.session.info.error=LiveRaceSession::PEER_TIMEOUT;
   const unsigned resets=ghostResets;
   frame(3000,TW_LIVE_READY);CHECK(s.active&&!s.connected&&x.reconnecting&&hostStarts==2&&s.message==Text2::reconnecting);
-  CHECK(LiveRace::status().reconnecting&&LiveRace::status().connection==Text2::reconnecting&&ghostResets==resets);
+  CHECK(LiveRace::status().reconnecting&&LiveRace::status().connection==Text2::reconnecting&&ghostResets==resets+1&&!s.peerSceneKnown);
   s.session.info.state=LiveRaceSession::LISTENING;frame(122999,TW_LIVE_READY);CHECK(s.active&&x.reconnecting);
   frame(123000,TW_LIVE_READY);CHECK(s.active&&x.reconnecting&&!transportStops);
   CHECK(open(false,kJoiner));char code[20];codeOf(kHost,9,LiveP2P::HOST,code);CHECK(enterCode(code)==nullptr);
@@ -426,6 +432,28 @@ API unsigned scenario(unsigned test){
   for(unsigned kind=MSR_HELLO;kind<=MSR_READY;++kind){
    nextPacket.data[6]=kind;frame(clockMs+1,TW_LIVE_READY);CHECK(s.diagnostics.accepted==before);
   }
+ }else if(test==28){
+  reset(false);CHECK(begin(true));
+  frame(1001,TW_LIVE_FAILED);
+  CHECK(x.networkRetry&&!x.reconnecting&&LiveRace::status().connection==Text2::reconnecting);
+  frame(3001,TW_LIVE_IDLE);
+  CHECK(!x.networkRetry&&!x.reconnecting&&LiveRace::status().connection==Text::starting);
+  frame(3002,TW_LIVE_READY);CHECK(s.stunStarted&&!s.addressed);
+  stunDone(kHost);frame(3003,TW_LIVE_READY);
+  CHECK(s.addressed&&!s.connected&&!x.reconnecting&&LiveRace::status().connection==Text::waitingFriend);
+ }else if(test==29){
+  CHECK(open(true,kHost));char code[20];codeOf(kJoiner,9,0,code);CHECK(!enterCode(code));
+  nextPacket.endpoint=kJoiner;nextPacket.bytes=MSR_HEADER_BYTES+28;endlessPackets=true;sessionAccepts=false;
+  MSRHeader hello={};hello.kind=MSR_HELLO;hello.payloadBytes=28;hello.timing=MSR_TIMING_60HZ;hello.participant=1;
+  CHECK(MSREncodeHeader(nextPacket.data,sizeof(nextPacket.data),&hello));
+  MSRWrite16(nextPacket.data+4,7);MSRWrite32(nextPacket.data+32,s.own.secret);
+  MSRWrite32(nextPacket.data+40,1);nextPacket.data[44]='P';
+  frame(clockMs+1,TW_LIVE_READY);
+  CHECK(!s.connected&&!s.diagnostics.accepted&&LiveRace::status().connection==Text::connecting);
+  CHECK(LiveRace::status().hint==Text::incompatibleGuest);
+  s.session.info.peer=kJoiner;s.session.info.connected=true;frame(clockMs+1,TW_LIVE_READY);
+  CHECK(s.connected&&LiveRace::status().connection==Text::connected&&!sInvites.incompatibleMask);
+  frame(clockMs+1,TW_LIVE_READY);CHECK(s.connected&&!sInvites.incompatibleMask);
  }else if(test==22){
   // Read-only round clock: a retry 1001 ms after the first attempt adds 120 qf.
   s.phase=RUNNING;gQFTTimer.serial=5;sampleAttempt(100);CHECK(x.attemptSeen&&x.firstAttemptMs==100);
@@ -458,7 +486,9 @@ API unsigned scenario(unsigned test){
                  "waiting never gives up", "STUN keepalive", "reconnect and leave", "per-console secret rotation",
                  "round clock sampling", "transport recovery preserves room", "reconnect never reopens the same draft turn",
                  "reconnect resends an unacknowledged finish without changing the round",
-                 "TAS stays ineligible across retries and network outages", "revoked invitation rejects all race traffic")
+                 "TAS stays ineligible across retries and network outages", "revoked invitation rejects all race traffic",
+                 "initial network retry returns to waiting for a peer",
+                 "old invited HELLO shows version hint without changing admission")
         for number, name in enumerate(names):
             with self.subTest(name=name):
                 line = self.lib.scenario(number)

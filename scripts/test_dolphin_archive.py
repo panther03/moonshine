@@ -6,8 +6,8 @@ ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'build/test-dolphin-archive'
 class Tests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
-  test_dolphin_files.Tests.setUpClass();OUT.mkdir(parents=True,exist_ok=True)
-  base=(ROOT/'build/test-dolphin-files/fixture.cpp').read_text()
+  OUT.mkdir(parents=True,exist_ok=True)
+  base=test_dolphin_files.fixture_source()
   source=(ROOT/'native/dolphin_https/archive.cpp').read_text().replace('#include "archive_tas.inc"',(ROOT/'native/dolphin_https/archive_tas.inc').read_text())
   source=source.replace('reinterpret_cast<SusamuneStateStorageMailbox *>(SUSAMUNE_DOLPHIN_STATE_STORAGE_PPC_BASE)','&box')
   source=source.replace('reinterpret_cast<unsigned char *>(SUSAMUNE_DOLPHIN_SNAPSHOT_PPC_BASE)','pool')
@@ -67,7 +67,7 @@ __declspec(dllexport) unsigned archives(){unsigned n=0;for(auto &f:files)if(f.us
   (OUT/'fixture.cpp').write_text(base+'\n'+shim)
   r=subprocess.run(['C:/msys64/mingw64/bin/g++.exe','-std=c++17','-O2','-shared','-static-libgcc','-static-libstdc++','-I'+str(ROOT/'include'),str(OUT/'fixture.cpp'),'-o',str(OUT/'archive.dll')],capture_output=True,text=True)
   if r.returncode:raise RuntimeError(r.stderr[-6000:])
-  cls.lib=C.CDLL(str(OUT/'archive.dll'));cls.lib.resultName.restype=C.c_char_p;cls.lib.setName.argtypes=[C.c_char_p]
+  cls.lib=test_dolphin_files.load_fixture(OUT/'archive.dll');cls.lib.resultName.restype=C.c_char_p;cls.lib.setName.argtypes=[C.c_char_p]
  def setUp(self):self.lib.archiveReset()
  def finish(self):
   for _ in range(10000):

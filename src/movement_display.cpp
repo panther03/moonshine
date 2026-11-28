@@ -1,8 +1,10 @@
 #include "susamune/movement_display.hxx"
 
+#include "Dolphin/printf.h"
 #include "JSystem/JUtility/JUTGamePad.hxx"
 #include "SMS/Player/Mario.hxx"
 #include "susamune/creation_extras.hxx"
+#include "susamune/japanese_ui.hxx"
 #include "susamune/menu.hxx"
 #include "susamune/packed_text.hxx"
 #include "susamune/settings.hxx"
@@ -14,6 +16,7 @@ enum PopupKind {
     POPUP_NONE,
     POPUP_ROLLOUT,
     POPUP_DUST,
+    POPUP_SWIM_JUMP,
 };
 
 const int kPopupFrames = 15;
@@ -31,6 +34,7 @@ u8 sPendingKind;
 bool sGroundTracking;
 bool sRolloutTracking;
 bool sGroundDry;
+u8 sSwimDepthFrames;
 
 bool rolloutEnabled() {
     return gSettings.getBool(SETTING_ROLLOUT_DISPLAY);
@@ -48,6 +52,7 @@ void resetTracking(bool clearPopup) {
     sGroundTracking = false;
     sRolloutTracking = false;
     sGroundDry = false;
+    sSwimDepthFrames = 0;
     if (clearPopup) {
         sPopupResult = 0;
         sPopupFrames = 0;
@@ -111,12 +116,19 @@ void onSavestateLoaded() { resetTracking(true); }
 
 void beforeDirect(bool active) {
     tickPopup();
-    if (!rolloutEnabled() && !dustEnabled()) {
+    const bool swimEnabled = gSettings.overlayEnabled(SETTING_SWIM_DISPLAY);
+    if (!rolloutEnabled() && !dustEnabled() && !swimEnabled) {
         resetTracking(true);
         return;
     }
     if (!active || !gpMarioOriginal) return;
     if (gpMarioOriginal != sMario) resetTracking(true);
+    if (swimEnabled && (sMario->mState & TMario::STATE_WATERBORN) &&
+        sMario->mTranslation.y > sMario->mWaterHeight - sMario->mSwimParams.mCanJumpDepth.get()) {
+        if (sSwimDepthFrames != 255) ++sSwimDepthFrames;
+    } else {
+        sSwimDepthFrames = 0;
+    }
 
     if (sGroundTracking && sMario->mState == TMario::STATE_DIVESLIDE &&
         sGroundFrames < 7) {
@@ -136,12 +148,19 @@ void beforeDirect(bool active) {
 }
 
 void afterDirect(bool active) {
-    if (!active || !gpMarioOriginal ||
-        (!rolloutEnabled() && !dustEnabled())) return;
+    if (!active || !gpMarioOriginal) return;
     if (gpMarioOriginal != sMario) resetTracking(true);
 
     const u32 state = sMario->mState;
     const u32 previous = sMario->mPrevState;
+    // Retail's ordinary A exit uses STATE_JUMP even with FLUDD equipped. A nozzle-assisted exit has its own action.
+    if (state == TMario::STATE_JUMP && sStateBefore != state && (previous & TMario::STATE_WATERBORN) &&
+        gSettings.overlayEnabled(SETTING_SWIM_DISPLAY)) {
+        // Mario may have reached eligible depth during this same director update.
+        showPopup(POPUP_SWIM_JUMP, sSwimDepthFrames ? sSwimDepthFrames : 1);
+        sSwimDepthFrames = 0;
+    }
+    if (!rolloutEnabled() && !dustEnabled()) return;
     const bool landed = sStateBefore != TMario::STATE_DIVESLIDE &&
                         previous == TMario::STATE_DIVE &&
                         state == TMario::STATE_DIVESLIDE;
@@ -186,16 +205,26 @@ void afterDirect(bool active) {
 void draw(Menu *menu) {
     if (!menu || !sPopupFrames || !sPopupResult) return;
     const char *text = nullptr;
+    char swim[24];
     if (sPopupKind == POPUP_ROLLOUT && rolloutEnabled()) {
         text = PackedText::at(kRolloutNames, sPopupResult - 1);
     } else if (sPopupKind == POPUP_DUST && dustEnabled()) {
         text = wallkickDisplayLabel(sPopupResult - 1);
+    } else if (sPopupKind == POPUP_SWIM_JUMP && gSettings.overlayEnabled(SETTING_SWIM_DISPLAY)) {
+#if defined(SUSAMUNE_VERSION_JP)
+        JapaneseUi::format(swim, sizeof(swim), "Swim %uf", unsigned(sPopupResult - 1));
+#else
+        snprintf(swim, sizeof(swim), "Swim %uf", unsigned(sPopupResult - 1));
+#endif
+        text = swim;
     }
     if (!text) return;
     if (sPopupKind == POPUP_ROLLOUT)
         gCreationExtras.drawRolloutDisplay(menu, text, sPopupResult - 1);
-    else
+    else if (sPopupKind == POPUP_DUST)
         gCreationExtras.drawDustDisplay(menu, text, sPopupResult - 1);
+    else
+        gCreationExtras.drawSwimDisplay(menu, text, sPopupResult - 1);
 }
 
 }  // namespace MovementDisplay

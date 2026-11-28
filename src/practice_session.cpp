@@ -7,6 +7,8 @@
 #include "susamune/features.hxx"
 #include "susamune/ghost.hxx"
 #include "susamune/ghost_storage.h"
+#include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/iling.hxx"
 #include "susamune/japanese_ui.hxx"
 #include "susamune/menu.hxx"
@@ -16,7 +18,9 @@
 #include "susamune/qft_timer.hxx"
 #include "susamune/savestate.hxx"
 #include "susamune/settings.hxx"
+#include "susamune/state_storage.h"
 #include "susamune/stage_loader.hxx"
+#include "susamune/tas_tape_codec.hxx"
 #include "susamune/warp_wheel.hxx"
 #include "Dolphin/math.h"
 #include "Dolphin/GX.h"
@@ -55,16 +59,16 @@ const u32 kHitCheckCall = SUSAMUNE_MEM1_ADDR(0x800ed07cu, 0x80299af8u, 0x8029199
 const u32 kHitClearCall = SUSAMUNE_MEM1_ADDR(0x800ed088u, 0x80299b04u, 0x8029199cu);
 const u32 kChangeState = SUSAMUNE_MEM1_ADDR(0x800ec404u, 0x80298e80u, 0x80290d18u);
 const u32 kChangeStateCall = SUSAMUNE_MEM1_ADDR(0x800ed290u, 0x80299d0cu, 0x80291ba4u);
-const u32 kMaxFrames = 4096;
+const u32 kMaxFrames = SUSAMUNE_TAS_MAX_FRAMES;
+const u32 kRawFrames = SUSAMUNE_TAS_RAW_FRAMES;
+const u32 kCompactAt = 4000;
 
-struct Frame {
-    SusamunePracticeInput input;
-    u32 fingerprint;
-};
-static_assert(sizeof(Frame) == 16, "practice frame size");
-static_assert(sizeof(Frame) * kMaxFrames == SUSAMUNE_PRACTICE_TAPE_SIZE,
-              "practice frames must exactly fill their reserved window");
+using Frame = TasTape::Frame;
+static_assert(TasTape::kBytes == SUSAMUNE_PRACTICE_TAPE_SIZE, "TAS tape reservation changed");
 Frame *const sFrames = reinterpret_cast<Frame *>(SUSAMUNE_PRACTICE_TAPE_PPC_BASE);
+u8 *const sTape = reinterpret_cast<u8 *>(sFrames);
+// A zero extent identifies the original raw layout.
+__attribute__((section(".bss.practice_packed_tape"))) unsigned int sPackedTapeBytes;
 
 bool tapeStorageReady() {
 #if IS_EMULATOR
@@ -96,6 +100,11 @@ enum SavedTakeFlags {
     SAVED_RECORDING = 8, SAVED_PAUSED = 16,
 };
 const u32 kSavedTakeVersion = 2;
+const u32 kPackedSavedTakeVersion = 3;
+
+u32 packedSavedBytes(const PracticeSession::SavestateData &data) {
+    return data.version == kPackedSavedTakeVersion ? (data.flags >> 16) * 4u : 0u;
+}
 PadHistory sModalPad;
 bool sModalPadValid;
 TMarioGamePad *sReadPad;
@@ -299,10 +308,52 @@ u32 hashBytes(u32 hash, const void *data, u32 count) {
     return hash;
 }
 
+u32 tapePrefixBytes(u32 frames) {
+    return sPackedTapeBytes ? TasTape::prefixBytes(sTape, frames) : frames * sizeof(Frame);
+}
+
+bool tapeHash(u32 frames, u32 bytes, u32 &hash) {
+    if (sPackedTapeBytes) {
+        unsigned int logical;
+        if (!TasTape::inspect(sTape, bytes, frames, &logical)) return false;
+        hash = logical;
+        return true;
+    }
+    hash = hashBytes(2166136261u, static_cast<const void *>(sFrames), bytes);
+    return true;
+}
+
+bool tapeHashMatches(u32 frames, u32 expected) {
+    u32 hash;
+    return tapeHash(frames, tapePrefixBytes(frames), hash) && hash == expected;
+}
+
+Frame tapeFrame(u32 index) {
+    return sPackedTapeBytes ? TasTape::frameAt(sTape, index) : sFrames[index];
+}
+
+void truncateTape(u32 count) {
+    if (sPackedTapeBytes) sPackedTapeBytes = count ? tapePrefixBytes(count) : 0;
+}
+
+bool appendTapeFrame(u32 index, const Frame &frame) {
+    if (!sPackedTapeBytes && index == kCompactAt)
+        sPackedTapeBytes = TasTape::compact(sFrames, index);
+    if (sPackedTapeBytes) return TasTape::append(sTape, index, sPackedTapeBytes, frame);
+    if (index >= kRawFrames) return false;
+    sFrames[index] = frame;
+    return true;
+}
+
 bool validSavedTake(const PracticeSession::SavestateData &data) {
-    if (data.version != kSavedTakeVersion || (data.releases & ~0x1fffffu) ||
-        (data.flags & ~31u) || data.frames > kMaxFrames ||
-        !(data.stateKey[0] | data.stateKey[1]) || data.transitionCount > 32) return false;
+    if (data.version == kSavedTakeVersion) {
+        if ((data.flags & ~31u) || data.frames > kRawFrames) return false;
+    } else if (data.version != kPackedSavedTakeVersion ||
+        (data.flags & (SAVED_PAD | SAVED_TAKE)) != (SAVED_PAD | SAVED_TAKE) ||
+        (data.flags & 0xffe0u) || !data.frames ||
+        !SusamuneTasPackedSizeValid(packedSavedBytes(data), data.frames)) return false;
+    if ((data.releases & ~0x1fffffu) || !(data.stateKey[0] | data.stateKey[1]) ||
+        data.transitionCount > SUSAMUNE_TAS_MAX_TRANSITIONS) return false;
     if (!(data.flags & SAVED_PAD))
         return !data.flags && !data.frames && !data.padHash && !data.releases &&
                !data.originKey[0] && !data.originKey[1] && !data.transitionCount && !data.transitionHash;
@@ -813,7 +864,7 @@ void warnDesync(u32 frame) {
 void stopTape(const char *reason) {
     if (sRecord || sReplay || sLoadKind)
         CrashReport::note(SUSAMUNE_CRASH_EVENT_REPLAY, 0, sReplay ? sCursor : sCount);
-    if (sRecord) sTapeHash = hashBytes(2166136261u, sFrames, sCount * sizeof(Frame));
+    if (sRecord && !tapeHash(sCount, tapePrefixBytes(sCount), sTapeHash)) sTapeHash = 0;
     sRecord = false;
     sReplay = false;
     sEditArmed = false;
@@ -957,8 +1008,9 @@ extern "C" u32 susamunePracticeReadPad() {
     if (sReplay && (!sTransitionMode || sTransitionSetup) && sReadPad && sCursor < sCount &&
         (!gMenu || !gMenu->shown()) && !WarpWheel::shown() &&
         !StageLoader::resultOwnsInput()) {
-        sConsumed = frameInput(sFrames[sCursor]);
-        inject(sConsumed, sReadPad, frameReleases(sFrames[sCursor]));
+        const Frame frame = tapeFrame(sCursor);
+        sConsumed = frameInput(frame);
+        inject(sConsumed, sReadPad, frameReleases(frame));
         sFrameInjected = true;
     } else if (sFreeCamera && sReadPad &&
                (!gMenu || !gMenu->shown())) {
@@ -1036,6 +1088,8 @@ extern "C" s32 susamunePracticeChangeState(TMarDirector *director) {
     return result;
 }
 
+#pragma clang section text=""
+
 namespace PracticeSession {
 
 bool captureSavestate(SavestateData &out,
@@ -1063,16 +1117,22 @@ bool captureSavestate(SavestateData &out,
         if (!tapeStorageReady() || sCount > kMaxFrames || sTakePosition > sCount) return false;
         out.flags |= SAVED_TAKE | ((sRecord || sReplay) ? SAVED_RECORDING : 0);
         out.frames = sTakePosition;
+        const u32 frameBytes = out.frames ? tapePrefixBytes(out.frames) : 0;
         out.settingsHash = sSettingsHash;
         out.startFingerprint = sTapeStart;
-        out.frameHash = hashBytes(2166136261u, sFrames, out.frames * sizeof(Frame));
+        out.frameHash = 2166136261u;
+        if (out.frames && !tapeHash(out.frames, frameBytes, out.frameHash)) return false;
+        if (out.frames && sPackedTapeBytes) {
+            out.version = kPackedSavedTakeVersion;
+            out.flags |= (frameBytes / 4u) << 16;
+        }
         out.originKey[0] = sOriginKey[0];
         out.originKey[1] = sOriginKey[1];
         out.steps = sSteps;
         out.transitionCount = transitionsThrough(out.frames);
         out.transitionHash = hashBytes(2166136261u, sTransitions,
             out.transitionCount * sizeof(SusamuneTasTransition));
-        spans[1] = {sFrames, out.frames * static_cast<u32>(sizeof(Frame))};
+        spans[1] = {sFrames, frameBytes};
         spans[2] = {sTransitions, out.transitionCount * static_cast<u32>(sizeof(SusamuneTasTransition))};
     }
     return validSavedTake(out);
@@ -1096,18 +1156,22 @@ bool captureTake(SusamuneTasTakeData &out, StateCodec::ReadSpan (&spans)[2]) {
         sCount > kMaxFrames || sTakePosition > sCount || sTransitionCount > 32) return false;
     const u32 endScene = sTransitionCount ? sTransitions[sTransitionCount - 1].toScene : sStartScene;
     if (!validTransitions(sTransitions, sTransitionCount, sCount, sStartScene, endScene)) return false;
-    out.version = SUSAMUNE_TAS_TAPE_VERSION;
+    out.version = sPackedTapeBytes ? SUSAMUNE_TAS_PACKED_TAPE_VERSION : SUSAMUNE_TAS_TAPE_VERSION;
+    out.reserved[0] = sPackedTapeBytes;
     out.frames = sCount;
     out.position = sTakePosition;
     out.settingsHash = sSettingsHash;
     out.startFingerprint = sTapeStart;
-    out.frameHash = hashBytes(2166136261u, sFrames, sCount * sizeof(Frame));
+    const u32 frameBytes = SusamuneTasFrameBytes(&out);
+    u32 frameHash;
+    if (!tapeHash(out.frames, frameBytes, frameHash)) return false;
+    out.frameHash = frameHash;
     out.transitionCount = sTransitionCount;
     out.transitionHash = hashBytes(2166136261u, sTransitions, sTransitionCount * sizeof(SusamuneTasTransition));
     out.startScene = sStartScene;
     out.endScene = endScene;
     out.originKey[0] = sOriginKey[0]; out.originKey[1] = sOriginKey[1];
-    spans[0] = {sFrames, sCount * static_cast<u32>(sizeof(Frame))};
+    spans[0] = {sFrames, frameBytes};
     spans[1] = {sTransitions, sTransitionCount * static_cast<u32>(sizeof(SusamuneTasTransition))};
     return true;
 }
@@ -1115,19 +1179,28 @@ bool captureTake(SusamuneTasTakeData &out, StateCodec::ReadSpan (&spans)[2]) {
 bool restoreTake(const SusamuneTasTakeData &data, const void *frames, const void *transitions,
                  const SavestateData *loadedCheckpoint) {
     const auto *table = static_cast<const SusamuneTasTransition *>(transitions);
-    if (!tapeStorageReady() || data.version != SUSAMUNE_TAS_TAPE_VERSION || data.flags ||
-        data.reserved[0] || data.reserved[1] || data.reserved[2] ||
-        !(data.originKey[0] | data.originKey[1]) || data.frames > kMaxFrames ||
-        data.position > data.frames || (data.frames && !frames) ||
+    if (!tapeStorageReady() || !SusamuneTasTakeValid(&data) ||
+        (SusamuneTasFrameBytes(&data) && !frames) ||
         !validTransitions(table, data.transitionCount, data.frames, data.startScene, data.endScene) ||
-        hashBytes(2166136261u, frames, data.frames * sizeof(Frame)) != data.frameHash ||
         hashBytes(2166136261u, table, data.transitionCount * sizeof(SusamuneTasTransition)) != data.transitionHash)
         return false;
-    u32 position = data.position, prefixCount = 0;
+    const bool packed = data.version == SUSAMUNE_TAS_PACKED_TAPE_VERSION;
+    const u32 frameBytes = SusamuneTasFrameBytes(&data);
+    const u32 position = loadedCheckpoint ? loadedCheckpoint->frames : data.position;
+    if (position > data.frames) return false;
+    unsigned int hash, prefixHash = 0;
+    if (packed) {
+        if (!TasTape::inspect(static_cast<const u8 *>(frames), frameBytes, data.frames,
+            &hash, position, loadedCheckpoint ? &prefixHash : nullptr)) return false;
+    } else {
+        hash = hashBytes(2166136261u, frames, frameBytes);
+        if (loadedCheckpoint) prefixHash = hashBytes(2166136261u, frames, position * sizeof(Frame));
+    }
+    if (hash != data.frameHash) return false;
+    u32 prefixCount = 0;
     if (loadedCheckpoint) {
         const SavestateData &saved = *loadedCheckpoint;
-        position = saved.frames;
-        if (!validSavedTake(saved) || !normalStage() || position > data.frames ||
+        if (!validSavedTake(saved) || !normalStage() ||
             (saved.flags & (SAVED_PAD | SAVED_RNG)) != (SAVED_PAD | SAVED_RNG) ||
             settingsHash() != data.settingsHash) return false;
         while (prefixCount < data.transitionCount && table[prefixCount].frame <= position) ++prefixCount;
@@ -1136,7 +1209,7 @@ bool restoreTake(const SusamuneTasTakeData &data, const void *frames, const void
         if (saved.flags & SAVED_TAKE) {
             if (saved.originKey[0] != data.originKey[0] || saved.originKey[1] != data.originKey[1] ||
                 saved.settingsHash != data.settingsHash || saved.startFingerprint != data.startFingerprint ||
-                saved.frameHash != hashBytes(2166136261u, frames, position * sizeof(Frame)) ||
+                saved.frameHash != prefixHash ||
                 saved.transitionCount != prefixCount || saved.transitionHash !=
                     hashBytes(2166136261u, table, prefixCount * sizeof(SusamuneTasTransition))) return false;
         } else if (position || saved.stateKey[0] != data.originKey[0] ||
@@ -1144,7 +1217,8 @@ bool restoreTake(const SusamuneTasTakeData &data, const void *frames, const void
     }
     // Complete validation precedes replacement of an unsaved live take.
     stopTape(nullptr);
-    if (data.frames) memcpy(sFrames, frames, data.frames * sizeof(Frame));
+    if (frameBytes) memcpy(sFrames, frames, frameBytes);
+    sPackedTapeBytes = packed ? frameBytes : 0;
     if (data.transitionCount) memcpy(sTransitions, table, data.transitionCount * sizeof(SusamuneTasTransition));
     sCount = data.frames;
     sCursor = sTakePosition = position;
@@ -1180,7 +1254,10 @@ bool savestateRestoreSpans(const SavestateData &data,
     memset(spans, 0, sizeof(spans));
     if (!validSavedTake(data) || ((data.flags & SAVED_TAKE) && !tapeStorageReady())) return false;
     if (data.flags & SAVED_PAD) spans[0] = {&sStatePad, sizeof(sStatePad)};
-    if (data.frames) spans[1] = {sFrames, data.frames * static_cast<u32>(sizeof(Frame))};
+    if (data.frames) {
+        const u32 packed = packedSavedBytes(data);
+        spans[1] = {sFrames, packed ? packed : data.frames * static_cast<u32>(sizeof(Frame))};
+    }
     if (data.transitionCount) spans[2] = {
         sTransitions, data.transitionCount * static_cast<u32>(sizeof(SusamuneTasTransition))};
     return true;
@@ -1208,6 +1285,13 @@ bool restoreSavestate(const SavestateData &data, u32 slot, u32 generation) {
     sHaveRead = sFrameInjected = sConsumedFrame = false;
     sPendingReleases = padValid ? data.releases : 0;
     if ((data.flags & SAVED_PAD) && !padValid) {
+        if (!sOwnLoad && (data.flags & SAVED_TAKE)) {
+            // The input span has already been replaced by this restore.
+            sRecord = false;
+            sCount = sCursor = sTakePosition = sPackedTapeBytes = 0;
+            sTransitionCount = sTransitionCursor = 0;
+            sOriginKey[0] = sOriginKey[1] = 0;
+        }
         stopTape(nullptr);
         sTakeAttached = false;
         sPaused = true;
@@ -1226,11 +1310,15 @@ bool restoreSavestate(const SavestateData &data, u32 slot, u32 generation) {
     sTapeSeed = sTapeHash = 0;
     sOriginKey[0] = sOriginKey[1] = 0;
     sTakeAttached = false;
+    sPackedTapeBytes = packedSavedBytes(data);
+    const u32 frameBytes = sPackedTapeBytes ? sPackedTapeBytes : data.frames * sizeof(Frame);
+    u32 frameHash;
     if (!padValid ||
-        hashBytes(2166136261u, sFrames, data.frames * sizeof(Frame)) != data.frameHash ||
+        !tapeHash(data.frames, frameBytes, frameHash) || frameHash != data.frameHash ||
         hashBytes(2166136261u, sTransitions, data.transitionCount * sizeof(SusamuneTasTransition)) != data.transitionHash ||
         !validTransitions(sTransitions, data.transitionCount, data.frames,
             data.transitionCount ? sTransitions[0].fromScene : currentSceneKey(), currentSceneKey())) {
+        sPackedTapeBytes = 0;
         sPaused = true;
         message("TAS checkpoint inputs are damaged - recording stopped");
         return false;
@@ -1256,7 +1344,7 @@ bool restoreSavestate(const SavestateData &data, u32 slot, u32 generation) {
         message("TAS saved; restore its gameplay settings to continue");
         return false;
     }
-    sRecord = (data.flags & SAVED_RECORDING) && sCount < kMaxFrames;
+    sRecord = (data.flags & SAVED_RECORDING) && sCount < (sPackedTapeBytes ? kMaxFrames : kRawFrames);
     sEditArmed = !sRecord;
     sDesyncFrame = -1;
     sStripButtons |= gBinds.get(BIND_SAVESTATE_LOAD);
@@ -1423,6 +1511,7 @@ void beforeDirect(bool modalOwnsInput) {
     scheduleCameraUpdate();
 }
 
+__attribute__((section(".text.moonshine_anchor.freezeRequested")))
 bool freezeRequested() { return sFreeze; }
 bool ownsGameplayInput() { return sPaused || sFreeCamera || sReplay || sLoadKind != 0 || sLoadHoldActive; }
 
@@ -1469,6 +1558,7 @@ void afterDirect(s32 appState, bool retailAdvanced) {
         sDesyncFrame = -1;
         sRecord = true;
         if (sCount != sTakePosition) {
+            truncateTape(sTakePosition);
             sCount = sTakePosition;
             sTransitionCount = transitionsThrough(sTakePosition);
             sTransitionCursor = sTransitionCount;
@@ -1476,18 +1566,20 @@ void afterDirect(s32 appState, bool retailAdvanced) {
         }
     }
     if (sRecord) {
-        if (sCount == kMaxFrames) {
+        Frame frame;
+        writeFrame(frame, sConsumed, fingerprint(), sPendingReleases);
+        if (!appendTapeFrame(sCount, frame)) {
             stopTape("Input recording full");
         } else {
-            writeFrame(sFrames[sCount], sConsumed, fingerprint(), sPendingReleases);
             ++sCount;
             ++sEditRevision;
             sTakePosition = sCount;
             sTakeAttached = true;
-            if (sCount == kMaxFrames) stopTape("Input recording full");
+            if (sCount == (sPackedTapeBytes ? kMaxFrames : kRawFrames))
+                stopTape("Input recording full");
         }
     } else if (sReplay && sFrameInjected) {
-        const u32 expected = sFrames[sCursor].fingerprint & kFrameFingerprintMask;
+        const u32 expected = tapeFrame(sCursor).fingerprint & kFrameFingerprintMask;
         ++sCursor;
         sTakePosition = sCursor;
         sTakeAttached = true;
@@ -1569,6 +1661,7 @@ void afterDraw() {
     if (kind == 1) {
         ++sEditRevision;
         sCount = 0;
+        sPackedTapeBytes = 0;
         sTransitionCount = sTransitionCursor = 0;
         sStartScene = currentSceneKey();
         sTapeHash = 0;
@@ -1665,8 +1758,17 @@ void cancelLoadHold() {
 
 bool holdingLoad() { return sLoadHoldActive; }
 
+__attribute__((noinline, section(".text.practice_step_admission")))
+static bool manualStepAvailable() {
+    return !GhostWorldRuntime::active() && available();
+}
+
 bool requestPauseToggle(bool fromMenu) {
-    if (!available() || !sCollisionHooksReady || !sStateHookReady) {
+    if (GhostWorldRuntime::viewingPause(false) || GhostComparisonNative::pause(false)) {
+        message(GhostWorldRuntime::viewingPaused() || GhostComparisonNative::paused() ? "Replay paused" : "Replay resumed");
+        return true;
+    }
+    if (!manualStepAvailable() || !sCollisionHooksReady || !sStateHookReady) {
         message("Frame advance is unavailable");
         return false;
     }
@@ -1708,7 +1810,12 @@ bool requestPauseToggle(bool fromMenu) {
 }
 
 bool requestStep(bool fromMenu) {
-    if (!available() || !sCollisionHooksReady || !sStateHookReady) {
+    const bool wasViewingPaused = GhostWorldRuntime::viewingPaused() || GhostComparisonNative::paused();
+    if (GhostWorldRuntime::viewingPause(true) || GhostComparisonNative::pause(true)) {
+        if (!wasViewingPaused) message("Replay paused - press Step to advance");
+        return true;
+    }
+    if (!manualStepAvailable() || !sCollisionHooksReady || !sStateHookReady) {
         message("Frame advance is unavailable");
         return false;
     }
@@ -1733,6 +1840,11 @@ bool requestStep(bool fromMenu) {
     if (fromMenu) message("Release A to advance one frame");
     invalidate();
     return true;
+}
+
+// The protected timer still calls paused() at its original address.
+__attribute__((naked, used)) static void practiceStepTimerOffsetReserve() {
+    asm volatile(".space 40, 0");
 }
 
 void recenterCamera() {
@@ -1917,7 +2029,7 @@ static bool requestReview(bool beginning) {
         message("Settings changed since recording - record again");
         return false;
     }
-    if (hashBytes(2166136261u, sFrames, sCount * sizeof(Frame)) != sTapeHash) {
+    if (!tapeHashMatches(sCount, sTapeHash)) {
         message("Input recording is damaged - record again");
         return false;
     }
@@ -1969,7 +2081,8 @@ u32 takePosition() { return sTakePosition; }
 
 bool requestContinue() {
     if (!available() || !normalStage() || !sTakeAttached || !tapeStorageReady() ||
-        Ghost::observerStatsSuppressed() || sTakePosition >= kMaxFrames || sTakePosition > sCount) {
+        Ghost::observerStatsSuppressed() || sTakePosition >= (sPackedTapeBytes ? kMaxFrames : kRawFrames) ||
+        sTakePosition > sCount) {
         message("Load a TAS checkpoint before continuing");
         return false;
     }
@@ -1982,15 +2095,16 @@ bool requestContinue() {
         return false;
     }
     if (sRecord || sReplay) stopTape(nullptr);
-    if (hashBytes(2166136261u, sFrames, sCount * sizeof(Frame)) != sTapeHash) {
+    if (!tapeHashMatches(sCount, sTapeHash)) {
         message("Input recording is damaged - load a checkpoint");
         return false;
     }
     if (sCount != sTakePosition) ++sEditRevision;
+    truncateTape(sTakePosition);
     sCount = sTakePosition;
     sTransitionCount = transitionsThrough(sTakePosition);
     sTransitionCursor = sTransitionCount;
-    sTapeHash = hashBytes(2166136261u, sFrames, sCount * sizeof(Frame));
+    if (!tapeHash(sCount, tapePrefixBytes(sCount), sTapeHash)) return false;
     sRecord = true;
     sEditArmed = false;
     sDesyncFrame = -1;
@@ -2046,6 +2160,7 @@ void releaseForDeparture() {
     sStripButtons = 0;
 }
 
+__attribute__((section(".text.moonshine_anchor.paused")))
 bool paused() { return sPaused || sLoadHoldActive; }
 bool manualPaused() { return sPaused; }
 bool nativePaused() { return stageReady() && gpMarDirector->mCurState == TMarDirector::STATE_PAUSE_MENU; }
@@ -2061,6 +2176,7 @@ bool replaying() { return sReplay; }
 __attribute__((section(".foxtrot.text.desyncFrame")))
 s32 desyncFrame() { return sDesyncFrame; }
 bool starting() { return sLoadKind != 0; }
+__attribute__((section(".text.moonshine_anchor.assisted")))
 bool assisted() { return sAssisted; }
 // Keep diagnostic query bodies discardable when all runtime callers inline.
 __attribute__((section(".foxtrot.text.practiceAvailable")))
@@ -2070,7 +2186,7 @@ u32 stepCount() { return sSteps; }
 u32 recordedFrames() { return sCount; }
 __attribute__((section(".foxtrot.text.replayFrame")))
 u32 replayFrame() { return sCursor; }
-u32 capacityFrames() { return kMaxFrames; }
+u32 capacityFrames() { return sPackedTapeBytes ? kMaxFrames : kRawFrames; }
 const char *status() { return sStatus; }
 
 bool consumedInput(SusamunePracticeInput *out) {
@@ -2093,7 +2209,7 @@ void draw(Menu *menu) {
         return;
     }
     if (sPausePending) snprintf(text, sizeof(text), "FRAME ADVANCE ARMED - waiting for Mario control");
-    else if (banner && sRecord) snprintf(text, sizeof(text), "INPUT REC  %lu / %lu", sCount, kMaxFrames);
+    else if (banner && sRecord) snprintf(text, sizeof(text), "INPUT REC  %lu / %lu", sCount, capacityFrames());
     else if (banner && sReplay) {
         if (desync >= 0) snprintf(text, sizeof(text), "INPUT PLAY  %lu / %lu  DESYNC f%ld", sCursor, sCount, desync);
         else snprintf(text, sizeof(text), "INPUT PLAY  %lu / %lu", sCursor, sCount);
@@ -2280,6 +2396,7 @@ struct SeekState {
 
 TMarDirector *sFrozenDirector;
 s32 sFrozenTickBudget;
+bool sReplayHold;
 static_assert(__builtin_offsetof(TMarDirector, mTickBudget) == 0x54,
               "retail simulation phase offset");
 
@@ -2297,7 +2414,7 @@ const char kSeekTimedOut[] = "Seek stopped waiting for gameplay. Recorded inputs
 bool seekTapeValid() {
     return tapeStorageReady() && sCount <= kMaxFrames &&
         (sOriginKey[0] | sOriginKey[1]) && settingsHash() == sSettingsHash &&
-        (sRecord || hashBytes(2166136261u, sFrames, sCount * sizeof(Frame)) == sTapeHash) &&
+        (sRecord || tapeHashMatches(sCount, sTapeHash)) &&
         validTransitions(sTransitions, sTransitionCount, sCount, sStartScene,
             sTransitionCount ? sTransitions[sTransitionCount - 1].toScene : sStartScene);
 }
@@ -2324,8 +2441,20 @@ void finishSeek(PracticeSession::SeekOutcome outcome, const char *text, bool att
 
 namespace PracticeSession {
 void beginFrozenDirector(bool frozen) {
+    // Match recorded practice side effects without changing the live pause mode.
+    sReplayHold = frozen && !sFreeze && (GhostWorldRuntime::controls() & 4u);
+    if (sReplayHold) sFreeze = true;
     sFrozenDirector = frozen && normalStage() ? gpMarDirector : nullptr;
     if (sFrozenDirector) sFrozenTickBudget = sFrozenDirector->mTickBudget;
+}
+
+void drawReplayHold() {
+    const bool wasFrozen = sFreeze;
+    const bool wasBorrowed = sBorrowedPause;
+    sFreeze = sBorrowedPause = true;
+    gpMarDirector->TMarDirector::direct();
+    sBorrowedPause = wasBorrowed;
+    sFreeze = wasFrozen;
 }
 
 void endFrozenDirector() {
@@ -2333,6 +2462,8 @@ void endFrozenDirector() {
     if (sFrozenDirector && sFrozenDirector == gpMarDirector && normalStage())
         sFrozenDirector->mTickBudget = sFrozenTickBudget;
     sFrozenDirector = nullptr;
+    if (sReplayHold) sFreeze = false;
+    sReplayHold = false;
 }
 
 bool attemptLabelVisible() {
@@ -2363,13 +2494,13 @@ bool seekAnchorValid(u32 slot, u32 generation, u32 target) {
             saved.stateKey[1] == sOriginKey[1] && saved.savedFingerprint == sTapeStart;
     const bool atArrival = prefix && sTransitions[prefix - 1].frame == saved.frames;
     const u32 expected = atArrival ? sTransitions[prefix - 1].startFingerprint :
-        saved.frames ? sFrames[saved.frames - 1].fingerprint : sTapeStart;
+        saved.frames ? tapeFrame(saved.frames - 1).fingerprint : sTapeStart;
     const u32 mask = atArrival || !saved.frames ? 0xffffffffu : kFrameFingerprintMask;
     // Equal frame numbers do not establish that a checkpoint belongs to this branch.
     return (saved.savedFingerprint & mask) == (expected & mask) &&
         saved.originKey[0] == sOriginKey[0] && saved.originKey[1] == sOriginKey[1] &&
         saved.settingsHash == sSettingsHash && saved.startFingerprint == sTapeStart &&
-        saved.frameHash == hashBytes(2166136261u, sFrames, saved.frames * sizeof(Frame)) &&
+        tapeHashMatches(saved.frames, saved.frameHash) &&
         saved.transitionCount == prefix && saved.transitionHash ==
             hashBytes(2166136261u, sTransitions, prefix * sizeof(SusamuneTasTransition));
 }
@@ -2507,7 +2638,7 @@ namespace PracticeSession {
 __attribute__((section(".text.practice_recorded_input")))
 bool recordedInput(u32 index, SusamunePracticeInput *out) {
     if (!out || sCount > kMaxFrames || index >= sCount || !tapeStorageReady()) return false;
-    *out = frameInput(sFrames[index]);
+    *out = frameInput(tapeFrame(index));
     return true;
 }
 }

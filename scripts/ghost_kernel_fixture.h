@@ -23,12 +23,12 @@ typedef unsigned int UINT;
 typedef unsigned int FSIZE_t;
 typedef unsigned short WCHAR;
 typedef WCHAR TCHAR;
-typedef struct { int index; u32 position; } FIL;
+typedef struct { int index; u32 position; struct { void *fs; } obj; u8 flag; } FIL;
 typedef struct { u32 position; char path[128]; } DIR;
 typedef struct { WCHAR fname[256]; u32 fsize; u8 fattrib; } FILINFO;
 enum { FR_OK, FR_DISK_ERR, FR_NOT_READY, FR_NO_FILE, FR_NO_PATH,
        FR_WRITE_PROTECTED, FR_DENIED, FR_INVALID_DRIVE, FR_NO_FILESYSTEM,
-       FR_EXIST, FR_INVALID_OBJECT };
+       FR_EXIST, FR_INVALID_OBJECT, FR_INT_ERR };
 enum { FA_READ=1, FA_WRITE=2, FA_OPEN_EXISTING=0, FA_CREATE_ALWAYS=4,
        FA_CREATE_NEW=8, AM_DIR=16 };
 void *memcpy(void *d,const void *s,size_t n) { u8 *a=d; const u8 *b=s; while(n--) *a++=*b++; return d; }
@@ -78,8 +78,9 @@ static int f_open_char(FIL *f,const char *path,u32 flags) {
   testFiles[i].bytes=writePool[writeCount++]; testFiles[i].size=0; testFiles[i].live=1; testFiles[i].writable=1;
  }
  if(i<0) return FR_NO_FILE;
- f->index=i; f->position=0; return FR_OK;
+ f->index=i; f->position=0; f->obj.fs=&testFiles[i]; f->flag=(u8)flags; return FR_OK;
 }
+#define f_tell(fp) ((fp)->position)
 static u32 f_size(FIL *f) { return testFiles[f->index].size; }
 static int f_read(FIL *f,void *dst,UINT size,UINT *got) {
  struct TestFile *v=&testFiles[f->index]; ++readCalls;
@@ -97,11 +98,13 @@ static int f_write(FIL *f,const void *src,UINT size,UINT *got) {
  if(f->position>v->size) v->size=f->position;
  return FR_OK;
 }
-static int f_lseek(FIL *f,u32 offset) { f->position=offset; return FR_OK; }
-static int f_close(FIL *f) { (void)f; return FR_OK; }
+static unsigned fixtureStatCalls,fixtureSeekCalls;
+static int f_lseek(FIL *f,u32 offset) { ++fixtureSeekCalls;f->position=offset; return FR_OK; }
+static unsigned fixtureCloseCalls;
+static int f_close(FIL *f) { ++fixtureCloseCalls; f->obj.fs=0; return FR_OK; }
 static int f_sync(FIL *f) { (void)f; return failSync?FR_DISK_ERR:FR_OK; }
 static int f_unlink_char(const char *path) { int i=lookup(path); if(i<0) return FR_NO_FILE; testFiles[i].live=0; return FR_OK; }
-static int f_stat_char(const char *path,FILINFO *info) { int i=lookup(path); if(i<0) return FR_NO_FILE; memset(info,0,sizeof(*info)); info->fsize=testFiles[i].size; return FR_OK; }
+static int f_stat_char(const char *path,FILINFO *info) { ++fixtureStatCalls; int i=lookup(path); if(i<0) return FR_NO_FILE; if(info){memset(info,0,sizeof(*info)); info->fsize=testFiles[i].size;} return FR_OK; }
 static int f_mkdir_char(const char *path) { (void)path;return directoryResult; }
 static int f_rename_char(const char *old,const char *dest) {
  int i=lookup(old);if(i<0)return FR_NO_FILE;if(lookup(dest)>=0)return FR_EXIST;
@@ -144,8 +147,24 @@ static bool webEnabled,webHold,webCancelled;
 static const u8 *webData;
 static u32 webSize,webRead,webRelease;
 static int webResult;
+#if MOONSHINE_GHOST_TRACE
+static u8 webUploadBuffer[SUSAMUNE_GHOST_STORAGE_CHUNK_SIZE];
+static unsigned webUploadBytes,webUploadOffset,webUploadChecksum;
+typedef struct { unsigned checksum; } br_sha256_context;
+static void br_sha256_init(br_sha256_context *ctx){ctx->checksum=0;}
+static void br_sha256_update(br_sha256_context *ctx,const void *raw,unsigned size){
+ const u8 *p=raw;for(unsigned i=0;i<size;++i)ctx->checksum=ctx->checksum*31+p[i];
+}
+static void br_sha256_out(const br_sha256_context *ctx,void *result){
+ memset(result,0,32);memcpy(result,&ctx->checksum,4);
+}
+#endif
 static int GhostServiceStart(void *stage,unsigned size,const char *region,unsigned time,const struct GhostServiceEntry *entry,void *session) {
- (void)stage;(void)size;(void)region;(void)time;(void)entry;webRead=webRelease=0;webCancelled=false;return webEnabled;
+ (void)stage;(void)size;(void)region;(void)time;(void)entry;webRead=webRelease=0;webCancelled=false;
+#if MOONSHINE_GHOST_TRACE
+ webUploadBytes=webUploadOffset=webUploadChecksum=0;
+#endif
+ return webEnabled;
 }
 static void GhostServiceCancel(void) { webCancelled=true; }
 struct GhostAccountSecret { char access[48],refresh[48],user[48]; };
@@ -154,10 +173,36 @@ static int GhostAccountSecretValid(const struct GhostAccountSecret *s){return !m
 static int GhostServiceAction(void *stage,unsigned size,unsigned time,unsigned action,unsigned bytes,struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload){
  (void)action;(void)bytes;(void)account;return GhostServiceStart(stage,size,"jp",time,NULL,session);
 }
+#if MOONSHINE_GHOST_TRACE
+static int GhostServiceCheckTraceUpload(void *stage,unsigned size,unsigned time,void *session){
+ return GhostServiceStart(stage,size,"jp",time,NULL,session);
+}
+static int GhostServiceUploadTrace(void *stage,unsigned size,unsigned time,unsigned bytes,
+ struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload,const unsigned char hash[32]){
+ int result=GhostServiceAction(stage,size,time,GHOST_ACCOUNT_UPLOAD,bytes,account,session,upload);
+ if(result)webUploadBytes=bytes;
+ (void)hash;return result;
+}
+static unsigned GhostServiceWriteBuffer(void **data){
+ *data=webUploadBuffer;return sizeof(webUploadBuffer);
+}
+static void GhostServiceWriteAck(unsigned bytes){
+ for(unsigned i=0;i<bytes;++i)webUploadChecksum=webUploadChecksum*31+webUploadBuffer[i];
+ webUploadOffset+=bytes;
+}
+static unsigned GhostServiceUploadBytes(unsigned *finished){
+ *finished=webUploadBytes && webUploadBytes==webUploadOffset && !webHold && !webCancelled && !webResult;
+ return webUploadOffset;
+}
+#endif
 static void GhostServiceForget(void) { }
 static unsigned GhostServiceProgress(void) { return GHOST_WEB_HTTP; }
 static int GhostServicePoll(unsigned *bytes) {
- if(webHold)return 0;*bytes=webSize;return webCancelled?GHOST_SERVICE_CANCELLED:webResult?webResult:1;
+ if(webHold)return 0;
+#if MOONSHINE_GHOST_TRACE
+ if(webUploadBytes && webUploadBytes!=webUploadOffset && !webCancelled)return 0;
+#endif
+ *bytes=webSize;return webCancelled?GHOST_SERVICE_CANCELLED:webResult?webResult:1;
 }
 static unsigned GhostServiceRead(void **data) {
  unsigned n=webSize-webRead;if(n>16384)n=16384;if(webHold || webCancelled)n=0;

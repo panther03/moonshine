@@ -8,22 +8,27 @@ OUT=ROOT/'build/test-dolphin-files'
 class Result(C.Structure):_fields_=[('error',C.c_int32),('bytes',C.c_uint32)]
 class Entry(C.Structure):_fields_=[('name',C.c_char*32),('bytes',C.c_uint32),('index',C.c_uint32)]
 
-class Tests(unittest.TestCase):
- @classmethod
- def setUpClass(cls):
-  OUT.mkdir(parents=True,exist_ok=True)
-  os.environ['PATH']='C:/msys64/mingw64/bin'+os.pathsep+os.environ.get('PATH','')
-  source=(ROOT/'src/dolphin_files.cpp').read_text()
-  source='\n'.join(l for l in source.splitlines() if not l.startswith('#include'))
-  source=source.replace('Work &s=*reinterpret_cast<Work *>(kBase);','Work s;')
-  entropy=(ROOT/'native/dolphin_https/entropy.cpp').read_text()
-  entropy=entropy[entropy.index('namespace DolphinEntropy {'):len(entropy)]
-  entropy=entropy.replace('NativeStorage::region','SUSAMUNE_GAME_VERSION')
-  entropy=entropy.replace('Work &s=*reinterpret_cast<Work *>(DOLPHIN_ENTROPY_WORK_BASE);','Work s;')
-  deletion=(ROOT/'src/dolphin_card.cpp').read_text()
-  deletion=deletion[deletion.index('s32 remove(const char *name)'):]
-  deletion=deletion[:deletion.rindex('#endif')]
-  shim=r"""
+def load_fixture(path):
+    with os.add_dll_directory("C:/msys64/mingw64/bin"):
+        return C.CDLL(str(path))
+
+
+def https_fixture():
+    return test_dolphin_https.build()
+
+
+def fixture_source():
+    source=(ROOT/'src/dolphin_files.cpp').read_text()
+    source='\n'.join(l for l in source.splitlines() if not l.startswith('#include'))
+    source=source.replace('Work &s=*reinterpret_cast<Work *>(kBase);','Work s;')
+    entropy=(ROOT/'native/dolphin_https/entropy.cpp').read_text()
+    entropy=entropy[entropy.index('namespace DolphinEntropy {'):len(entropy)]
+    entropy=entropy.replace('NativeStorage::region','SUSAMUNE_GAME_VERSION')
+    entropy=entropy.replace('Work &s=*reinterpret_cast<Work *>(DOLPHIN_ENTROPY_WORK_BASE);','Work s;')
+    deletion=(ROOT/'src/dolphin_card.cpp').read_text()
+    deletion=deletion[deletion.index('s32 remove(const char *name)'):]
+    deletion=deletion[:deletion.rindex('#endif')]
+    shim=r"""
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -44,15 +49,15 @@ static bool own(const File &f){return f.entry.mGameCode==0x474d534a && f.entry.m
 extern "C" {
 s32 CARDOpen(s32,const char *name,CARDFileInfo *f){
  for(int i=0;i<127;++i)if(files[i].used && own(files[i]) && !strcmp(files[i].entry.mFilename,name)){
-  f->mChannel=1;f->mFileNo=i;f->mOffset=0;f->mLength=-999;return 0;}
+    f->mChannel=1;f->mFileNo=i;f->mOffset=0;f->mLength=-999;return 0;}
  return -4;
 }
 s32 CARDClose(CARDFileInfo *f){f->mChannel=-1;return 0;}
 s32 CARDCreate(s32 c,const char *name,s32 size,CARDFileInfo *f){
  CARDFileInfo check;if(!CARDOpen(c,name,&check))return -7;
  for(int i=0;i<127;++i)if(!files[i].used){files[i].used=true;files[i].entry={};
-  files[i].entry.mGameCode=0x474d534a;files[i].entry.mCompany=0x5355;
-  strcpy(files[i].entry.mFilename,name);files[i].data.assign(size,0xa5);return CARDOpen(c,name,f);}
+    files[i].entry.mGameCode=0x474d534a;files[i].entry.mCompany=0x5355;
+    strcpy(files[i].entry.mFilename,name);files[i].data.assign(size,0xa5);return CARDOpen(c,name,f);}
  return -8;
 }
 s32 CARDGetStatus(s32,s32 index,CARDStat *out){
@@ -93,22 +98,29 @@ __declspec(dllexport) void step(){DolphinFiles::perform(sector);}
 __declspec(dllexport) void setApi(const DolphinHttpsApi *p){httpsApi=p;}
 __declspec(dllexport) int entropyBegin(){return DolphinEntropy::begin();}
 __declspec(dllexport) void entropyStep(){DolphinEntropy::update();}
+__declspec(dllexport) int entropyCancel(){return DolphinEntropy::cancel();}
 __declspec(dllexport) int entropyTake(void *p){return DolphinEntropy::take(p);}
 __declspec(dllexport) void setFault(int f){fault=f;}
 __declspec(dllexport) int count(int which){return which==0?reads:which==1?writes:which==2?scanned:which==3?reclaimed:which==4?published:which==5?waited:locked;}
 __declspec(dllexport) void seed(int index,int foreign,unsigned bytes){auto &f=files[index];f.used=true;f.entry={};f.entry.mGameCode=foreign?0x474d5345:0x474d534a;f.entry.mCompany=0x5355;strcpy(f.entry.mFilename,"ms_seed");f.data.assign(bytes,0x3c);}
 }
 """
-  # Standard host syntax; production's sector uses the game's existing aligned buffer.
-  shim=shim.replace('static alignas(32)','alignas(32) static')
-  (OUT/'fixture.cpp').write_text(shim)
+    # Standard host syntax; production's sector uses the game's existing aligned buffer.
+    shim=shim.replace('static alignas(32)','alignas(32) static')
+    return shim
+
+class Tests(unittest.TestCase):
+ @classmethod
+ def setUpClass(cls):
+  OUT.mkdir(parents=True,exist_ok=True)
+  os.environ['PATH']='C:/msys64/mingw64/bin'+os.pathsep+os.environ.get('PATH','')
+  (OUT/'fixture.cpp').write_text(fixture_source())
   r=subprocess.run(['C:/msys64/mingw64/bin/g++.exe','-std=c++17','-O2','-shared','-static-libgcc','-static-libstdc++','-I'+str(ROOT/'include'),str(OUT/'fixture.cpp'),'-o',str(OUT/'files.dll')],capture_output=True,text=True)
   if r.returncode:raise RuntimeError(r.stderr)
-  cls.dll_dir=os.add_dll_directory('C:/msys64/mingw64/bin')
-  cls.lib=C.CDLL(str(OUT/'files.dll'))
+  cls.lib=load_fixture(OUT/'files.dll')
   for n in ('create','remove'):getattr(cls.lib,n).argtypes=[C.c_char_p]+([C.c_uint] if n=='create' else [])
   for n in ('read','write'):getattr(cls.lib,n).argtypes=[C.c_char_p,C.c_void_p,C.c_uint,C.c_uint]
-  cls.api=test_dolphin_https.build();cls.lib.setApi.argtypes=[C.c_void_p];cls.lib.setApi(C.byref(cls.api))
+  cls.api=https_fixture();cls.lib.setApi.argtypes=[C.c_void_p];cls.lib.setApi(C.byref(cls.api))
   cls.lib.entropyTake.argtypes=[C.c_void_p]
   cls.lib.list.argtypes=[C.c_void_p,C.c_uint];cls.lib.take.argtypes=[C.c_uint,C.POINTER(Result)]
  def setUp(self):self.lib.reset()
@@ -185,6 +197,13 @@ __declspec(dllexport) void seed(int index,int foreign,unsigned bytes){auto &f=fi
     data=C.create_string_buffer(b'x');self.finish(self.lib.write(b'ms_tls_seed',data,1,0))
    else:self.lib.setFault(2)
    result,value=self.runEntropy();self.assertEqual(result,-23);self.assertEqual(value,bytes(32))
+ def test_entropy_cancel_keeps_destination_owned_until_card_receipt(self):
+  seed=self.setupEntropy();self.assertEqual(self.lib.entropyBegin(),1)
+  self.lib.entropyStep();self.assertTrue(self.lib.pending())
+  self.assertFalse(self.lib.entropyCancel());self.assertFalse(self.lib.entropyBegin())
+  self.lib.step();self.assertTrue(self.lib.entropyCancel())
+  result,value=self.runEntropy();self.assertEqual(result,0)
+  self.assertEqual(value,hmac.digest(seed,b'Moonshine Dolphin TLS v1','sha256'))
  def test_entropy_waits_for_readback_verification(self):
   self.setupEntropy();self.assertEqual(self.lib.entropyBegin(),1);out=C.create_string_buffer(32)
   writes=self.lib.count(1)

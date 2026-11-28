@@ -1874,8 +1874,9 @@ const AchievementDesc *achievement(AchievementId id) {
         char format[32];
         snprintf(format, sizeof(format), "%%s %s",
                  PackedText::at(kMasterySuffixes, mastery / 7));
+        JapaneseUi::TextBuffer translation;
         JapaneseUi::format(name, sizeof(sState->achievementName), format,
-                           JapaneseUi::text(worldName((World)(mastery % 7))));
+                           JapaneseUi::text(worldName((World)(mastery % 7)), translation));
 #else
         sprintf(name, "%s %s", worldName((World)(mastery % 7)),
                 PackedText::at(kMasterySuffixes, mastery / 7));
@@ -1886,8 +1887,9 @@ const AchievementDesc *achievement(AchievementId id) {
     } else if (id >= ACH_BIANCO_ENTHUSIAST &&
                id <= ACH_DELFINO_ENTHUSIAST) {
 #if defined(SUSAMUNE_VERSION_JP)
+        JapaneseUi::TextBuffer translation;
         JapaneseUi::format(name, sizeof(sState->achievementName), "%s Enthusiast",
-            JapaneseUi::text(worldName((World)(id - ACH_BIANCO_ENTHUSIAST))));
+            JapaneseUi::text(worldName((World)(id - ACH_BIANCO_ENTHUSIAST)), translation));
 #else
         sprintf(name, "%s Enthusiast",
                 worldName((World)(id - ACH_BIANCO_ENTHUSIAST)));

@@ -318,7 +318,77 @@ def certify_shared_comdat(row, partial, object_build, region, objects):
     return {**expected, "source_object_sha256": {owner: objects[owner]["sha256"] for owner in row["owners"]}}
 
 
+PRACTICE_TIMER_ENTRIES = {
+    ".text.moonshine_anchor.freezeRequested": "freezeRequested__15PracticeSessionFv",
+    ".text.moonshine_anchor.paused": "paused__15PracticeSessionFv",
+    ".text.moonshine_anchor.assisted": "assisted__15PracticeSessionFv",
+}
+# QftDisplay::draw has an indirect dependency on PracticeSession::assisted.
+# The addresses and hashes are from the six verified PR87 linked images.
+PRACTICE_ASSISTED = {
+    "console-jp": (0x804b2cf0, "0be25791c129dcf5212f0b7f082967918b82b7e8456e9e53862c60c29ef52a66"),
+    "console-us": (0x804b6130, "d10de59147f84c4cb989d9b1e486fc5b2a8c7a853ecd81b242d91f898bb08b1f"),
+    "console-pal": (0x804ad68c, "fb251b0f7e43c5008b0e094770b1fce7230476b04771096586189bfaa6b11e9d"),
+    "emu-jp": (0x804b2d1c, "6fc222d725adc2267b7362a8b645649c02b664d52d3795328aa529b160929800"),
+    "emu-us": (0x804b615c, "6968db7f8d41c55842f59eaa807f4c55d79edca77d5e51bca2a7ec18e8a8c113"),
+    "emu-pal": (0x804ad6b8, "0425210bf8684c6d447b05a512c7fdca5d7f73164f6e07bd765aa5ff7bbd8934"),
+}
+
+
+def keep_practice_timer_entries(rows, baseline, target_key):
+    """Separate the existing practice dependencies without moving them."""
+    frozen = {a["name"]: a for a in baseline["anchors"]}
+    owner_name = ".foxtrot.text.owner.practice_session_cpp.part0"
+    owner = ["practice_session.cpp"]
+    by_name = {r["name"]: r for r in rows if not r["group"]}
+    old_names = {r["name"]: r for r in baseline["sections"] if not r["group"]}
+    assisted = ".text.moonshine_anchor.assisted"
+    if assisted in by_name:
+        address, digest = PRACTICE_ASSISTED[target_key]
+        name = PRACTICE_TIMER_ENTRIES[assisted]
+        anchor = dict(name=name, address=address, size=12, sha256=digest, owners=owner)
+        frozen[name] = anchor
+        baseline["indirect_timer_dependencies"] = (anchor,)
+    for name, symbol in PRACTICE_TIMER_ENTRIES.items():
+        row = by_name.get(name)
+        if row is None:
+            continue
+        anchor, original, current = frozen[symbol], old_names[owner_name], by_name.get(owner_name)
+        begin, end = anchor["address"], anchor["address"] + anchor["size"]
+        if (name in old_names or not current or current["owners"] != owner or
+                anchor["owners"] != owner or original["owners"] != owner or
+                not original["live"] or original["cold"] or
+                not original["address"] + current["bytes"] <= begin < end <=
+                original["address"] + original["linked_bytes"] or
+                row["owners"] != owner or row["flags"] != 6 or row["type"] != "SHT_PROGBITS" or
+                row["bytes"] != anchor["size"] or begin % row["align"] or len(row["definitions"]) != 1):
+            raise ValueError("Invalid isolated timer dependency: " + name)
+        definition = row["definitions"][0]
+        if (definition["name"] != symbol or definition["type"] != "STT_FUNC" or
+                definition["value"] or definition["size"] != anchor["size"]):
+            raise ValueError("Timer dependency is not its own function: " + name)
+        original.setdefault("kept_timer_entries", []).append((begin, end))
+        baseline["sections"].append(dict(row, address=begin, live=True, cold=False,
+                                         linked_bytes=anchor["size"]))
+
+
 def plan_sections(rows, symbols, relocations, baseline, roots, shared_proof=None, protected=()):
+    # Clang numbers this relocation-free constant by translation-unit order.
+    # A renamed copy must have the original exact shape and contents.
+    playlist_table = ".rodata..Lswitch.table.builtinContentHash__0Fi."
+    current_names = {row["name"] for row in rows}
+    for old in baseline["sections"]:
+        original = old["name"]
+        if not original.startswith(playlist_table) or original in current_names:
+            continue
+        matches = [row for row in rows if row["name"].startswith(playlist_table) and
+                   row["name"][len(playlist_table):].isdigit() and
+                   all(row[field] == old[field] for field in ("sha256", "bytes", "align", "flags", "type", "group")) and
+                   row["owners"] in ([], ["stage_loader.cpp"]) and
+                   not any(reloc["section"] == row["index"] for reloc in relocations)]
+        if len(matches) != 1:
+            raise ValueError("Playlist hash table no longer matches its fixed input")
+        old["name"] = matches[0]["name"]
     known = {key(row): row for row in baseline["sections"]}
     current = {key(row): row for row in rows}
     baseline["retired_missing"] = []
@@ -398,7 +468,7 @@ def plan_sections(rows, symbols, relocations, baseline, roots, shared_proof=None
                 raise ValueError("Unsupported shared input growth; certify COMDAT ownership first: " + row["name"])
             row["shared_comdat_proof"] = shared_proof(row)
         if old and old["live"] and "qft_timer.cpp" in old["owners"]:
-            raise ValueError("Protected timer input cannot grow")
+            raise ValueError("Protected timer input cannot grow: " + row["name"])
         cursor = cold.align(cursor, max(4, row["align"]))
         row["analysis_address"] = row["address"] = cursor
         row["moved"] = True
@@ -433,13 +503,18 @@ def unused_ranges(rows, baseline, protected, region, symbols, relocations, targe
         if any(offset < 0 or offset >= row["bytes"] for offset in incoming[row["index"]]):
             continue
         begin, end = old["address"] + row["bytes"], old["address"] + old["linked_bytes"]
-        if any(begin < p["address"] + p["size"] and p["address"] < end for p in protected):
-            continue
-        recovered.append({"begin": begin, "end": end, "name": row["name"],
-                          "group": row["group"], "owners": row["owners"], "shrunken_input": True,
-                          "old_linked_bytes": old["linked_bytes"], "current_bytes": row["bytes"],
-                          "current_sha256": row["sha256"],
-                          "incoming_references_checked": len(incoming[row["index"]])})
+        kept = sorted(old.get("kept_timer_entries", ()))
+        for stop, resume in [*kept, (end, end)]:
+            if not begin <= stop <= resume <= end:
+                raise ValueError("Timer dependencies overlap or exceed their frozen source range")
+            if begin < stop and not any(begin < p["address"] + p["size"] and p["address"] < stop
+                                        for p in protected):
+                recovered.append({"begin": begin, "end": stop, "name": row["name"],
+                                  "group": row["group"], "owners": row["owners"], "shrunken_input": True,
+                                  "old_linked_bytes": old["linked_bytes"], "current_bytes": row["bytes"],
+                                  "current_sha256": row["sha256"],
+                                  "incoming_references_checked": len(incoming[row["index"]])})
+            begin = resume
     if target not in ("console", "emu"):
         raise ValueError("Unknown unused-space target")
     base = patches.base_addr[region]
@@ -610,7 +685,7 @@ def verify_protected(output, build, region, target, baseline, frozen):
         raise ValueError("Timer source object globals changed")
     sections = flat_sections(output)
     symbols = symbols_from(output)
-    for anchor in baseline["anchors"]:
+    for anchor in [*baseline["anchors"], *baseline.get("indirect_timer_dependencies", ())]:
         if symbols[anchor["name"]]["st_value"] != anchor["address"]:
             raise ValueError("Timer dependency address moved: " + anchor["name"])
         if sha(range_bytes(sections, anchor["address"], anchor["size"])) != anchor["sha256"]:
@@ -733,7 +808,7 @@ def verify_relocations(before, after, rows, functions, plan):
     return verified
 
 
-def verify_cold_branches(before, payload, base, rows, functions, *, shared_tails=False, extension=None):
+def verify_cold_branches(before, payload, base, rows, functions, *, shared_tails=False, extension=None, extension_low=None):
     moved = {f["old_address"]: f["cold_address"] for f in functions}
     verified = 0
     for relocation in cold.final_relocations(before):
@@ -747,8 +822,8 @@ def verify_cold_branches(before, payload, base, rows, functions, *, shared_tails
             raise ValueError("Cold branch source ownership is ambiguous")
         owner = owners[0]
         site = owner["cold_address"] + relocation["site"] - owner["old_address"]
-        owner_base, owner_payload = (extension if extension and
-            extension[0] <= site < extension[0] + len(extension[1]) else (base, payload))
+        owner_base, owner_payload = next((span for span in (extension, extension_low) if span and
+            span[0] <= site < span[0] + len(span[1])), (base, payload))
         offset = site - owner_base
         if not 0 <= offset <= len(owner_payload) - 4:
             raise ValueError("Cold branch escaped its payload")
@@ -774,7 +849,7 @@ def verify_cold_branches(before, payload, base, rows, functions, *, shared_tails
     return verified
 
 
-def make_manifest(output, region, target, cold_path, cold_vma, receipt_path, hook_entries=(), menu_code=None):
+def make_manifest(output, region, target, cold_path, cold_vma, receipt_path, hook_entries=(), menu_code=None, menu_code_low=None):
     base = patches.base_addr[region]
     sections = list(flat_sections(output).values())
     ranges = [(base, base + patches.mod_mem1_working_cap_size),
@@ -806,10 +881,12 @@ def make_manifest(output, region, target, cold_path, cold_vma, receipt_path, hoo
             "writes": hook_writes(region, hook_symbols(symbols_from(output), hook_entries, flat_sections(output))), "game_id": patches.game_id[region],
             "region": patches.region[region], "disc_name": patches.disc_name[region], "target": target,
             "transport_environment": "dolphin" if target == "emu" else "console",
+            "compact_shadow": target == "console",
             "cold_image": {"path": str(cold_path.resolve()), "vma": cold_vma,
                            "size": cold_path.stat().st_size, "sha256": file_sha(cold_path)},
             "pinned_link_receipt": {"path": str(receipt_path.resolve()), "sha256": file_sha(receipt_path)},
-            **({"menu_code": menu_code} if menu_code else {})}
+            **({"menu_code": menu_code} if menu_code else {}),
+            **({"menu_code_low": menu_code_low} if menu_code_low else {})}
 
 
 def build(args):
@@ -854,6 +931,7 @@ def build(args):
             row["source_owned_verified"] = True
             owner = menu_table_proofs[row["name"]]["owner"]
             row["source_owner"], row["owners"] = owner, [owner]
+    keep_practice_timer_entries(rows, baseline, target_key)
     plan_sections(rows, symbols, relocs, baseline, args.root + [p["sym"] for p in patches.patches if p["type"] in (patches.PatchType.B, patches.PatchType.BL)],
                   lambda row: certify_shared_comdat(row, obj, object_build, args.vers, objects),
                   list(frozen["builds"][target_key]["symbols"].values()) + baseline["anchors"])
@@ -925,21 +1003,56 @@ def build(args):
     selected_code = cold_extensions.TRACE_MENU_CODE_FUNCTIONS if args.trace_menu_code else cold_extensions.UPPER_MENU_CODE_FUNCTIONS if args.upper_menu_code else cold_extensions.MENU_CODE_FUNCTIONS
     if args.trace_menu_code and args.vers == "jp" and args.target == "console":
         selected_code |= cold_extensions.JP_PACKED_TRACE_UI_FUNCTIONS
+    if args.target == "console" and args.vers == "jp":
+        selected_code -= cold_extensions.SAVED_RACE_JP_RAW
     extension_names = {f["name"] for f in functions if f["name"] in selected_code}
     prefix = "SUSAMUNE_TRACE_MENU_CODE_" if args.trace_menu_code else "SUSAMUNE_UPPER_MENU_CODE_" if args.upper_menu_code else "SUSAMUNE_MENU_CODE_"
     extension_base = link_mod.mem2_hex_define(prefix +
         ("DOLPHIN" if args.target == "emu" else "CONSOLE") + "_PPC_BASE")
     extension_capacity = link_mod.mem2_hex_define(prefix + "SIZE")
-    cold_vma = (0x71E3F000 if args.target == "emu" else 0x91E3F000) + 0xC0
+    low_capacity = link_mod.mem2_hex_define("SUSAMUNE_MENU_CODE_SIZE")
+    low_base = link_mod.mem2_hex_define("SUSAMUNE_MENU_CODE_" +
+        ("DOLPHIN" if args.target == "emu" else "CONSOLE") + "_PPC_BASE")
+    low_names = set()
+    if args.trace_menu_code:
+        # Every candidate already passed the cold branch audit.
+        # Spill primary growth, then pack existing raw code into the available span.
+        high_bytes = sum(f["size"] for f in functions if f["name"] in extension_names)
+        used = 0
+        ranked = sorted(functions, key=lambda f: (-f["size"], f["name"]))
+        while high_bytes > extension_capacity:
+            needed = high_bytes - extension_capacity
+            candidates = [f for f in ranked if f["name"] in extension_names
+                          and used + f["size"] <= low_capacity]
+            if not candidates:
+                raise ValueError("Both packed code spans are full")
+            f = min(candidates, key=lambda f: (f["size"] < needed,
+                abs(f["size"] - needed), f["name"]))
+            extension_names.remove(f["name"])
+            low_names.add(f["name"])
+            used += f["size"]
+            high_bytes -= f["size"]
+        for f in ranked:
+            if f["name"] in extension_names or f["name"] in low_names or used + f["size"] > low_capacity:
+                continue
+            low_names.add(f["name"])
+            used += f["size"]
+    cold_vma = (0x71E3F000 if args.target == "emu" else 0x91E3F000) + (0xE0 if low_names else 0xC0)
     cold_receipt = cold.link_cold(folder, functions, cold_vma, args.vers, external_targets,
                                   shared_tails=True, extension_base=extension_base,
-                                  extension_names=extension_names, extension_capacity=extension_capacity)
+                                  extension_names=extension_names, extension_capacity=extension_capacity,
+                                  extension_low_base=low_base if low_names else None, extension_low_names=low_names,
+                                  extension_low_capacity=low_capacity)
     cold_path = folder / f"cold-{args.vers}.bin"
     extension_path = folder / f"menu-code-{args.vers}.bin"
     menu_code = {"path": str(extension_path.resolve()), "vma": extension_base,
                  "size": extension_path.stat().st_size, "sha256": file_sha(extension_path)}
+    low_path = folder / f"menu-code-low-{args.vers}.bin"
+    menu_code_low = ({"path": str(low_path.resolve()), "vma": low_base, "size": low_path.stat().st_size,
+                      "sha256": file_sha(low_path)} if low_names else None)
     cold_branch_count = verify_cold_branches(analysis, cold_path.read_bytes(), cold_vma, rows, functions,
-                                            shared_tails=True, extension=(extension_base, extension_path.read_bytes()))
+        shared_tails=True, extension=(extension_base, extension_path.read_bytes()),
+        extension_low=(low_base, low_path.read_bytes()) if low_names else None)
     modified = folder / "relocated-input.o"
     rewrite = relocate_metadata(unique, modified, rows, functions, plan)
     by_old = {f["old_address"]: f for f in functions}
@@ -987,6 +1100,7 @@ def build(args):
                "fixed_hook_entries": baseline["hook_entries"], "fixed_hook_entry_bytes": 16 * len(baseline["hook_entries"]),
                "cold_image": {"vma": cold_vma, "size": cold_path.stat().st_size, "sha256": file_sha(cold_path)},
                "menu_code": menu_code,
+               **({"menu_code_low": menu_code_low} if menu_code_low else {}),
                "retained_relocation_sites_verified": relocated_sites,
                "gateway_count": len(plan["gate_targets"]), "recovered_begin": plan["hole_begin"],
                "recovered_end": plan["hole_end"], "new_source_bytes": capacity["allocated_bytes"],
@@ -999,7 +1113,7 @@ def build(args):
                "scope": "Fresh source link and relocation proof; target runtime/cold transport capability is a separate gate."}
     receipt_path = folder / "receipt.json"
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
-    manifest = make_manifest(output, args.vers, args.target, cold_path, cold_vma, receipt_path, baseline["hook_entries"], menu_code)
+    manifest = make_manifest(output, args.vers, args.target, cold_path, cold_vma, receipt_path, baseline["hook_entries"], menu_code, menu_code_low)
     args.out.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"{target_key}: {protection['timer_symbols_identical']} timer symbols fixed; "
           f"{len(functions)} cold functions; {receipt['recovered_bytes_remaining']} MEM1 bytes available")

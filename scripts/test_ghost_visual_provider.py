@@ -27,7 +27,7 @@ struct Source { bool valid;unsigned ready,generation,bad,calls,history;int qf[2]
 GhostVisualProvider::Provider providers[2];unsigned generations[2];
 Ghost::VisualState rendered;GhostVisualProvider::Frame latched;
 GhostCamera::View cameraView;unsigned pathCount;
-bool preparing,watching;int onlineModel;unsigned groupPlayers;
+bool preparing,watching,comparing;int onlineModel;unsigned groupPlayers;
 bool sourceValid(void *context,unsigned generation) { auto &s=*static_cast<Source*>(context);return s.valid&&s.generation==generation; }
 bool sourceCamera(void *,const GhostVisualProvider::Query &q,GhostCamera::View &out) {
     out={{float(q.qf),2,3},{0,0,0,1},45};if(source.bad==6)out.rotation[3]=0;return true;
@@ -58,6 +58,14 @@ bool sourceSample(void *context,const GhostVisualProvider::Query &query,GhostVis
 extern "C" float retailSquareRoot(float) asm("sqrtf__3stdFf");
 extern "C" float retailSquareRoot(float value){return __builtin_sqrtf(value);}
 namespace GhostCamera {bool captureView(View*){return false;}}
+namespace ReplaySession {bool blocksResults(){return false;}}
+namespace GhostComparisonNative {
+bool displaying(){return comparing;}
+bool visual(unsigned runner,Ghost::VisualState &out){
+    if(runner>=2)return false;
+    out={};out.x=float(2000+runner);out.visible=true;return true;
+}
+}
 namespace LiveRace {
 struct Group { struct {unsigned players;} config; } group;
 const Group *groupState(){group.config.players=groupPlayers;return groupPlayers?&group:nullptr;}
@@ -75,7 +83,7 @@ bool secondaryVisualState(VisualState *out){GhostVisualProvider::Frame frame;if(
 __RENDER_FUNCTION__
 }
 #define API extern "C" __declspec(dllexport)
-API void reset(){GhostVisualProvider::stopActive();providers[0]={};providers[1]={};source={true,3,7,0,0,0,{0,0}};preparing=watching=false;onlineModel=-1;groupPlayers=0;}
+API void reset(){GhostVisualProvider::stopActive();providers[0]={};providers[1]={};source={true,3,7,0,0,0,{0,0}};preparing=watching=comparing=false;onlineModel=-1;groupPlayers=0;}
 API int prepare(unsigned n,unsigned count){GhostVisualProvider::Config config={&source,sourceValid,sourceSample,count,7,55,sourceCamera,sourcePath};return GhostVisualProvider::prepare(providers[n],config,generations[n]);}
 API int activate(unsigned n,unsigned generation){return GhostVisualProvider::activate(providers[n],generation?generation:generations[n]);}
 API int stop(unsigned n,unsigned generation){return GhostVisualProvider::stop(providers[n],generation?generation:generations[n]);}
@@ -113,6 +121,7 @@ API int history(int qf){GhostVisualProvider::Query query={0,0,0x204,1,99,qf,Ghos
 API int render(unsigned runner){return Ghost::renderVisualState(runner,&rendered);}
 API float render_x(){return rendered.x;}
 API void online(int model,unsigned group,int watch){onlineModel=model;groupPlayers=group;watching=watch!=0;}
+API void compare_active(int value){comparing=value!=0;}
 '''
 
 class ProviderTests(unittest.TestCase):
@@ -203,6 +212,16 @@ class ProviderTests(unittest.TestCase):
             self.lib.bad(bad);self.assertEqual(self.lib.path(),0);self.assertEqual(self.lib.path_count(),0)
         self.lib.bad(0);self.lib.valid(0)
         self.assertEqual(self.lib.path(),0);self.assertEqual(self.lib.camera(102),0)
+
+    def test_comparison_uses_its_own_models_without_live_fallback(self):
+        self.lib.online(0,4,0)
+        self.assertEqual(self.lib.render(2),1);self.assertEqual(self.lib.render_x(),1002)
+        self.lib.compare_active(1)
+        self.assertEqual(self.lib.render(0),1);self.assertEqual(self.lib.render_x(),2000)
+        self.assertEqual(self.lib.render(1),1);self.assertEqual(self.lib.render_x(),2001)
+        self.assertEqual(self.lib.render(2),0)
+        self.lib.compare_active(0)
+        self.assertEqual(self.lib.render(2),1);self.assertEqual(self.lib.render_x(),1002)
 
     def test_native_intercepts_precede_resident_sampling(self):
         for signature,old in [('void updatePlayback(s32 qf)','playbackSegmentAt(qf)'),('void updateObserverVisual(s32 qf)','sampleObserverTrack('),('bool visualState(VisualState *out)','sGhostPosition.x'),('bool secondaryVisualState(VisualState *out)','sSecondaryGhostPosition.x')]:

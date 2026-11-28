@@ -45,6 +45,20 @@ extern "C" __typeof__(mz_adler32) mz_adler32 __attribute__((noinline));
 #if defined(__powerpc__)
 #pragma clang section text=".foxtrot.text" rodata=".foxtrot.rodata" data=".foxtrot.data" bss=".foxtrot.bss"
 #endif
+#if MOONSHINE_GHOST_TRACE && IS_EMULATOR
+#include "susamune/ghost_trace_compression.h"
+namespace DolphinTrace {
+__attribute__((noinline, section(".text.dolphinTraceLz4")))
+int compressBlock(void *storage, const unsigned char *source, unsigned bytes, unsigned char *packed) {
+    static_assert(sizeof(LZ4_stream_t) <= MS_TRACE_PACK_WORK_BYTES, "trace compression state exceeds lease");
+    LZ4_stream_t *stream = LZ4_initStream(storage, sizeof(LZ4_stream_t));
+    if (!stream || !bytes || bytes > MS_TRACE_PACK_BLOCK) return 0;
+    return LZ4_compress_generic(&stream->internal_donotuse,
+        reinterpret_cast<const char *>(source), reinterpret_cast<char *>(packed),
+        bytes, nullptr, 0, notLimited, byU16, noDict, noDictIssue, 1);
+}
+}
+#endif
 #include "susamune/state_codec.hxx"
 #include "susamune/state_slot_pool.h"
 
@@ -524,10 +538,11 @@ bool decodeLz4Block(const void *packed, unsigned int packedBytes,
         static_cast<char *>(output), packedBytes, rawBytes) == static_cast<int>(rawBytes);
 }
 
-Result compress(void *workspace, unsigned int workspaceBytes,
+namespace {
+__attribute__((always_inline)) inline Result compressImpl(void *workspace, unsigned int workspaceBytes,
                 const ReadSpan *source, unsigned int sourceCount,
                 const WriteSpan *output, unsigned int outputCount, bool compact, bool quick,
-                ZeroRange zero) {
+                ZeroRange zero, bool dense) {
     Result result = {INVALID_ARGUMENT, 0, 0, 0};
     result.status = checkSource(workspace, workspaceBytes, source, sourceCount,
                                 &result.rawBytes);
@@ -544,7 +559,7 @@ Result compress(void *workspace, unsigned int workspaceBytes,
                                 result.rawBytes, capacity, zero);
     tdefl_compressor *state = static_cast<tdefl_compressor *>(workspace);
     PackSink sink = {output, outputCount, 0};
-    const unsigned int probes = compact ? 8 : 1 | TDEFL_GREEDY_PARSING_FLAG;
+    const unsigned int probes = dense ? 32 : compact ? 8 : 1 | TDEFL_GREEDY_PARSING_FLAG;
     if (tdefl_init(state, packOutput, &sink, TDEFL_WRITE_ZLIB_HEADER | probes) !=
         TDEFL_STATUS_OKAY) { result.status = CODEC_ERROR; return result; }
     for (unsigned int i = 0, offset = 0; i < sourceCount; ++i) {
@@ -563,6 +578,25 @@ Result compress(void *workspace, unsigned int workspaceBytes,
     result.status = output && sink.written > capacity ? OUTPUT_FULL : SUCCESS;
     return result;
 }
+}
+
+Result compress(void *workspace, unsigned int workspaceBytes,
+                const ReadSpan *source, unsigned int sourceCount,
+                const WriteSpan *output, unsigned int outputCount, bool compact, bool quick,
+                ZeroRange zero) {
+    return compressImpl(workspace, workspaceBytes, source, sourceCount,
+                        output, outputCount, compact, quick, zero, false);
+}
+
+#if !IS_EMULATOR
+__attribute__((section(".text.moonshine_compressDenseDeflate")))
+Result compressDenseDeflate(void *workspace, unsigned int workspaceBytes,
+                const ReadSpan *source, unsigned int sourceCount,
+                const WriteSpan *output, unsigned int outputCount, ZeroRange zero) {
+    return compressImpl(workspace, workspaceBytes, source, sourceCount,
+                        output, outputCount, true, false, zero, true);
+}
+#endif
 
 __attribute__((section(".text.moonshineQuickBlocks")))
 Result compressQuickBlocks(void *workspace, unsigned int workspaceBytes,

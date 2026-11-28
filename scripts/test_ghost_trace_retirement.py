@@ -44,9 +44,7 @@ static int retirementUnlink(const char*p){++retirementUnlinks;return f_unlink_ch
   def strict_read(path,*args,**kwargs):
    text=original_read(path,*args,**kwargs)
    if path.name=='ghost_kernel_fixture.h':
-    text=text.replace('typedef struct { int index; u32 position; } FIL;','typedef struct { int index; u32 position,flags; } FIL;')
-    text=text.replace('f->index=i; f->position=0; return FR_OK;','f->index=i; f->position=0; f->flags=flags; return FR_OK;')
-    text=text.replace('static int f_read(FIL *f,void *dst,UINT size,UINT *got) {','static int f_read(FIL *f,void *dst,UINT size,UINT *got) {\n if(!(f->flags&FA_READ)){*got=0;return FR_DENIED;}')
+    text=text.replace('static int f_read(FIL *f,void *dst,UINT size,UINT *got) {','static int f_read(FIL *f,void *dst,UINT size,UINT *got) {\n if(!(f->flag&FA_READ)){*got=0;return FR_DENIED;}')
    return text
   try:
    with patch.object(Path,'read_text',strict_read):warm.WarmWriterTests.setUpClass.__func__(cls)

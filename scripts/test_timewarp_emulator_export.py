@@ -199,12 +199,12 @@ class EmulatorExportTests(unittest.TestCase):
             export.plan_dol(*args, model_assets=b"bad")
 
     def test_https_with_menu_and_models_fits_bootstrap_and_preserves_neighbors(self):
-        menu = (0x713BA000, 32)
+        menu, lower_menu = (0x71CB8000, 32), (0x713BA000, 96)
         https = (0x71B20000, 96)
-        spans = [(self.cold_base, 96), menu, *export.dolphin_ghost_assets.copy_spans(), https]
+        spans = [(self.cold_base, 96), menu, lower_menu, *export.dolphin_ghost_assets.copy_spans(), https]
         code = export.build_bootstrap(self.stub, export.STAGING, self.cold_base, 96,
                                       self.hardware, ((self.base, 0x50000), (self.base + 0x80000, 0x3F400)),
-                                      menu_code=menu, model_assets=True, native_https=https)
+                                      menu_code=menu, model_assets=True, native_https=https, menu_code_low=lower_menu)
         self.assertLessEqual(len(code), export.BOOTSTRAP_CAPACITY)
         ppc = PPC(code, self.stub, self.hardware)
         ppc.mem.update({0x80000038: 0x817FE000, 0x8000003C: 0x1000})
@@ -245,7 +245,7 @@ class EmulatorExportTests(unittest.TestCase):
         self.assertEqual(len(list(actual.sections)), 4)
         self.assertEqual(actual.entryPoint, symbols["__start"])
         self.assertEqual(result[target + 0x104:target + 0x108], struct.pack(">I", export.branch(0x80003004, self.stub, True)))
-        self.assertEqual(info["bootstrap_bytes"], 400)
+        self.assertEqual(info["bootstrap_bytes"], 368)
         self.assertTrue(any(op["kind"] == "source" for op in operations))
 
     def test_rejects_changed_boot_protected_bytes_or_full_upper_tail(self):

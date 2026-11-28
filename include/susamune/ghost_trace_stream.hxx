@@ -9,7 +9,7 @@ enum Phase { CLOSED, OPENING, STREAMING, DRAINING, FINISHED, FAILED };
 enum Result { WAIT, EVENT, END, ERROR, BORROWED };
 enum Error { NONE, ARGUMENT, OWNERSHIP, IO, READER, DECODER, IDENTITY, EXHAUSTED, CANCELLED };
 enum { kNoSlot=2, kOutputBytes=0x80000, kScratchBytes=0x4000 };
-struct Slot { GhostArena::Handle lease; unsigned bytes,sequence,ready,hash,fileOffset,fileEnd,frame,tick,encodedHash; };
+struct Slot { GhostArena::Handle lease; unsigned bytes,sequence,ready,hash,fileOffset,fileEnd,frame,tick,encodedHash,encodedBytes; };
 struct Cursor {
     GhostTraceIo::File file;
     unsigned chunk,chunkBytes,chunkHash,fileOffset,fileEnd,recordOffset,recordEnd,frame,tick,encodedHash;
@@ -29,6 +29,7 @@ struct Stream {
     unsigned cacheOffset,cacheBytes;
     MsTraceFileIdentity actual,expected;Limit limit;
     unsigned identityReady,constrained,mode,encodedHash,observedRunFlags;
+    GhostArena::Span encoded;
 };
 struct Status { Phase phase; unsigned error,detail,fileBytes,chunks,buffered; bool borrowed,pending; };
 // Zero-initialize once. Control/Event storage stays outside arena banks. Calls are serialized.
@@ -44,6 +45,9 @@ unsigned runFlags(const Stream&);
 // through its exact ticket; this is the source for self-contained MSGT export.
 Result nextChunk(Stream&,GhostArena::View&,Cursor&,unsigned&ticket);
 bool releaseChunk(Stream&,unsigned ticket);
+// Export-only scratch is divided between the same two leased chunk slots.
+bool retainEncoded(Stream&,GhostArena::Span);
+GhostArena::View encodedChunk(const Stream&,unsigned ticket);
 // At most budget accepted reads (each <=16 KiB) per call. I/O itself is asynchronous.
 Phase poll(Stream &,unsigned budget=4);
 Status status(const Stream &);

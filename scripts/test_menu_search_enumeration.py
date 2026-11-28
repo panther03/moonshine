@@ -32,7 +32,7 @@ extern "C" void *memcpy(void*p,const void*q,decltype(sizeof(0))n){
 struct RawPromptInput {void begin(unsigned){}};
 constexpr unsigned SUSAMUNE_BIND_BUTTON_MASK=0x1f7f;
 #define SEARCH_CODE(name)
-namespace JapaneseUi { const char *translated(const char*) {return nullptr;} }
+namespace JapaneseUi { using TextBuffer=char[128]; const char *translated(const char*,TextBuffer &) {return nullptr;} }
 #define ENABLE_DEBUG_WARPS 0
 #define TIMEWARP_LIVE_RACING 1
 ''' + state + r'''
@@ -46,7 +46,9 @@ struct Tab {
  int mPage=0,mSel=0,mMode=0,mSD=0,mSDsel=0,mChoice=0,mTopRow=0;
  using Option=int;static constexpr int OPTION_FAILURE=0;
  bool mPath=false, mPbPage=false,mFailurePage=false,mStreaking=false;
- bool filtered=false;Tab*mParent=nullptr;Tab*child=nullptr;RawPromptInput mPromptInput;
+ bool filtered=false,modal=false;Tab*mParent=nullptr;Tab*child=nullptr;RawPromptInput mPromptInput;
+ bool grabsInput() const{return modal;}
+ const Tab*current() const{return child;}
  const char*title(){++labels;return "Menu";}
  void focus(){}void openChild(Tab*t){child=t;}
  void openSearchRow(int row){mSel=row;}
@@ -90,7 +92,9 @@ namespace ILing{
 }
 namespace GhostVisualMenu{
  const char*kTitle="Ghost visuals";constexpr int kCount=2;
- int kSettings[]={0,1};bool hiddenSelection(int i){return i==1;}
+ enum {SETTING_COUNT=100};int kSettings[]={SETTING_COUNT,1};
+ const char*sDisplayLabel=nullptr;bool hiddenSelection(int i){return i==1;}
+ GHOST_OPTION_ROW_LABEL
 }
 struct MenuRuntime {
 ''' + "\n".join(f"alignas(Tab) u8 {name}[sizeof(Tab)];" for name in fields) + r'''
@@ -98,10 +102,16 @@ struct MenuRuntime {
 }sMenuRuntime;
 struct Menu {
  Tab*mTabs[8];int mNumTabs=8,mCurTab=0,mTabFirst=0,mCRepeatFrames=0;
+ bool mShown=false;
+ bool searchActive() const;
+ bool searchAvailable() const;
  bool searchEntry(unsigned,MenuSearch::Entry&,bool=false);
 };
 namespace MenuSearch {
-''' + matcher + groups + "\n#undef SEARCH_GROUP\n}\n" + function(source, "bool Menu::searchEntry(") + r'''
+''' + matcher + groups + "\n#undef SEARCH_GROUP\n}\n" + "\n".join(
+    function(source, signature) for signature in (
+        "bool Menu::searchEntry(", "bool Menu::searchActive(", "bool Menu::searchAvailable(")
+) + r'''
 Tab tops[8];Menu menu;
 #define API extern "C" __declspec(dllexport)
 API void reset(){
@@ -113,6 +123,14 @@ API void reset(){
  }
  reinterpret_cast<Tab*>(sMenuRuntime.streaking)->filtered=true;
  labels=catalogueReads=0;
+}
+API int onlineSearch(int shown,int modal,int active){
+ auto*online=reinterpret_cast<Tab*>(sMenuRuntime.online);
+ menu.mShown=shown;
+ menu.mTabs[menu.mCurTab]=online;
+ online->modal=modal;
+ sMenuRuntime.search.mode=active?MenuSearch::RESULTS:MenuSearch::CLOSED;
+ return menu.searchAvailable();
 }
 API unsigned scan(unsigned first,const char*query){
  auto&s=sMenuRuntime.search;s.first=first;s.visible=0;
@@ -141,6 +159,9 @@ API int streakSelection(){return reinterpret_cast<Tab*>(sMenuRuntime.streaking)-
 API int creationPage(){return reinterpret_cast<Tab*>(sMenuRuntime.creation)->mPage;}
 '''
         path = Path(cls.temp.name)
+        visual = (ROOT / "src/ghost_visual_menu.inc").read_text()
+        label = visual.split("const char *rowLabel(int row) {", 1)[1].split("\n}", 1)[0]
+        code = code.replace("GHOST_OPTION_ROW_LABEL", "const char *rowLabel(int row) {" + label + "\n}")
         (path / "test.cpp").write_text(code)
         dll = path / "search-scan.dll"
         built = subprocess.run([str(ROOT / "toolchain/clang++.exe"), "-std=c++17", "-shared",
@@ -156,6 +177,12 @@ API int creationPage(){return reinterpret_cast<Tab*>(sMenuRuntime.creation)->mPa
 
     def setUp(self):
         self.lib.reset()
+
+    def test_online_search_availability_respects_menu_and_modal_ownership(self):
+        self.assertTrue(self.lib.onlineSearch(1, 0, 0))
+        self.assertFalse(self.lib.onlineSearch(0, 0, 0))
+        self.assertFalse(self.lib.onlineSearch(1, 1, 0))
+        self.assertFalse(self.lib.onlineSearch(1, 0, 1))
 
     def test_full_results_visit_each_catalogue_only_once(self):
         count = self.lib.scan(0, b"")
@@ -197,6 +224,12 @@ API int creationPage(){return reinterpret_cast<Tab*>(sMenuRuntime.creation)->mPa
         self.assertIn(152, loader)
         self.assertIn(3, streak)
         self.assertIn(69, streak)
+
+    def test_recording_toggle_has_its_own_label_and_demo_option_is_absent(self):
+        self.lib.reset()
+        self.assertEqual(self.lib.scan(0,b"Ghost recording"),1)
+        self.assertTrue(self.lib.route(self.lib.index(0)))
+        self.assertEqual(self.lib.scan(0,b"Extra replay data"),0)
 
     def test_display_group_search_opens_the_group_not_an_item_editor(self):
         for group, query in enumerate((b"timers", b"inputs & movement", b"hud & messages", b"custom text")):

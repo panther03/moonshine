@@ -1,4 +1,6 @@
 #include "susamune/gameplay_speed_editor.hxx"
+#include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/menu.hxx"
 #include "susamune/menu_theme.hxx"
 #include "susamune/raw_prompt_input.hxx"
@@ -103,7 +105,9 @@ void draw(Menu *menu) {
 namespace GameplaySpeedEditor {
 void begin(const void *owner, bool preset) {
     sSpeedEditorPreset = preset;
-    const unsigned value = gSettings.get(preset ? SETTING_SLOWDOWN_PRESET : SETTING_GAMEPLAY_SPEED);
+    const unsigned value = GhostComparisonNative::displaying() ? GhostComparisonNative::speed(preset) :
+        GhostWorldRuntime::active() ? GhostWorldRuntime::viewingSpeed(preset) :
+        gSettings.get(preset ? SETTING_SLOWDOWN_PRESET : SETTING_GAMEPLAY_SPEED);
     NumberEditor::begin(owner, preset ? kSpeedEditorPresetTitle : kSpeedEditorTitle,
                         value ? value : 100, 1, 100, " pct");
 }
@@ -111,9 +115,14 @@ bool active(const void *owner) { return NumberEditor::active(owner); }
 void cancel(const void *owner) { NumberEditor::cancel(owner); }
 void update(Menu *menu) {
     unsigned value;
-    if (NumberEditor::update(menu, &value) == 1)
-        gSettings.set(sSpeedEditorPreset ? SETTING_SLOWDOWN_PRESET : SETTING_GAMEPLAY_SPEED,
-                      value == 100 ? 0 : value);
+    if (NumberEditor::update(menu, &value) != 1) return;
+    if (GhostComparisonNative::setSpeed(value, sSpeedEditorPreset)) return;
+    if (GhostWorldRuntime::active()) {
+        GhostWorldRuntime::setViewingSpeed(value, sSpeedEditorPreset);
+        return;
+    }
+    gSettings.set(sSpeedEditorPreset ? SETTING_SLOWDOWN_PRESET : SETTING_GAMEPLAY_SPEED,
+                  value == 100 ? 0 : value);
 }
 void draw(Menu *menu) { NumberEditor::draw(menu); }
 }

@@ -66,6 +66,7 @@ void capture(Snapshot &out);
 struct SettingsLease { unsigned char original[kSettingCount], patterns[3]; bool active; };
 bool beginSettings(SettingsLease &,const unsigned char *recorded);
 void restoreSettings(SettingsLease &);
+bool recordedSetting(unsigned id);
 
 
 struct CameraObservation {

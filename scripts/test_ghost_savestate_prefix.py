@@ -27,9 +27,10 @@ class GhostSavestatePrefixTests(unittest.TestCase):
 #include "susamune/ghost_camera.h"
 #include "susamune/state_codec.hxx"
 #include "susamune/susamune_cfg.h"
-typedef unsigned int u32; typedef unsigned short u16; typedef unsigned char u8;
-typedef int s32; typedef short s16; typedef long long s64; typedef float f32;
+#include "susamune/ghost_recording.hxx"
+#include "susamune/rng_control.hxx"
 typedef long long OSTime;
+static struct {bool ghostRecordingEnabled(){return true;}} gSettings;
 extern "C" int _fltused=0;
 extern "C" void *memcpy(void*d,const void*s,__SIZE_TYPE__ n) {
  u8 *a=(u8*)d; const u8*b=(const u8*)s; while(n--)*a++=*b++; return d;
@@ -37,10 +38,13 @@ extern "C" void *memcpy(void*d,const void*s,__SIZE_TYPE__ n) {
 extern "C" void *memset(void*d,int c,__SIZE_TYPE__ n) {
  u8*a=(u8*)d; while(n--)*a++=(u8)c; return d;
 }
+bool rngControlValidateSavestate(const u32 *,unsigned){return false;}
+bool rngControlCaptureSavestate(u32 *p,unsigned n){memset(p,0,n*sizeof(*p));return true;}
 struct Timer {
  s32 qf; u32 serial; bool available,stopped; u32 custom,transition; bool death;
  bool currentQf(s32*out,bool*stop=0){*out=qf;if(stop)*stop=stopped;return available;}
  u32 attemptSerial(){return serial;}
+ bool practiceAssisted(){return false;}
  bool consumeCustom(bool d,s32*out){++custom;death=d;*out=qf;stopped=true;return true;}
  bool consumeTransition(s32*out,u16*target){++transition;*out=qf;*target=2;stopped=true;return true;}
 } gQFTTimer;
@@ -64,8 +68,19 @@ void input(void*,u16,u32,u32){} void restored(void*){}
 u32 prefixSize(const void*){return 0;} void*prefix(void*p){return p;}
 u32 exportSize(const void*,u32){return 0;} bool exportInto(void*,const void*,u32,u32,u32){return false;}
 }
-namespace GhostRecording {void cancelActive(){}void protect(unsigned,unsigned){}bool ownsSession(){return false;}bool protectedToken(unsigned){return false;}}
+namespace GhostRecording {
+Info finished;
+bool active,managed;
+unsigned protectedPb;
+void cancelActive(){active=false;}
+void protect(unsigned owner,unsigned pb){if(owner==finished.ownerToken)protectedPb=pb;}
+bool ownsSession(){return managed;}
+bool capturing(){return active;}
+bool protectedToken(unsigned token){return token&&token==protectedPb;}
+bool finish(const Info &info){if(!active)return false;finished=info;active=false;return true;}
+}
 namespace ReplaySession {bool blocksResults(){return false;}}
+namespace GhostComparisonNative {void stop(){}}
 namespace GhostStageContext {bool restoredStage(){return false;}void invalidateAfterRestore(){}}
 namespace GhostSimulation {struct CameraObservation {short yaw;u16 mode,tickCount;bool varied,valid;};
 void readCamera(CameraObservation&o){o={};}}
@@ -87,6 +102,7 @@ namespace Ghost {
 enum { kSavestateSpanCount=5 };
 struct SavestateData { u32 words[128]; };
 const u32 kSavedPrefixMagic=0x53475046u;
+const u32 kSavedRngWord=124-RNG_CONTROL_SAVESTATE_DATA_WORDS;
 const u32 kMaxSamples=SUSAMUNE_GHOST_MAX_SAMPLE_COUNT;
 const u16 kMaxSegments=SUSAMUNE_GHOST_V4_MAX_SEGMENTS;
 const s32 kMaxDurationQf=107892, kPositionScale=SUSAMUNE_GHOST_POSITION_SCALE;
@@ -113,7 +129,11 @@ alignas(32) u8 inputBanks[2][0xE0000];
             source += function(ghost, signature) + ";\n"
         source += r'''
 Track sRecord,sPlayback;
-void finishStreamRecord(const Track&){}
+void formatTrackName(const Track &,char *out,u32 capacity){if(capacity)out[0]=0;}
+void finishStreamRecord(const Track &);
+void finishStreamTail(s32,bool);
+bool sStreamPastPoseLimit;
+s32 sStreamResultQf;
 SusamuneGhostClock sRecordClock;
 u32 sAttemptSerial,sRecordToken,sRecordIdentityToken,sPlaybackToken,sPlaybackOriginRecordToken;
 u32 sPBTokenSerial,sPlaybackCursor; s32 sPlaybackCursorQf; u16 sPlaybackSegment;
@@ -159,10 +179,13 @@ Segment *lastSegment(Track&track){return track.segmentCount?&track.segments[trac
             "bool fixedPosition(", "bool appendSegment()", "void dropLastEmptySegment()",
             "bool appendSample(", "void clearEpochSamples()", "bool startEpochSamples(",
             "bool finishTrackAt(", "void finishRecording(", "void captureInput(",
+            "void invalidateForAssist() {",
+            "bool finishStreamRecord(const Track &track,", "void finishStreamRecord(const Track &track) {",
+            "void finishStreamTail(s32 storedQf, bool completed) {",
             "SaveSelection latestSaveableTrack()", "bool markCurrentRecordingPB(",
-            "bool recorderBanksValid()", "bool decodeSavedPrefix(",
+            "bool recorderBanksValid()", "bool savedRngValid(", "bool decodeSavedPrefix(",
             "bool captureSavestate(", "bool savestateRestoreSpans(",
-            "bool captureSavestate(SavestateData &out,\n                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount])",
+            "bool captureSavestate(SavestateData &out,\n                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount], bool optionalTrack)",
             "bool savestateRestoreSpans(const SavestateData &data,\n                          StateCodec::WriteSpan (&spans)[kSavestateSpanCount])",
             "void restoreSavestate(", "void onSavestateLoaded()",
         ):
@@ -175,6 +198,7 @@ StateCodec::ReadSpan readSpans[5]; StateCodec::WriteSpan writeSpans[5];
 #define API extern "C" __declspec(dllexport)
 API void reset(){using namespace Ghost;
  observedSeed=0x12345678u;
+ GhostRecording::active=GhostRecording::managed=false;GhostRecording::finished={};GhostRecording::protectedPb=0;
  sRecord.samples=(Sample*)banks[0];sPlayback.samples=(Sample*)banks[1];
  sRecord.segments=(Segment*)(banks[0]+kSegmentTableOffset);
  sPlayback.segments=(Segment*)(banks[1]+kSegmentTableOffset);
@@ -213,7 +237,9 @@ API unsigned tailsIntact(){using namespace Ghost;
   if(inputBanks[0][i]!=0xa5||inputBanks[1][i]!=0x5a)return 0;
  return 1;
 }
-API int capture(u32 slot){using namespace Ghost;return captureSavestate(states[slot],readSpans);}
+API int capture(u32 slot){using namespace Ghost;return captureSavestate(states[slot],readSpans,false);}
+API void timerUnavailable(){gQFTTimer.available=false;}
+API int captureManual(u32 slot){using namespace Ghost;return captureSavestate(states[slot],readSpans,true);}
 API int captureCore(u32 slot){using namespace Ghost;return captureSavestate(states[slot],*reinterpret_cast<StateCodec::ReadSpan (*)[3]>(readSpans));}
 API int destinations(u32 slot){using namespace Ghost;return savestateRestoreSpans(states[slot],writeSpans);}
 API const void *source(u32 i){return Ghost::readSpans[i].data;}
@@ -238,6 +264,12 @@ API s32 x(u32 index){return Ghost::sampleX(Ghost::sRecord.samples[index]);}
 API u32 inputQf(u32 index){return Ghost::inputAt(Ghost::sRecord,index).qf;}
 API u32 inputButton(u32 index){return Ghost::inputAt(Ghost::sRecord,index).input.buttons;}
 API int pb(s32 qf){return Ghost::markCurrentRecordingPB(qf);}
+API void managed(){GhostRecording::managed=GhostRecording::active=true;Ghost::sRecord.valid=true;}
+API void markAssisted(){Ghost::invalidateForAssist();}
+API unsigned managedFinish(unsigned field){
+ const auto &info=GhostRecording::finished;
+ return field==0?info.endQf:field==1?info.resultQf:info.runFlags;
+}
 API void switchBanks(){using namespace Ghost;
  Sample*s=sRecord.samples;sRecord.samples=sPlayback.samples;sPlayback.samples=s;
  Segment*t=sRecord.segments;sRecord.segments=sPlayback.segments;sPlayback.segments=t;
@@ -311,6 +343,26 @@ API void continuation(){using namespace Ghost;
             if payload:
                 C.memmove(self.lib.destination(i), payload, len(payload))
         self.lib.restore(slot, qf)
+
+    def test_managed_recording_can_complete_after_the_legacy_pose_time_limit(self):
+        self.lib.frame(4, 10, 0)
+        self.lib.managed()
+        self.lib.frame(71932, 20, 0)
+        self.lib.finish(80000)
+        self.assertEqual(self.lib.managedFinish(0), 80000)
+        self.assertEqual(self.lib.managedFinish(1), 80000)
+        self.assertFalse(self.lib.managedFinish(2) & 0x08)
+        self.assertTrue(self.lib.pb(80000))
+
+    def test_assistance_after_the_legacy_pose_limit_still_blocks_ghost_pb(self):
+        self.lib.frame(4, 10, 0)
+        self.lib.managed()
+        self.lib.frame(71932, 20, 0)
+        self.lib.markAssisted()
+        self.lib.finish(80000)
+        self.assertEqual(self.lib.managedFinish(0), 80000)
+        self.assertEqual(self.lib.managedFinish(2) & 0x21, 0x21)
+        self.assertFalse(self.lib.pb(80000))
 
     def test_hoverless_rule_survives_prefix_restore_and_firing_marks_assisted(self):
         self.lib.hoverless()
@@ -445,6 +497,14 @@ API void continuation(){using namespace Ghost;
                 self.assertEqual([len(p) for p in self.payloads[0]], [0, 0, 0, 0])
                 self.restore(0, 0)
                 self.assertEqual([self.lib.get(i) for i in (0, 7, 8, 9)], [0, 0, 0, 0])
+
+    def test_manual_save_keeps_rng_and_empty_spans_when_legacy_ghost_clock_is_unavailable(self):
+        self.lib.frame(4,10,1)
+        self.lib.timerUnavailable()
+        self.assertEqual(self.lib.capture(0),0)
+        self.assertEqual(self.lib.captureManual(0),1)
+        self.assertEqual([self.lib.sourceSize(i) for i in range(5)],[0]*5)
+        self.assertEqual(self.lib.destinations(0),1)
 
     def test_bad_metadata_or_banks_cannot_supply_restore_destinations(self):
         for kind in range(8):

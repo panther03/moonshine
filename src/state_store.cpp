@@ -141,23 +141,76 @@ unsigned int pendingChecksum(const Store &s) {
     return layout(s) && s.pending && TWSValid(s.memory)
         ? TWSChecksum(s.memory, &TWChunkDirectory(s.memory->pool)->slots[3]) : 0;
 }
-StateCodec::Result produceDeflate(Store &s, void *workspace, unsigned int workspaceBytes,
-    const StateCodec::ReadSpan *source, unsigned int sourceCount, bool compact, StateCodec::ZeroRange zero) {
+namespace {
+__attribute__((always_inline)) inline StateCodec::Result produceDeflateImpl(Store &s, void *workspace,
+    unsigned int workspaceBytes, const StateCodec::ReadSpan *source, unsigned int sourceCount,
+    bool compact, StateCodec::ZeroRange zero, bool dense) {
+#if IS_EMULATOR
+    (void)dense;
+#endif
     if (!writable(s) || !workspaceValid(s, workspace, workspaceBytes))
         return {StateCodec::INVALID_ARGUMENT, 0, 0, 0};
-    const StateCodec::Result measured = StateCodec::compress(workspace, workspaceBytes,
-        source, sourceCount, nullptr, 0, compact, false, zero);
+    const StateCodec::Result measured =
+#if !IS_EMULATOR
+        dense ? StateCodec::compressDenseDeflate(workspace, workspaceBytes, source, sourceCount,
+                                                nullptr, 0, zero) :
+#endif
+        StateCodec::compress(workspace, workspaceBytes, source, sourceCount,
+                             nullptr, 0, compact, false, zero);
     if (measured.status != StateCodec::SUCCESS) return measured;
     StateCodec::WriteSpan output[TW_BANK_MAX + 1];
     const unsigned int count = reserveOpaque(s, measured.compressedBytes, output);
     if (!count) return {StateCodec::OUTPUT_FULL, measured.compressedBytes, measured.rawBytes, measured.adler32};
-    const StateCodec::Result result = StateCodec::compress(workspace, workspaceBytes,
-        source, sourceCount, output, count, compact, false, zero);
+    const StateCodec::Result result =
+#if !IS_EMULATOR
+        dense ? StateCodec::compressDenseDeflate(workspace, workspaceBytes, source, sourceCount,
+                                                output, count, zero) :
+#endif
+        StateCodec::compress(workspace, workspaceBytes, source, sourceCount,
+                             output, count, compact, false, zero);
     if (result.status != StateCodec::SUCCESS || result.rawBytes != measured.rawBytes ||
         result.adler32 != measured.adler32 || result.compressedBytes != measured.compressedBytes)
         return {StateCodec::CODEC_ERROR, result.compressedBytes, result.rawBytes, result.adler32};
     return result;
 }
+}
+
+StateCodec::Result produceDeflate(Store &s, void *workspace, unsigned int workspaceBytes,
+    const StateCodec::ReadSpan *source, unsigned int sourceCount, bool compact, StateCodec::ZeroRange zero) {
+    return produceDeflateImpl(s, workspace, workspaceBytes, source, sourceCount, compact, zero, false);
+}
+
+#if !IS_EMULATOR
+__attribute__((section(".text.moonshine_produceDenseDeflate")))
+StateCodec::Result produceDenseDeflate(Store &s, void *workspace, unsigned int workspaceBytes,
+    const StateCodec::ReadSpan *source, unsigned int sourceCount, unsigned int ordinaryPacked,
+    StateCodec::ZeroRange zero) {
+    if (!ordinaryPacked || !writable(s) || !TWSValid(s.memory))
+        return {StateCodec::INVALID_ARGUMENT, 0, 0, 0};
+
+    // Ignore bank seams for this upper bound. Count shared chunks only once,
+    // and avoid another interrupts-off compression pass if the gap is too large.
+    const TWChunkPool *pool = TWChunkDirectory(s.memory->pool);
+    unsigned int free = TWBankCapacity(s.memory->pool) - TW_CHUNK_DIRECTORY_BYTES;
+    unsigned int seen[TW_CHUNK_DESCRIPTORS / 32] = {};
+    for (unsigned int slot = 0; slot < TW_CHUNK_SLOTS; ++slot) {
+        if (slot == s.transaction.slot) continue;
+        const TWChunkSlot &root = pool->slots[slot];
+        for (unsigned int i = 0; i < root.count; ++i) {
+            const unsigned int id = root.ids[i] - 1;
+            const unsigned int bit = 1u << (id % 32);
+            if (seen[id / 32] & bit) continue;
+            seen[id / 32] |= bit;
+            free -= TWChunkAlign(pool->chunks[id].size);
+        }
+    }
+    if (ordinaryPacked > free && ordinaryPacked - free > (ordinaryPacked / 32) + 32)
+        return {StateCodec::OUTPUT_FULL, ordinaryPacked, 0, 0};
+
+    return produceDeflateImpl(s, workspace, workspaceBytes, source, sourceCount, true, zero, true);
+}
+#endif
+
 StateCodec::Result repack(Store &s, unsigned int slot, const Identity &expected,
     void *workspace, unsigned int workspaceBytes, void *packWorkspace,
     unsigned int packWorkspaceBytes, bool compact) {

@@ -10,7 +10,8 @@ struct Task {
     GhostTraceBranchIo::Client*maps;GhostTraceIo::File target,copyFile;
     GhostTraceStream::Cursor cursor;MsTraceFileIdentity expected,result;MsTraceBranch pin;
     unsigned phase,error,detail,channel,destination,game,chunks,copyAt,copyHash,pendingCopy,nextPhase,runFlags;
-    unsigned pinMayExist,unpinIssued,cleanupError,copyVerified;
+    unsigned pinMayExist,unpinIssued,cleanupError,copyVerified,totalBytes,workspaceBytes,chunkTicket;
+    GhostArena::View encoded;
     bool canceled,published;
     unsigned char header[64],initialHeader[64],exportName[MS_TRACE_EXPORT_NAME_BYTES];
 };

@@ -24,7 +24,7 @@ namespace LevelWarp {
 
 // Online readiness must not overtake a queued departure or CARD operation.
 bool readyForOnlineRace();
-bool readyForStorageMaintenance(u8 heldDirectorState);
+bool readyForStorageMaintenance(u8 heldDirectorState, bool allowFileSelectFade = false);
 
 struct Dest {
     enum { POST_CORONA = 0x80 };
@@ -57,6 +57,7 @@ void warpToLast();
 // director after the arm was consumed, so its out-of-snapshot tail is stale.
 // The disabled-warps service may preserve a pending retail Exit confirmation.
 void cancelPending(bool keepExitApproval = false);
+void cancelUnstartedWatchWarp(u8 area, u8 episode, u8 parent);
 // Reload the current area, by the same path a wheel warp takes. keepSpawn
 // brings Mario back out of the entrance he arrived through instead of the
 // area's default spawn.

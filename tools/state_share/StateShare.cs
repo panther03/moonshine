@@ -22,7 +22,9 @@ namespace MoonshineStateShare
     public static class Files
     {
         private const int HeaderSize = 96;
-        private const uint SnapshotVersion = 18;
+        private const uint LegacySnapshotVersion = 18;
+        private const uint SnapshotVersion = 19;
+        private const int CheckpointBytes = 96;
         private const int MaxMetadata = 7168;
         private const int MaxPayload = 0x02000000;
         private const int MaxArchive = HeaderSize + MaxMetadata + MaxPayload;
@@ -79,23 +81,34 @@ namespace MoonshineStateShare
         }
 
         private static void ValidateMetadata(byte[] bytes, uint game, uint build, uint setup,
-                                             uint scene, uint metadata, uint raw, uint packed)
+                                             uint snapshot, uint scene, uint metadata, uint raw, uint packed)
         {
-            // StoredState's PPC ABI differs by the two extra JP audio carve-out regions.
-            int regionCapacity = game == 0x474D534A ? 20 : 18;
-            int size = game == 0x474D534A ? 6960 : 6936;
-            int profile = HeaderSize + (game == 0x474D534A ? 1016 : 992);
+            // Snapshot 19 inserts the trace checkpoint before practice and owner metadata.
+            bool jp = game == 0x474D534A;
+            bool hasCheckpoint = snapshot == SnapshotVersion;
+            int regionCapacity = jp ? 20 : 18;
+            int added = hasCheckpoint ? CheckpointBytes : 0;
+            int size = (jp ? 6960 : 6936) + added;
+            int profile = HeaderSize + (jp ? 1016 : 992) + added;
             int tail = HeaderSize + size - 24;
-            uint version = game == 0x474D534A ? 1u : game == 0x474D5345 ? 2u : 3u;
+            uint version = jp ? 1u : game == 0x474D5345 ? 2u : 3u;
             if (metadata != size)
-                throw new InvalidDataException("This state's metadata does not match the current region's snapshot-18 layout.");
+                throw new InvalidDataException("The state layout does not match its snapshot version or region.");
             int m = HeaderSize;
-            if (U32(bytes, m) != 0x53555341 || U32(bytes, m + 4) != SnapshotVersion ||
+            if (U32(bytes, m) != 0x53555341 || U32(bytes, m + 4) != snapshot ||
                 U32(bytes, m + 8) != version || bytes[m + 20] != (scene >> 24) ||
                 bytes[m + 21] != ((scene >> 16) & 255) || U32(bytes, tail + 16) != (scene & 65535) ||
                 U32(bytes, tail) == 0 || U32(bytes, tail + 4) != raw || U32(bytes, tail + 8) != packed ||
                 Fingerprint(bytes, m, size - 4, -4) != U32(bytes, tail + 20))
                 throw new InvalidDataException("The state's internal identity or metadata fingerprint is invalid.");
+            if (hasCheckpoint)
+            {
+                // A standalone file cannot carry its source ghost's local storage references.
+                int checkpoint = m + (jp ? 952 : 928);
+                for (int i = 0; i < CheckpointBytes; ++i)
+                    if (bytes[checkpoint + i] != 0)
+                        throw new InvalidDataException("This state has a local ghost checkpoint. Save a portable copy from Moonshine first.");
+            }
             uint heap = U32(bytes, m + 12), heapSize = U32(bytes, m + 16), regions = U32(bytes, m + 24);
             if (!Mem1(heap, heapSize) || regions == 0 || regions > regionCapacity)
                 throw new InvalidDataException("The state's memory layout is invalid.");
@@ -189,8 +202,8 @@ namespace MoonshineStateShare
                 throw new InvalidDataException("The state header or file length is invalid.");
             if (game != 0x474D534A && game != 0x474D5345 && game != 0x474D5350)
                 throw new InvalidDataException("The state has an unknown game region.");
-            if (snapshot != SnapshotVersion || build == 0 || setup == 0)
-                throw new InvalidDataException("This helper supports snapshot-18 savestates. Use the matching Moonshine build for other files.");
+            if ((snapshot != SnapshotVersion && snapshot != LegacySnapshotVersion) || build == 0 || setup == 0)
+                throw new InvalidDataException("This helper supports snapshot 18 and 19 savestates. Use the matching Moonshine build.");
             if (Crc(bytes, 0, HeaderSize, true) != U32(bytes, 48) ||
                 Crc(bytes, HeaderSize, (int)metadata, false) != U32(bytes, 40) ||
                 Crc(bytes, HeaderSize + (int)metadata, (int)packed, false) != U32(bytes, 44))
@@ -206,7 +219,7 @@ namespace MoonshineStateShare
             uint scene = U32(bytes, 52);
             if ((scene >> 24) > 0x3c || ((scene >> 16) & 255) > 9 || (scene & 65535) > 255)
                 throw new InvalidDataException("The state has an unsupported gameplay scene.");
-            ValidateMetadata(bytes, game, build, setup, scene, metadata, raw, packed);
+            ValidateMetadata(bytes, game, build, setup, snapshot, scene, metadata, raw, packed);
             bool known = build == 0x4D530011 ||
                 (game == 0x474D534A && (build == 0x7D55E8F2 || build == 0x8C8B60C4)) ||
                 (game == 0x474D5345 && (build == 0x46F87973 || build == 0xD784A910)) ||

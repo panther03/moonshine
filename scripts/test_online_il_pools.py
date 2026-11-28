@@ -1,4 +1,4 @@
-"""Check online pool membership against the real 133-entry IL catalogue."""
+"""Check online pool membership against the real IL catalogue."""
 
 import ctypes as C
 from _ctypes import FreeLibrary
@@ -50,11 +50,12 @@ class OnlineILPoolTests(unittest.TestCase):
         code += function(warp, "LevelWarp::parentArea")
         code += source[source.index("enum FinishKind {"):source.index("constexpr u8 kGroupFirst")]
         code += re.search(r"const u8 kAnyPercentTheorySlots\[\] = \{.*?\n};", source, re.S).group(0)
-        code += "u8 sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT];\n"
+        code += "u8 sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT],sStartChoices[SUSAMUNE_IL_START_BYTES];\n"
         code += "LevelWarp::Dest sAttemptStart,sOnlineStart;bool sOnlineStartValid;int sOnlineEntry;\n"
         code += re.search(r"const int kEntryNoki3Inside = \d+;", source).group(0)
-        for name in ("validEntry", "pbSlot", "episodeChoiceIndex", "parentOrSelf", "selectedStart"):
+        for name in ("validEntry", "isPlazaEntry", "pbSlot", "episodeChoiceIndex", "parentOrSelf"):
             code += function(source, name)
+        code += source[source.index("const u8 kPlazaScenarios"):source.index("bool customStartChanged")]
         code += "namespace ILing {\n"
         code += "bool start(int entry){sAttemptStart=selectedStart(entry);return true;}\n"
         code += "bool copyWarpDiscardName(int,char*,u32,u32*){return false;}\n"
@@ -66,11 +67,13 @@ class OnlineILPoolTests(unittest.TestCase):
 API unsigned contains(int entry,unsigned pool){return ILing::onlinePoolContains(entry,pool);}
 API unsigned count(){return kEntryCount;}
 API int defaultEpisode(int entry){return ILing::onlineDefaultEpisode(entry);}
-API unsigned original(int entry){const auto d=kEntries[entry].start;return (d.area<<16)|(d.episode<<8)|d.gameInt3;}
+API unsigned original(int entry){const auto d=defaultStart(entry);return (d.area<<16)|(d.episode<<8)|d.gameInt3;}
 API unsigned defaultRoute(int entry,unsigned previous){
     for(auto &choice:sEpisodeChoices)choice=previous;
+    for(auto &choice:sStartChoices)choice=0x22;
     if(!ILing::startOnline(entry,ILing::onlineDefaultEpisode(entry)))return ~0u;
     for(auto choice:sEpisodeChoices)if(choice!=previous)return ~0u;
+    for(auto choice:sStartChoices)if(choice!=0x22)return ~0u;
     if(!sOnlineStartValid||sOnlineEntry!=entry)return ~0u;
     const auto d=sOnlineStart;return (d.area<<16)|(d.episode<<8)|d.gameInt3;
 }
@@ -95,21 +98,21 @@ API unsigned defaultRoute(int entry,unsigned previous){
         return {label for entry, label in enumerate(self.labels) if self.dll.contains(entry, pool)}
 
     def test_complete_catalogue_membership(self):
-        self.assertEqual((self.dll.count(), len(self.labels)), (133, 133))
+        self.assertEqual((self.dll.count(), len(self.labels)), (134, 134))
         self.assertEqual(self.pool(ANY), ANY_ENTRIES)
         self.assertEqual(self.pool(ALL), set(self.labels) - BANNED)
         self.assertEqual(self.pool(NON_ANY), set(self.labels) - BANNED - ANY_ENTRIES)
-        self.assertEqual([len(self.pool(pool)) for pool in (ANY, ALL, NON_ANY)], [60, 128, 68])
+        self.assertEqual([len(self.pool(pool)) for pool in (ANY, ALL, NON_ANY)], [60, 129, 69])
 
     def test_shared_bans_and_invalid_values(self):
         for label in BANNED:
             for pool in (ANY, ALL, NON_ANY):
                 self.assertFalse(self.dll.contains(self.labels.index(label), pool), (label, pool))
-        for entry in (-1, 133, 1000):
+        for entry in (-1, 134, 1000):
             for pool in (ANY, ALL, NON_ANY):
                 self.assertFalse(self.dll.contains(entry, pool))
         for pool in (3, 255, 0xffffffff):
-            for entry in range(133):
+            for entry in range(len(self.labels)):
                 self.assertFalse(self.dll.contains(entry, pool))
 
     def test_any_and_non_any_partition_all_without_leaking_movement(self):
@@ -148,7 +151,7 @@ API unsigned defaultRoute(int entry,unsigned previous){
         self.assertEqual(self.dll.defaultEpisode(self.labels.index("Bianco 3 Full Reds")), 2)
         self.assertEqual(self.dll.defaultEpisode(self.labels.index("Pinna 6 Full Reds")), 5)
         self.assertEqual(self.dll.defaultEpisode(self.labels.index("Gelato Enter")), 3)
-        for invalid in (-1, 133, 1000):
+        for invalid in (-1, 134, 1000):
             self.assertEqual(self.dll.defaultEpisode(invalid), -1)
             self.assertEqual(self.dll.defaultRoute(invalid, 8), 0xffffffff)
 

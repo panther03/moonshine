@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include <ogc/es.h>
 #include <ogc/gx_struct.h>
 #include <ogc/lwp_threads.h>
+#include <ogc/stm.h>
 #include <ogc/system.h>
 #include <ogc/video.h>
 #include <ogc/wiilaunch.h>
@@ -39,6 +40,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "font_zip.h"
 #include "dip.h"
 #include "SusamuneMusic.h"
+#include "SusamuneMenu.h"
 #include "FPad.h"
 #include "SusamuneTheme.h"
 #include "SusamuneText.h"
@@ -417,18 +419,28 @@ void ExitToLoader(int ret)
 	while(1) usleep(20000);
 }
 
-void LoaderShutdown()
+void LoaderShutdown(void)
 {
-	SusamuneMusicShutdown();
-	SusamuneThemeShutdown(&background);
-	GRRLIB_FreeTexture(background);
-	FreeLauncherFont();
-	GRRLIB_Exit();
+	const bool fast = SusamuneMenuPrepareShutdown();
+	if (!fast)
+	{
+		SusamuneMusicShutdown();
+		SusamuneThemeShutdown(&background);
+		GRRLIB_FreeTexture(background);
+		FreeLauncherFont();
+		GRRLIB_Exit();
+	}
 	CloseDevices();
-	gprintf("Loader Shutdown\n");
-	VIDEO_SetBlack(TRUE);
-	VIDEO_Flush();
-	VIDEO_WaitVSync();
+	// Bypass libogc's reset callbacks after the launcher closes its devices.
+	if (fast && STM_ShutdownToStandby() >= 0)
+		while (1) usleep(20000);
+	if (!fast)
+	{
+		gprintf("Loader Shutdown\n");
+		VIDEO_SetBlack(TRUE);
+		VIDEO_Flush();
+		VIDEO_WaitVSync();
+	}
 	SYS_ResetSystem(SYS_POWEROFF_STANDBY, 0, 0);
 	while(1) usleep(20000);
 }

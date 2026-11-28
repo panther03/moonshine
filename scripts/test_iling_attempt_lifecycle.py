@@ -44,25 +44,26 @@ enum{SETTING_STAGE_INTRO_SKIP};struct Settings{bool getBool(int){return causeFla
 bool actionsFastForwardActive(){return causeFlags&2;}
 namespace PracticeSession{bool assisted(){return causeFlags&4;}}
 namespace Ghost{bool observerActive(){return causeFlags&8;}}
+namespace ReplaySession{bool blocksResults(){return false;}}
 struct TFlagManager {static TFlagManager *smInstance;void setFlag(u32,s32){}};
 TFlagManager *TFlagManager::smInstance=0;
 bool sPinnaEygRestart,sRunning,sAttemptReady,sAwaitingStageSetup,sTransitionPending;
 bool sChildRetryContinuation,sSecretOnly,sRecordsEligible,sNativeIgt;
 bool sBowserNozzleShieldActive,sBowserNozzleShieldPending;
 s32 sSavedBowserNozzleFlag;LevelWarp::Dest sAttemptStart;
-u8 sFinishKind,sAssistReasons,sRejectionCause;int sSelectedEntry;u32 sAttemptSerial;
+u8 sFinishKind,sAssistReasons,sRejectionCause,sAlternateStart;int sSelectedEntry;u32 sAttemptSerial;
 u8 liveReasons;int recordStarts,recordInvalid,playlistInvalid,splitInvalid;
 namespace Records {void onILAttemptStarted(int){++recordStarts;recordInvalid=0;}void invalidateAttempt(u8){++recordInvalid;}}
 namespace StageLoader {void invalidatePlaylistBest(){++playlistInvalid;}bool fastAnyStart(int){return false;}}
 namespace Assist {enum {OTHER=1};}
 namespace SplitStats {void invalidateAttempt(){++splitInvalid;}}
 u8 liveGlobalAssistReasons(){return liveReasons;}
-bool isPlazaEntry(int){return false;}
+bool isPlazaEntry(int){return false;}bool customStartChanged(int){return false;}
 void applyPlazaOverlay(int){}void applyEntryOverlay(int){}
 int entryForChildMode(const TGameSequence&,int){return 26;}
 void clearAttempt(){sRunning=false;sAwaitingStageSetup=false;sSelectedEntry=-1;}
 '''
-        for name in ('liveRejectionCause','validEntry','pbSlot','sameDest','sessionStartChanged','sceneMatches','entryFinish','acceptsAnySelectedOrigin',
+        for name in ('liveRejectionCause','validEntry','pbSlot','sameDest','sessionStartChanged','sceneMatches','entryFinish','isBonusShine','acceptsAnySelectedOrigin',
                      'isPinnaOneRouteScene','isPinnaEightReturn','acceptsSelectedOriginScene',
                      'isInternalScene','entryForStartScene','armAttempt','beginAttemptScene',
                      'beforeStageSetup','invalidateForAssist'):

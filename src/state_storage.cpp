@@ -1,4 +1,5 @@
 #include "susamune/state_storage.hxx"
+#include "susamune/tas_tape_codec.hxx"
 #include "susamune/state_pool_runtime.hxx"
 #include "susamune/state_export_plan.h"
 #if IS_EMULATOR && TIMEWARP_LIVE_RACING
@@ -405,7 +406,7 @@ bool startPlannedExport(const SusamuneStateArchiveHeader &source, const void *me
 bool startTapeExport(const SusamuneStateArchiveHeader &source, const SusamuneTasTakeData &take,
                      const void *frames, const void *transitions, const SusamuneTasRequest &project) {
     if (!requestIdle() || !SusamuneTasTakeValid(&take) ||
-        (take.frames && !frames) || (take.transitionCount && !transitions) ||
+        (SusamuneTasFrameBytes(&take) && !frames) || (take.transitionCount && !transitions) ||
         !SusamuneTasRequestValid(&project) || !project.projectId || project.componentId ||
         project.role != SUSAMUNE_TAS_TAPE_ROLE) return false;
     SusamuneStateArchiveHeader h = source;
@@ -416,8 +417,9 @@ bool startTapeExport(const SusamuneStateArchiveHeader &source, const SusamuneTas
     if (!claimTransfer()) return false;
     u8 *payload = static_cast<u8 *>(stagingBase());
     memset(payload, 0, 4);
-    if (take.frames) memcpy(payload + 4, frames, take.frames * 16);
-    if (take.transitionCount) memcpy(payload + 4 + take.frames * 16, transitions, take.transitionCount * 16);
+    const u32 frameBytes = SusamuneTasFrameBytes(&take);
+    if (frameBytes) memcpy(payload + 4, frames, frameBytes);
+    if (take.transitionCount) memcpy(payload + 4 + frameBytes, transitions, take.transitionCount * 16);
     if (publishExport(h, &take, 0, &project, true)) return true;
     releaseOwner();
     return false;
@@ -444,7 +446,10 @@ bool tapePayload(const Result &result, SusamuneTasTakeData &take, const void *&f
         SusamuneStateCrc(&info, sizeof(info)) != result.header.metadataCrc ||
         payload[0] || payload[1] || payload[2] || payload[3] ||
         SusamuneStateCrc(payload, result.header.packedSize) != result.header.payloadCrc) return false;
-    take = info; frames = payload + 4; transitions = payload + 4 + info.frames * 16;
+    const u32 frameBytes = SusamuneTasFrameBytes(&info);
+    if (info.version == SUSAMUNE_TAS_PACKED_TAPE_VERSION &&
+        !TasTape::inspect(payload + 4, frameBytes, info.frames)) return false;
+    take = info; frames = payload + 4; transitions = payload + 4 + frameBytes;
     return true;
 }
 bool startImport(u32 id, u32 crc, u32 size, u32 offset, const SusamuneTasRequest *project) {

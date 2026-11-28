@@ -69,7 +69,7 @@ public:
     // Called once per frame from main.cpp's onUpdate hook. Polls the d-pad
     // and triggers saves. Loads are queued until the post-render hook so the
     // current frame cannot consume a mixture of live and restored state.
-    void updateHook();
+    void updateHook(bool movie = false, bool rememberOnly = false);
 
     // Called after the game's THPPlayerDrawDone()/GXDrawDone barrier. A queued
     // load is restored here, after director, fader, audio, and rendering work
@@ -82,6 +82,8 @@ public:
 
     // Public so callers can trigger from elsewhere (e.g. a debug menu).
     bool saveState();
+    static bool manualSaveWaiting();
+    void retryManualSave();
     bool saveSlotExplicit(u32 slot, bool forceRng = false, bool omitPracticeTake = false);
     bool loadState();
     // Replay loads its original slot even if the menu selection changed.
@@ -93,7 +95,9 @@ public:
 
 private:
     bool saveSlotManual(u32 slot);
+    bool deferManualSave(u32 slot);
     bool loadOrdinarySlot(u32 slot, u32 expectedGeneration);
+    bool checkLoadSlot(u32 slot, u32 expectedGeneration, bool fromSD);
     void feedback(const char *debug, const char *message);
     bool beginSDExport(u32 slot, u32 expectedGeneration, const char *name,
                        const SusamuneTasRequest *project);

@@ -15,6 +15,8 @@ public:
 
     void beginOverlayFrame();
     void draw(Menu *menu, const char *text) const;
+    void drawHud(Menu *menu, const char *anchor = nullptr) const;
+    static const char *lastHiddenDigit(const char *text);
     u8 gradientOptions(const u8 (*rgb)[3]) const { return rgb == mTextRgb ? mGradientOptions : 0; }
     bool verticalGradient(const u8 (*textRgb)[3]) const;
     bool animatedGradient(const u8 (*textRgb)[3]) const;

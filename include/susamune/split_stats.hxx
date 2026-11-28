@@ -206,6 +206,8 @@ StorageState storageState();
 
 // Draw the captured clock once with its split. True replaces the ordinary QFT.
 bool draw(Menu *menu);
+void drawStageDelta(Menu *menu);
+void drawStageDeltaText(Menu *menu, const char *text, unsigned color);
 
 }  // namespace SplitStats
 

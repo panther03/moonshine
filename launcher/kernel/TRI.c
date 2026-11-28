@@ -146,6 +146,8 @@ void TRIReadSettings()
 	}
 }
 
+/* Only called for DOL setup. Keep polling and settings I/O at their normal optimization. */
+__attribute__((target("thumb"), optimize("Os")))
 void TRISetupGames()
 {
 	if( read32(0x023D240) == 0x386000A8 )

@@ -25,7 +25,7 @@ class LayoutProfileClientTests(unittest.TestCase):
 #include "susamune/settings_list.h"
 typedef unsigned char u8;typedef unsigned short u16;typedef unsigned int u32;
 #define ENUM(id,key) id,
-enum SettingId{SUSAMUNE_SETTING_LIST(ENUM) SETTING_COUNT};
+enum SettingId{SUSAMUNE_SETTING_LIST(ENUM) SETTING_COUNT, SETTING_SWIM_DISPLAY=254};
 #undef ENUM
 enum{SETTINGS_SAVE_IDLE,SETTINGS_SAVE_PENDING};
 extern "C" void *memset(void*d,int v,__SIZE_TYPE__ n){u8*p=(u8*)d;while(n--)*p++=(u8)v;return d;}
@@ -36,8 +36,12 @@ static MoonshineLayoutMailbox mailbox;
 static MoonshineLayoutPayload live;
 static const char *borrowedFormat;
 static u32 edits,applied,scheduled,invalidations,flushes;
-static bool inputVisible,lockBlocked;
+static bool inputVisible,lockBlocked,swimVisible;
+#undef MOONSHINE_HUD_STYLES_LIVE
+#define MOONSHINE_HUD_STYLES_LIVE (&live.extraHud)
 struct Settings{u8 values[SETTING_COUNT];u32 pending;bool dirty;
+bool overlayEnabled(SettingId id){return id==SETTING_SWIM_DISPLAY&&swimVisible;}
+void cycle(SettingId id,int){if(id==SETTING_SWIM_DISPLAY)swimVisible=!swimVisible;}
 u8 get(SettingId id){return values[id];}void set(SettingId id,u8 v){values[id]=v;}
 u32 saveState(){return pending;}void markDirty(){dirty=true;}}gSettings;
 struct Menu{void scheduleSettingsSave(){++scheduled;}}menu,*gMenu=&menu;
@@ -86,7 +90,7 @@ API void setup(u32 fault){
  if(fault==1)testCfg.magic=0;if(fault==2)++testCfg.version;if(fault==3)testCfg.flags=0;
  if(fault==4)mailbox.magic=0;if(fault==5)++mailbox.version;
  for(u32 i=0;i<SETTING_COUNT;i++)gSettings.values[i]=(u8)(i+1);
- gSettings.pending=0;gSettings.dirty=false;inputVisible=false;lockBlocked=false;
+ gSettings.pending=0;gSettings.dirty=false;inputVisible=swimVisible=false;lockBlocked=false;
  edits=applied=scheduled=invalidations=flushes=0;borrowedFormat=nullptr;
  LayoutProfiles::sOperation=0;LayoutProfiles::sSequence=0;
 }
@@ -104,7 +108,7 @@ API void reply(u32 status,u32 gen,u32 corrupt,u32 wrongSeq){
   file.magic=MOONSHINE_LAYOUT_MAGIC;file.version=MOONSHINE_LAYOUT_VERSION;
   file.bytes=sizeof(file);file.generation=gen;strncpy(file.name,"Loaded",15);
   memcpy(&file.layout,&live,sizeof(live));
-  for(u32 i=0;i<SETTING_COUNT;i++)file.layout.settings[i]=LayoutProfiles::layoutSetting((SettingId)i)?7:99;
+  for(u32 i=0;i<MOONSHINE_LAYOUT_SETTINGS_COUNT;i++)file.layout.settings[i]=LayoutProfiles::layoutSetting((SettingId)i)?7:99;
   file.checksum=MoonshineLayoutChecksum(&file);if(corrupt)file.checksum^=1;
  }
 }
@@ -132,6 +136,19 @@ API u32 map_value(u32 i){switch(i){
 API const void*file_bytes(){return &mailbox.file;}
 API const void*live_bytes(){return &live;}
 API const char*format(){return borrowedFormat;}
+API int extraHudRoundtrip(){
+ MoonshineHudStylesInit(&live.extraHud);
+ live.extraHud.entries[MOONSHINE_HUD_SWIM].x=203;
+ live.extraHud.entries[MOONSHINE_HUD_STAGE_DELTA].rgb[2][1]=207;
+ live.extraHud.showStageDelta=1;swimVisible=true;
+ MoonshineLayoutPayload saved;LayoutProfiles::capture(&saved);
+ MoonshineHudStylesInit(&live.extraHud);swimVisible=false;
+ if(!LayoutProfiles::apply(saved)||!swimVisible||!live.extraHud.showStageDelta)return 1;
+ if(live.extraHud.entries[MOONSHINE_HUD_SWIM].x!=203||live.extraHud.entries[MOONSHINE_HUD_STAGE_DELTA].rgb[2][1]!=207)return 2;
+ saved.extraHud.magic=0;saved.swimDisplay=0;
+ if(!LayoutProfiles::apply(saved)||!swimVisible||live.extraHud.entries[MOONSHINE_HUD_SWIM].x!=203)return 3;
+ return 0;
+}
 API void overwrite_payload(){memset(&mailbox.file,0xcc,sizeof(mailbox.file));}
 API void set_sequence(u32 sequence){mailbox.requestSeq=mailbox.ackSeq=sequence;}
 '''
@@ -166,6 +183,11 @@ API void set_sequence(u32 sequence){mailbox.requestSeq=mailbox.ackSeq=sequence;}
             # Only setting allowlist, reserved header and current visibility may differ.
             diff=[i for i,(a,b) in enumerate(zip(data,original)) if a!=b]
             self.assertTrue(all(i<144 or i==144+10 for i in diff),diff)
+
+    def test_supplemental_styles_and_swim_enable_roundtrip_and_skip_legacy_absence(self):
+        for lib in self.libs:
+            lib.setup(0)
+            self.assertEqual(lib.extraHudRoundtrip(), 0)
 
     def test_pending_request_owns_buffer_until_matching_ack_and_blocks_all_mutations(self):
         lib=self.libs[0];lib.setup(0);lib.fill(0x42);self.assertEqual(lib.request(2,4,23),1)
@@ -251,6 +273,8 @@ class LayoutProfileMenuTests(unittest.TestCase):
         raw=raw[raw.index('class RawPromptInput {'):raw.index('#endif')]
         keyboard_source=(ROOT/'src/creation_extras.cpp').read_text()
         keyboard='\n'.join(re.findall(r'^const char gCreation\w+\[[^\]]*\] = [^\n]+;', keyboard_source, re.M))
+        keyboard += '\n' + '\n'.join(function_source(ROOT/'src/creation_extras.cpp', signature)
+                                       for signature in ('int keyboardPages(', 'int keyboardCount(', 'void keyboardGlyph('))
         keyboard+='\n'+function_source(ROOT/'src/creation_extras.cpp', 'bool updateCreationKeyboardButtons(')
         keyboard+='\n'+function_source(ROOT/'src/creation_extras.cpp', 'bool updateCreationKeyboardText(')
         bind_raw='\n'.join(function_source(ROOT/'include/susamune/binds.hxx', signature)
@@ -260,11 +284,12 @@ class LayoutProfileMenuTests(unittest.TestCase):
         main_gate='\n'.join(re.search(pattern, main, re.S).group(0) for pattern in (
             r'const bool menuOpenBeforeDirect = [^;]+;',
             r'bool menuOwnsRetailPad = [^;]+;',
+            r'const bool comparisonViewing = [^;]+;',
             r'bool practiceModal = [^;]+;'))
         main_gate+='\n'+function_source(ROOT/'src/main.cpp', 'if (sessionResultBeforeDirect || menuOwnsRetailPad)')
-        main_gate+='\n'+re.search(r'PatternSelector::update\([^;]+;', main, re.S).group(0)
         main_gate+='\n'+main[main.index('bool practiceStepConsumed = false;'):
                              main.index('        if (gBinds.wasPressed(BIND_FREE_CAMERA))')]+ '\n}\n'
+        main_gate+='\n'+re.search(r'PatternSelector::update\([^;]+;', main, re.S).group(0)
         classic=function_source(ROOT/'src/warp_wheel.cpp', 'bool updateClassicInstant(')
         # Stop at the dispatch boundary; the actual release latch runs unchanged.
         classic=classic[:classic.index('    LevelWarp::Dest dest;')]+'return true;\n}\n'
@@ -272,7 +297,7 @@ class LayoutProfileMenuTests(unittest.TestCase):
 typedef unsigned char u8;typedef unsigned short u16;typedef unsigned int u32;
 enum{MOONSHINE_LAYOUT_COUNT=5,MOONSHINE_LAYOUT_NAME_SIZE=16,ROW_H=22,FOOT_SZ=12};
 enum BindId{BIND_MENU_TOGGLE,BIND_PRACTICE_PAUSE,BIND_PRACTICE_STEP,
-BIND_PRACTICE_SPIN_CW,BIND_PRACTICE_SPIN_CCW,BIND_COUNT};
+BIND_PRACTICE_SPIN_CW,BIND_PRACTICE_SPIN_CCW,BIND_MENU_SEARCH,BIND_COUNT};
 #define SUSAMUNE_GLYPH_A "A"
 #define SUSAMUNE_GLYPH_B "B"
 #define SUSAMUNE_GLYPH_Y "Y"
@@ -283,34 +308,54 @@ DPAD_DOWN=1024,DPAD_LEFT=2048,DPAD_RIGHT=4096,DPAD_UP=8192};struct{u32 mInput,mR
 static u32 nav,tabSwitches,pauseRequests,stepRequests,classicDispatches;static const char *toast;
 class MenuTab;
 struct Menu{u32 navigationInput(TMarioGamePad*){return nav;}void toast(const char*t){::toast=t;}
-void fillBox(int,int,int,int,int){}void drawText(const char*,int,int,int,int,int){}
+void fillBox(int,int,int,int,int){}
+void fillMenuBox(int,int,int,int,int){}void drawText(const char*,int,int,int,int,int){}
+void drawMenuText(const char*,int,int,int,int,int){}
 void update(TMarioGamePad*);bool suppressesBinds()const;bool shown()const{return mShown;}
 void pollSettingsSave(){}void requestSettingsSave(){}void switchTab(int){++tabSwitches;}
+bool searchAvailable() const{return false;}
+bool searchActive() const{return false;}
+void updateSearch(TMarioGamePad*){}
+void openSearch(){}
+bool searchShortcut(TMarioGamePad*);
 bool mShown;int mCurTab,mToastFrames,mCRepeatFrames;MenuTab*mTabs[1];};
 struct Binds{u16 mMask[BIND_COUNT],mHeld,mPrevHeld;bool mRecSilent;
 bool dirty(){return false;}bool recording(){return false;}
+u16 get(BindId id) const{return mMask[id];}
 void suppressUntilRelease(){mRecSilent=true;}
 void sample(){mPrevHeld=mHeld;mHeld=JUTGamePad::mPadStatus[0].mButton;if(!mHeld)mRecSilent=false;}
 bool wasPressedPracticeRaw(BindId)const;
 ''' + bind_raw + r'''
 }gBinds;
 ''' + function_source(ROOT/'src/binds.cpp', 'bool Binds::wasPressedPracticeRaw(') + r'''
-struct Appearance{bool dirty(){return false;}void update(){}}gSettings,gInputDisplay,gMetadataDisplay,gQftDisplay,gCreationExtras;
+struct Appearance{bool dirty(){return false;}void update(){}}gInputDisplay,gMetadataDisplay,gQftDisplay,gCreationExtras;
+struct SettingsAppearance:Appearance{bool hasPendingChanges(){return false;}}gSettings;
 namespace MarioColors{bool dirty(){return false;}}
+namespace FinishBreakdown{bool dirty(){return false;}}
 namespace FluddColors{bool dirty(){return false;}}
 namespace WarpWheel{bool promptPending(){return false;}bool promptShown(){return false;}
 bool sClassicInstantHeld,sClassicInstantPending,sClassicInstantSuppressed;
 const u16 kInstantBase=JUTGamePad::B|JUTGamePad::DPAD_UP;
 ''' + function_source(ROOT/'src/warp_wheel.cpp', 'void suppressClassicInstantUntilRelease()') + classic + r'''
 }
+struct StageDirector {} director;
+namespace Noclip{bool active;bool beforeDirect(StageDirector *stage,bool blocked){return stage==&director && active && !blocked;}}
+namespace GhostComparisonNative{bool active;bool displaying(){return active;}}
 namespace PatternSelector{bool inputAllowed;void update(bool allowInput){inputAllowed=allowInput;}}
 namespace StageTargets{void service(Menu*){}}
-namespace PracticeSession{bool requestStep(){++stepRequests;return true;}void requestPauseToggle(){++pauseRequests;}}
+namespace PracticeSession{
+bool requestStep(){++stepRequests;return true;}
+void requestPauseToggle(){++pauseRequests;}
+}
 void updateAchievementBanner(){}
 bool rngControlInvalidatesIl(){return false;}
 int wrap(int x,int n){return (x+n)%n;}int cPanel(){return 0;}int cRowSel(){return 0;}int cRow(){return 0;}int cFooter(){return 0;}
 extern "C" __SIZE_TYPE__ strlen(const char*p){__SIZE_TYPE__ n=0;while(p[n])++n;return n;}
 extern "C" int snprintf(char*d,__SIZE_TYPE__ n,const char*,...){const char*p="Name";int i=0;while(p[i]&&i+1<n){d[i]=p[i];++i;}if(n)d[i]=0;return i;}
+namespace JapaneseUi {bool available(){return false;}}
+#include "susamune/kana_text.h"
+#include "susamune/menu_button_edges.hxx"
+static MenuButtonEdges sMenuButtons;
 ''' + keyboard + r'''
 void drawCreationKeyboard(Menu*,const char*,const char*,u8,bool,u8){}
 void drawValueRow(Menu*,int,int,int,const char*,const char*,bool,bool,bool){}
@@ -329,7 +374,7 @@ bool save(u32 slot,const char*,u32 expected){++saves;savedSlot=slot;savedGenerat
 bool load(u32){++loads;return exists;}}
 ''' + function_source(ROOT/'src/menu.cpp', 'void drawFooterText(') + raw + '\n#define private public\n' + tab + r'''
 #undef private
-''' + function_source(ROOT/'src/menu.cpp', 'bool Menu::suppressesBinds() const') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::update(') + r'''
+''' + function_source(ROOT/'src/menu_search.inc', 'bool Menu::searchShortcut(') + '\n' + function_source(ROOT/'src/menu.cpp', 'bool Menu::suppressesBinds() const') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::update(') + r'''
 void*operator new(__SIZE_TYPE__,void*p){return p;}
 alignas(8) static u8 storage[sizeof(LayoutProfilesTab)];static LayoutProfilesTab *page;
 static Menu menu,*gMenu=&menu;static TMarioGamePad pad;
@@ -341,24 +386,28 @@ JUTGamePad::mPadStatus[0].mButton=0;nav=0;toast=nullptr;
 gBinds.mHeld=gBinds.mPrevHeld=0;gBinds.mRecSilent=false;for(u32 i=0;i<BIND_COUNT;++i)gBinds.mMask[i]=0;
 pad.mButtons.mInput=pad.mButtons.mRapidInput=0;tabSwitches=pauseRequests=stepRequests=classicDispatches=0;
 WarpWheel::sClassicInstantHeld=WarpWheel::sClassicInstantPending=WarpWheel::sClassicInstantSuppressed=false;
-PatternSelector::inputAllowed=false;
+Noclip::active=GhostComparisonNative::active=PatternSelector::inputAllowed=false;
 page=new(storage)LayoutProfilesTab();page->focus();
 menu.mShown=true;menu.mCurTab=menu.mToastFrames=menu.mCRepeatFrames=0;menu.mTabs[0]=page;
-grabbedBefore=suppressedBefore=false;}
+grabbedBefore=suppressedBefore=false;sMenuButtons={};}
 API void frame(u32 buttons){JUTGamePad::mPadStatus[0].mButton=(u16)buttons;
-pad.mButtons.mInput=buttons;pad.mButtons.mRapidInput=buttons&~gBinds.mHeld;gBinds.sample();
+pad.mButtons.mInput=buttons;pad.mButtons.mRapidInput=buttons&~gBinds.mHeld;gBinds.sample();sMenuButtons.sample((u16)buttons);
 grabbedBefore=page->grabsInput();suppressedBefore=menu.suppressesBinds();
 if(suppressedBefore)gBinds.suppressUntilRelease();
 const bool tasCinematic=false,stepOverridesShortcut=false,creationEditing=false,
-sessionBlocksNewInput=false,wheelOwnsInputBeforeDirect=false,stateDiskBusy=false,sessionResultBeforeDirect=false;
+sessionBlocksNewInput=false,wheelOwnsInputBeforeDirect=false,stateDiskBusy=false,sessionResultBeforeDirect=false,
+seekOwnsInput=false,onlineStartHold=false,comparisonExit=false;
+StageDirector *stageDirector=&director;
 ''' + main_gate + r'''
 if(WarpWheel::updateClassicInstant(&pad))++classicDispatches;
-menu.update(&pad);}
+if(!noclip)menu.update(&pad);}
 API void press(u32 buttons){frame(buttons);frame(0);}
 API void configure(u32 close,u32 pause){gBinds.mMask[BIND_MENU_TOGGLE]=(u16)close;gBinds.mMask[BIND_PRACTICE_PAUSE]=(u16)pause;}
 API void down(){nav=TMarioGamePad::CSTICK_DOWN;frame(0);nav=0;}
 API void existing(u32 yes,u32 gen){LayoutProfiles::exists=yes!=0;LayoutProfiles::currentGeneration=gen;}
 API void busy(u32 yes){LayoutProfiles::isBusy=yes!=0;}
+API void noclipActive(u32 yes){Noclip::active=yes!=0;if(yes)menu.mShown=false;}
+API void compareActive(u32 yes){GhostComparisonNative::active=yes!=0;if(yes)menu.mShown=false;}
 API void back(){page->back();}
 API u32 get(u32 key){switch(key){case 0:return page->mMode;case 1:return page->mSel;
 case 2:return LayoutProfiles::saves;case 3:return LayoutProfiles::savedGeneration;
@@ -371,7 +420,7 @@ return 0;}
         path=Path(cls.temp.name)/'menu.cpp';path.write_text(fixture)
         proc=subprocess.run([str(ROOT/'toolchain/clang++.exe'),'--target=x86_64-pc-windows-msvc',
             '-shared','-nostdlib','-fuse-ld=lld','-Wl,/noentry','-O2','-fno-rtti','-fno-builtin',
-            str(path),'-o',str(path.with_suffix('.dll'))],capture_output=True,text=True)
+            '-I',str(ROOT/'include'),str(path),'-o',str(path.with_suffix('.dll'))],capture_output=True,text=True)
         if proc.returncode:raise RuntimeError(proc.stdout+proc.stderr)
         cls.lib=C.CDLL(str(path.with_suffix('.dll')))
         cls.addClassCleanup(lambda:C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
@@ -454,9 +503,29 @@ return 0;}
         self.lib.frame(0);self.assertEqual(self.lib.get(15),0)
         self.lib.frame(restart);self.assertEqual(self.lib.get(16),1)
 
+    def test_noclip_owns_practice_and_pattern_input_until_exit(self):
+        pause = 1024
+        self.lib.configure(0,pause)
+        self.lib.noclipActive(1)
+        self.lib.press(pause)
+        self.assertEqual([self.lib.get(i) for i in (7,9,14)], [0,0,0])
+        self.lib.noclipActive(0)
+        self.lib.press(pause)
+        self.assertEqual([self.lib.get(i) for i in (7,9,14)], [0,1,1])
+
     def test_storage_ownership_blocks_navigation_and_load_save_requests(self):
         self.lib.busy(1);self.lib.down();self.lib.press(4);self.lib.press(1)
         self.assertEqual([self.lib.get(i) for i in (0,1,2,6)],[0,0,0,0])
+
+    def test_comparison_routes_pause_to_viewer_but_keeps_pattern_input_blocked(self):
+        pause=1024
+        self.lib.configure(0,pause)
+        self.lib.compareActive(1)
+        self.lib.press(pause)
+        self.assertEqual([self.lib.get(i) for i in (7,9,14)],[0,1,0])
+        self.lib.compareActive(0)
+        self.lib.press(pause)
+        self.assertEqual([self.lib.get(i) for i in (7,9,14)],[0,2,1])
 
 
 if __name__=='__main__':unittest.main()

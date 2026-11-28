@@ -56,10 +56,19 @@ def check_shared_layout():
                     name, header_value, header, value))
 
     staged_max = mem2_hex_define("SUSAMUNE_MOD_STAGED_FILE_MAX_SIZE")
+    dolphin_max = mem2_hex_define("SUSAMUNE_MOD_DOLPHIN_STAGED_FILE_MAX_SIZE")
     vault_offset = mem2_hex_define("SUSAMUNE_GHOST_ASSET_VAULT_OFFSET")
-    if staged_max != patches.mod_file_max_size or staged_max != vault_offset:
-        raise RuntimeError(
-            "mod file ceiling, asset vault, and patches.py disagree")
+    stage_span = mem2_hex_define("SUSAMUNE_MEM2_MODBIN_SIZE")
+    compact_max = mem2_hex_define("SUSAMUNE_MOD_COMPACT_STAGED_FILE_MAX_SIZE")
+    compact_v1_max = mem2_hex_define("SUSAMUNE_MOD_V1_COMPACT_STAGED_FILE_MAX_SIZE")
+    shadow_size = mem2_hex_define("SUSAMUNE_GHOST_SHADOW_PACKED_MASTER_SIZE")
+    pianta = vault_offset + mem2_hex_define("SUSAMUNE_GHOST_PIANTA_MASTER_OFFSET")
+    # The frozen map retains its original bound. V4 Dolphin owns the same reserved span.
+    if (staged_max != vault_offset or not staged_max <= compact_v1_max < compact_max <= stage_span
+            or compact_max + shadow_size != pianta
+            or not patches.mod_file_max_size <= dolphin_max <= stage_span
+            or (staged_max | compact_v1_max | compact_max | dolphin_max) & 31):
+        raise RuntimeError("mod file ceilings disagree with the reserved staging or model spans")
 
 
 def check_arena_reserve(linker_script, base):

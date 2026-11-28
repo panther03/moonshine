@@ -17,7 +17,7 @@ enum { MS_TRACE_BRANCH_MAGIC=0x4d534742u, MS_TRACE_BRANCH_VERSION=1, MS_TRACE_BR
        MS_TRACE_BRANCH_FORK=1, MS_TRACE_BRANCH_PIN=2, MS_TRACE_BRANCH_CHECKPOINT=3 };
 #define MS_TRACE_BRANCH_MAILBOX_OFFSET 0x1040u
 #define MS_TRACE_FENCE_INFO_OFFSET 0x10e0u
-enum MsTraceBranchOperation { MS_TRACE_BRANCH_STORE=1, MS_TRACE_BRANCH_UNPIN, MS_TRACE_BRANCH_DELETE, MS_TRACE_BRANCH_LOOKUP, MS_TRACE_BRANCH_ASYNC_CONTINUE };
+enum MsTraceBranchOperation { MS_TRACE_BRANCH_STORE=1, MS_TRACE_BRANCH_UNPIN, MS_TRACE_BRANCH_DELETE, MS_TRACE_BRANCH_LOOKUP, MS_TRACE_BRANCH_ASYNC_CONTINUE, MS_TRACE_BRANCH_RETARGET, MS_TRACE_BRANCH_QUEUE };
 #define MS_TRACE_BRANCH_PENDING 0x100u
 #define MS_TRACE_BRANCH_HEADER_TAG 0x42524348u
 #define MS_TRACE_BRANCH_HEADER_FLAGS 0x23u
@@ -30,6 +30,8 @@ struct MsTraceBranchMailbox { struct MsTraceBranch payload;struct MsTraceBranchR
 #define MS_TRACE_BRANCH_LOOKUP_OFFSET 0x1100u
 #define MS_TRACE_BRANCH_FORK_OWNER 0x464f524bu
 #define MS_TRACE_LIBRARY_PIN_OFFSET 0x1c00u
+#define MS_TRACE_PREVIOUS_ARM_OFFSET 0x1d80u
+#define MS_TRACE_PREVIOUS_COUNT 2u
 #define MS_TRACE_OWNER_LIBRARY 0x4c420000u
 #define MS_TRACE_OWNER_STATE 0x80000000u
 struct MsTraceFileIdentity { unsigned version,game,scene,capabilities,bytes,chunks,headerHash,footerHash; };
@@ -52,7 +54,8 @@ typedef char MsTracePrefixSize[(sizeof(struct MsTracePrefix)==32 && sizeof(struc
 static inline unsigned MsTraceGet(const unsigned char*p) {return (unsigned)p[0]<<24|(unsigned)p[1]<<16|(unsigned)p[2]<<8|p[3];}
 static inline int MsTraceParentHeaderValid(const unsigned char*h) {
     unsigned tag,nonce,run,chunk;
-    if(!h)return 0;tag=MsTraceGet(h+44);nonce=MsTraceGet(h+48);run=MsTraceGet(h+52);chunk=MsTraceGet(h+56);
+    if(!h)return 0;
+    tag=MsTraceGet(h+44);nonce=MsTraceGet(h+48);run=MsTraceGet(h+52);chunk=MsTraceGet(h+56);
     if(!tag)return !nonce&&!run&&!chunk;
     return tag==MS_TRACE_BRANCH_HEADER_TAG&&nonce&&run&&chunk&&(MsTraceGet(h+28)&MS_TRACE_HAS_CONTINUATION)&&
         (nonce!=MsTraceGet(h+16)||run!=MsTraceGet(h+20))&&
@@ -60,7 +63,8 @@ static inline int MsTraceParentHeaderValid(const unsigned char*h) {
 }
 static inline int MsTracePrefixSame(const struct MsTracePrefix*a,const struct MsTracePrefix*b) {
     const unsigned*x=(const unsigned*)a,*y=(const unsigned*)b;unsigned i;
-    for(i=0;i<8;++i)if(x[i]!=y[i])return 0;return 1;
+    for(i=0;i<8;++i)if(x[i]!=y[i])return 0;
+    return 1;
 }
 static inline int MsTraceBranchValid(const struct MsTraceBranch*b,unsigned kind) {
     if((kind!=MS_TRACE_BRANCH_FORK && kind!=MS_TRACE_BRANCH_PIN && kind!=MS_TRACE_BRANCH_CHECKPOINT) || !b->nonce || !b->run ||

@@ -1,6 +1,8 @@
 #include "susamune/ghost_world_witness.h"
 #if defined(__powerpc__)
 #include "SMS/Enemy/Conductor.hxx"
+#include "SMS/Enemy/HamuKuri.hxx"
+#include "susamune/addresses.hxx"
 static_assert(__builtin_offsetof(TConductor,_10)==0x10&&__builtin_offsetof(TConductor,_20)==0x20&&
     __builtin_offsetof(TConductor,_30)==0x30&&sizeof(JGadget::TList<TLiveActor*>)==16,"conductor roster layout");
 static_assert(__builtin_offsetof(TLiveManager,mMaxObjs)==0x10&&__builtin_offsetof(TLiveManager,mObjCount)==0x14&&
@@ -16,27 +18,63 @@ namespace {
 unsigned word(const unsigned char *p) { return unsigned(p[0])<<24|unsigned(p[1])<<16|unsigned(p[2])<<8|p[3]; }
 void put(unsigned char *p,unsigned value) { p[0]=value>>24;p[1]=value>>16;p[2]=value>>8;p[3]=value; }
 unsigned hashWord(unsigned hash,unsigned value) {
-    for(unsigned shift=24;;shift-=8){hash=(hash^((value>>shift)&255u))*16777619u;if(!shift)return hash;}
+    constexpr unsigned prime=16777619u;
+    hash=(hash^(value>>24))*prime;
+    hash=(hash^((value>>16)&255u))*prime;
+    hash=(hash^((value>>8)&255u))*prime;
+    return (hash^(value&255u))*prime;
 }
 bool fail(Hash &h,Status status) { if(!h.status)h.status=status;return false; }
 bool address(unsigned p,unsigned bytes) { return !(p&3u)&&p>=0x80003100u&&bytes<=0x1800000u&&p<=0x81800000u-bytes; }
 bool read(const Memory &m,unsigned p,void *out,unsigned bytes) { return address(p,bytes)&&m.read(m.context,p,out,bytes); }
-bool actor(const Memory &m,Hash &h,unsigned p) {
-    // Identity is used for dedup only; duplicate manager registrations hash once.
-    if(!address(p,0xf4))return fail(h,BAD_SOURCE);
-    unsigned slot=(p>>4)&(h.slots-1);
-    for(unsigned i=0;i<h.slots;++i,slot=(slot+1)&(h.slots-1)) {
-        if(h.seen[slot]==p){if(++h.references>kMaxReferences)return fail(h,CAPACITY);return true;}
-        if(!h.seen[slot])break;
+unsigned actorSlot(const Hash &h,unsigned identity) {
+    const unsigned mask=h.slots-1;
+    unsigned slot=(identity>>4)&mask;
+    for(unsigned i=0;i<h.slots;++i,slot=(slot+1)&mask)
+        if(!h.seen[slot]||h.seen[slot]==identity)return slot;
+    return h.slots;
+}
+bool countReference(Hash &h) {
+    return ++h.references<=kMaxReferences||fail(h,CAPACITY);
+}
+bool insertActor(Hash &h,unsigned slot,unsigned identity,const Actor &a) {
+    if(slot==h.slots||h.count==kMaxActors)return fail(h,CAPACITY);
+    unsigned hash=hashWord(h.value,h.count+1);
+    hash=hashWord(hashWord(hash,a.nameKey),a.type);
+    for(unsigned scalar:a.scalar) {
+        if((scalar&0x7f800000u)==0x7f800000u)return fail(h,NONFINITE);
+        hash=hashWord(hash,(scalar&0x7fffffffu)?scalar:0);
     }
-    unsigned char raw[0xf4];Actor a;
-    if(!read(m,p,raw,sizeof(raw)))return fail(h,BAD_SOURCE);
-    a.nameKey=unsigned(raw[8])<<8|raw[9];a.type=word(raw+0x4c);
-    static const unsigned char offsets[]={0x10,0x30,0x24,0x94,0xa0,0xac};
-    for(unsigned group=0;group<6;++group)for(unsigned axis=0;axis<3;++axis)
-        a.scalar[group*3+axis]=word(raw+offsets[group]+axis*4);
-    a.hitFlags=word(raw+0x64);a.liveFlags=word(raw+0xf0);
-    return add(h,p,a);
+    h.seen[slot]=identity;
+    ++h.count;
+    h.value=hashWord(hashWord(hash,a.hitFlags),a.liveFlags);
+    return true;
+}
+unsigned actorWord(unsigned raw) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(raw);
+#else
+    return raw;
+#endif
+}
+bool actor(const Memory &m,Hash &h,unsigned p) {
+    // A diagnostic snapshot reads each actor once, even if two managers own it.
+    if(!address(p,0xf4))return fail(h,BAD_SOURCE);
+    const unsigned slot=actorSlot(h,p);
+    if(slot<h.slots&&h.seen[slot])return countReference(h);
+    // The actor prefix and all sampled scalar offsets are word-aligned.
+    unsigned raw[0xf4 / sizeof(unsigned)];
+    if (!read(m, p, raw, sizeof(raw))) return fail(h, BAD_SOURCE);
+    Actor a;
+    a.nameKey = actorWord(raw[8 / 4]) >> 16;
+    a.type = actorWord(raw[0x4c / 4]);
+    static const unsigned char offsets[] = {0x10 / 4, 0x30 / 4, 0x24 / 4, 0x94 / 4, 0xa0 / 4, 0xac / 4};
+    for (unsigned group = 0; group < 6; ++group)
+        for (unsigned axis = 0; axis < 3; ++axis)
+            a.scalar[group * 3 + axis] = actorWord(raw[offsets[group] + axis]);
+    a.hitFlags = actorWord(raw[0x64 / 4]);
+    a.liveFlags = actorWord(raw[0xf0 / 4]);
+    return countReference(h)&&insertActor(h,slot,p,a);
 }
 bool list(const Memory &m,Hash &h,unsigned p,bool managers,unsigned &managerCount) {
     unsigned char bytes[16];
@@ -75,20 +113,9 @@ bool begin(Hash &h,unsigned *scratch,unsigned slots) {
 bool add(Hash &h,unsigned identity,const Actor &a) {
     if(h.status)return false;
     if(!address(identity,0xf4)||a.nameKey>0xffffu)return fail(h,ARGUMENT);
-    if(++h.references>kMaxReferences)return fail(h,CAPACITY);
-    unsigned slot=(identity>>4)&(h.slots-1);
-    for(unsigned i=0;i<h.slots;++i,slot=(slot+1)&(h.slots-1)) {
-        if(h.seen[slot]==identity)return true;
-        if(!h.seen[slot]) {
-            if(h.count==kMaxActors)return fail(h,CAPACITY);
-            for(unsigned n=0;n<18;++n)if((a.scalar[n]&0x7f800000u)==0x7f800000u)return fail(h,NONFINITE);
-            h.seen[slot]=identity;h.value=hashWord(h.value,++h.count);
-            h.value=hashWord(hashWord(h.value,a.nameKey),a.type);
-            for(unsigned n=0;n<18;++n)h.value=hashWord(h.value,(a.scalar[n]&0x7fffffffu)?a.scalar[n]:0);
-            h.value=hashWord(hashWord(h.value,a.hitFlags),a.liveFlags);return true;
-        }
-    }
-    return fail(h,CAPACITY);
+    if(!countReference(h))return false;
+    const unsigned slot=actorSlot(h,identity);
+    return (slot<h.slots&&h.seen[slot])||insertActor(h,slot,identity,a);
 }
 Record finish(const Hash &h) { return {kScope,h.status,h.status?0u:h.count,h.status?0u:hashWord(h.value,h.count)}; }
 Record capture(const Memory &m,unsigned conductor,unsigned *scratch,unsigned slots) {
@@ -139,9 +166,44 @@ namespace {
 bool nativeRead(void *,unsigned p,void *out,unsigned bytes) {
     __builtin_memcpy(out,reinterpret_cast<const void*>(p),bytes);return true;
 }
+constexpr unsigned kFireStuVtable=SUSAMUNE_MEM1_ADDR(0x803d47c4u,0x803aff7cu,0x803a8264u);
+static_assert(__builtin_offsetof(THamuKuri,_1A8)==0x1a8,"Fire Stu walking animation counter");
+struct PinnaFireRoster {
+    THamuKuri *actors[MS_TRACE_PINNA_FIRE_LIMIT];
+    unsigned count;
+};
+bool readPinnaFireActor(void *context,unsigned p,void *out,unsigned bytes) {
+    nativeRead(nullptr,p,out,bytes);
+    const auto *data=static_cast<const unsigned char*>(out);
+    if(bytes!=0xf4||word(data)!=kFireStuVtable||word(data+0x4c)!=0x10000011u)return true;
+    auto &roster=*static_cast<PinnaFireRoster*>(context);
+    if(roster.count==MS_TRACE_PINNA_FIRE_LIMIT||!address(p,0x1ac))return false;
+    roster.actors[roster.count++]=reinterpret_cast<THamuKuri*>(p);
+    return true;
+}
+bool readPinnaFireRoster(PinnaFireRoster &roster,unsigned conductor,unsigned *scratch,unsigned slots) {
+    return capture({&roster,readPinnaFireActor},conductor,scratch,slots).status==COMPLETE&&roster.count;
+}
 }
 Record captureNative(unsigned conductor,unsigned *scratch,unsigned slots) {
     return capture({nullptr,nativeRead},conductor,scratch,slots);
+}
+bool capturePinnaFireStartup(unsigned conductor,unsigned *scratch,unsigned slots,PinnaFireStartup &state) {
+    PinnaFireRoster roster={};
+    if(!readPinnaFireRoster(roster,conductor,scratch,slots))return false;
+    state.count=roster.count;
+    for(unsigned i=0;i<roster.count;++i) {
+        const auto *actor=roster.actors[i];
+        state.actors[i]={actor->mKeyCode,actor->_1A8};
+    }
+    return true;
+}
+bool restorePinnaFireStartup(unsigned conductor,unsigned *scratch,unsigned slots,const PinnaFireStartup &state) {
+    PinnaFireRoster roster={};
+    if(!readPinnaFireRoster(roster,conductor,scratch,slots)||roster.count!=state.count)return false;
+    for(unsigned i=0;i<roster.count;++i)if(roster.actors[i]->mKeyCode!=state.actors[i].key)return false;
+    for(unsigned i=0;i<roster.count;++i)roster.actors[i]->_1A8=state.actors[i].counter;
+    return true;
 }
 Record snapshotNative(unsigned conductor,unsigned *scratch,unsigned slots,unsigned char *rows,unsigned capacity,unsigned &count) {
     return captureSnapshot({nullptr,nativeRead},conductor,scratch,slots,rows,capacity,count);

@@ -183,14 +183,15 @@ bool drawWorld() {
         sFloorValid=(activeWord(index>>5)&mask)!=0;
         activeWord(index>>5) &= ~mask;
     }
+    const u32 renderWords=mode==1 ? 0 : words;
     u32 visible=0;
-    for (u32 word=0;word<words;++word) {
+    for (u32 word=0;word<renderWords;++word) {
         u32 bits=activeWord(word);
         while (bits) {
             const u32 bit=31-__builtin_clz(bits), mask=1u<<bit;
             bits &= ~mask;
             const TBGCheckData &tri=map.mCollisionTris[word*32+bit];
-            if (mode==1 || !finite(tri.mNormal.y) || !projection.visible(tri))
+            if (!finite(tri.mNormal.y) || !projection.visible(tri))
                 activeWord(word) &= ~mask;
             else ++visible;
         }
@@ -223,7 +224,7 @@ bool drawWorld() {
     GXSetCullMode(GX_CULL_NONE);
     GXSetFog(GX_FOG_NONE,0,1,0,1,GXColor{0,0,0,0});
     Batch batch={visible+static_cast<u32>(floorVisible),0};
-    for (u32 word=0;word<words;++word) {
+    for (u32 word=0;word<renderWords;++word) {
         u32 bits=activeWord(word);
         while (bits) {
             const u32 bit=31-__builtin_clz(bits);

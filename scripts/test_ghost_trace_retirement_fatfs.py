@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from test_persistence_write_safety import function_body
 
 ROOT=Path(__file__).resolve().parents[1]
 FIXTURE=r'''
@@ -49,6 +50,38 @@ __declspec(dllexport) int probe(unsigned writeOnly){
 '''
 
 
+REWIND = r"""
+struct TraceWriter {FIL file;unsigned rewindSlack;struct {unsigned bytes;}response;};
+static unsigned traceError;
+#define MS_TRACE_IO 2
+static void fail(unsigned e){traceError=e;}
+CUT_REWOUND_TAIL
+__declspec(dllexport) int replayPrefix(unsigned refusal){
+    if(probe(0)!=1)return -1;
+    TCHAR name[40];path("0:/newTrace.part",name);
+    struct TraceWriter w;UINT done;BYTE block[1024];
+    memset(&w,0,sizeof(w));memset(block,0xe5,sizeof(block));
+    if(f_open(&w.file,name,FA_READ|FA_WRITE|FA_CREATE_NEW))return -2;
+    for(unsigned i=0;i<1040;++i)if(f_write(&w.file,block,sizeof(block),&done)||done!=sizeof(block))return -3;
+    w.rewindSlack=f_size(&w.file);
+    if(w.rewindSlack<=1024*1024||f_lseek(&w.file,64))return -4;
+    memset(block,0x34,84);
+    if(f_write(&w.file,block,84,&done)||done!=84||f_size(&w.file)!=w.rewindSlack)return -5;
+    w.response.bytes=148;
+    if(refusal){
+        w.file.flag&=~FA_WRITE;
+        traceError=0;
+        if(cutRewoundTail(&w)||traceError!=MS_TRACE_IO||f_size(&w.file)!=w.rewindSlack)return -6;
+        w.file.flag|=FA_WRITE;
+    }
+    if(!cutRewoundTail(&w)||w.rewindSlack||f_size(&w.file)!=148||f_close(&w.file))return -7;
+    if(f_open(&w.file,name,FA_READ)||f_read(&w.file,block,1024,&done)||done!=148)return -8;
+    for(unsigned i=0;i<done;++i)if(block[i]!=(i<64?0xe5:0x34))return -9;
+    return f_close(&w.file)==FR_OK;
+}
+"""
+
+
 class RetirementFatFsTests(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
@@ -56,11 +89,15 @@ class RetirementFatFsTests(unittest.TestCase):
   source=(ROOT/'launcher/kernel/GhostTraceStorage.c').read_text(encoding='utf-8')
   flags=re.findall(r'f_open_char\(&w->file,w->path,([^)]*)\)',source)
   if len(flags)!=1:raise AssertionError('Expected one normal cold trace create')
-  fixture=folder/'fixture.c';fixture.write_text('#define COLD_FLAGS ('+flags[0]+')\n'+FIXTURE,encoding='ascii')
+  fixture=folder/'fixture.c';fixture.write_text('#define COLD_FLAGS ('+flags[0]+')\n'+FIXTURE+
+   REWIND.replace('CUT_REWOUND_TAIL',function_body(source,'static int cutRewoundTail(')),encoding='ascii')
   fatfs=ROOT/'launcher/fatfs';library=folder/'test.dll'
   r=subprocess.run([str(ROOT/'toolchain/clang.exe'),'--target=x86_64-pc-windows-msvc','-U_WIN32','-shared','-nostdlib','-fno-builtin','-mno-stack-arg-probe','-O2','-fuse-ld=lld','-Wl,/noentry','-I',str(fatfs),str(fixture),str(fatfs/'ff.c'),str(fatfs/'option/ccsbcs.c'),'-o',str(library)],capture_output=True,text=True)
   if r.returncode:raise RuntimeError(r.stderr)
   cls.lib=C.CDLL(str(library));cls.addClassCleanup(lambda:C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
+ def test_real_fatfs_large_tail_is_released_at_publication_and_refusal_is_not_silent(self):
+  for refusal in (0,1):
+   with self.subTest(refusal=refusal):self.assertEqual(self.lib.replayPrefix(refusal),1)
  def test_actual_cold_create_can_read_old_header_close_unlink_and_preserve_new_writer(self):self.assertEqual(self.lib.probe(0),1)
  def test_real_fatfs_rejects_the_previous_write_only_access_mode(self):self.assertEqual(self.lib.probe(1),1)
 

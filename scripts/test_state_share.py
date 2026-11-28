@@ -1,7 +1,6 @@
 """Exercise the Windows helper with synthetic files using the current PPC layout."""
 from pathlib import Path
 import json
-import os
 import re
 import shutil
 import struct
@@ -12,6 +11,11 @@ import zipfile
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+CURRENT_LAYOUTS = {
+    'JP': (7056, 20, 952, 1112, 96, 5920),
+    'US': (7032, 18, 928, 1088, 96, 5920),
+    'PAL': (7032, 18, 928, 1088, 96, 5920),
+}
 
 
 def put(data, offset, value):
@@ -26,7 +30,7 @@ def fnv(data):
 
 
 def retag(metadata, profile=True):
-    owner = 1016 if len(metadata) == 6960 else 992
+    owner = len(metadata) - 24 - 5920
     if profile:
         put(metadata, owner + 28, 0)
         put(metadata, owner + 28, fnv(metadata[owner:owner + 5920]))
@@ -43,21 +47,21 @@ def envelope(words, metadata, payload):
     return struct.pack('>16I', *words) + header[64:] + metadata + payload
 
 
-def archive(**fields):
+def archive(snapshot=19, **fields):
     payload = zlib.compress(b'example state bytes' * 20)
-    words = [0x4D535341, 1, 96, 6936, len(payload), 380,
-             0x474D5350, 0x4D530011, 18, 12345, 0, 0, 0, 0x05020000, 0, 0]
+    words = [0x4D535341, 1, 96, 0, len(payload), 380,
+             0x474D5350, 0x4D530011, snapshot, 12345, 0, 0, 0, 0x05020000, 0, 0]
     for key, value in fields.items(): words[int(key[1:])] = value
     jp = words[6] == 0x474D534A
     version = 1 if jp else 2 if words[6] == 0x474D5345 else 3
-    metadata = bytearray(6960 if jp else 6936)
+    added = 96 if snapshot == 19 else 0
+    metadata = bytearray((6960 if jp else 6936) + added)
     if 'f3' not in fields: words[3] = len(metadata)
-    # Offsets verified from the production PPC StoredState layout (JP and PAL).
-    for offset, value in ((0, 0x53555341), (4, 18), (8, version), (12, 0x80500000),
+    for offset, value in ((0, 0x53555341), (4, snapshot), (8, version), (12, 0x80500000),
                           (16, 380), (24, 1), (40, 0x80500000), (44, 380)):
         put(metadata, offset, value)
     metadata[20:22] = bytes([5, 2])
-    owner = 1016 if jp else 992
+    owner = (1016 if jp else 992) + added
     for offset, value in ((0, 0x534F574E), (4, 1), (8, version), (12, words[7]),
                           (16, words[9]), (20, 1), (24, 1), (32, 0x80001000),
                           (36, 0x12345678), (5152, 0x80002000), (5156, 32)):
@@ -81,9 +85,34 @@ class StateShareTests(unittest.TestCase):
         source = (ROOT / 'src/savestate.cpp').read_text(encoding='utf-8')
         helper = (ROOT / 'tools/state_share/StateShare.cs').read_text(encoding='utf-8')
         version = int(re.search(r'kSnapshotVersion\s*=\s*(\d+)u', source)[1])
-        supported = int(re.search(r'SnapshotVersion\s*=\s*(\d+)', helper)[1])
+        supported = int(re.search(r'\bSnapshotVersion\s*=\s*(\d+)', helper)[1])
         self.assertEqual(version, supported)
-        self.assertEqual(version, 18, 'Recheck both region layouts before updating fixtures')
+        self.assertEqual(version, 19, 'Recheck all region layouts before updating fixtures')
+
+    def test_snapshot_19_fixture_layout_matches_ppc(self):
+        compiler = ROOT / 'toolchain/clang++.exe'
+        if not compiler.exists():
+            self.skipTest('Bundled PPC compiler required')
+        source = (ROOT / 'src/savestate.cpp').read_text(encoding='utf-8')
+        probe = source[:source.index('StateSlotPool sPool;')] + r"""
+extern "C" __attribute__((used)) const unsigned moonshine_layout[] = {
+    sizeof(StoredState), kMaxRegions, __builtin_offsetof(StoredState, trace),
+    __builtin_offsetof(StoredState, archiveProfile), sizeof(GhostTrace::CheckpointSnapshot),
+    sizeof(StateArchiveProfile::Data)
+};
+}
+"""
+        with tempfile.TemporaryDirectory(prefix='state-share-abi-') as temporary:
+            path = Path(temporary) / 'state.cpp'
+            path.write_text(probe, encoding='utf-8')
+            for region, expected in CURRENT_LAYOUTS.items():
+                with self.subTest(region=region):
+                    result = subprocess.run([str(compiler), '--target=powerpc-gecko-ibm-kuribo-eabi',
+                        '-S', '-std=c++17', '-I', str(ROOT / 'include'), '-I', str(ROOT / 'include/JSystem'),
+                        '-DMOONSHINE_GHOST_TRACE=1', '-DIS_EMULATOR=0', f'-DSUSAMUNE_VERSION_{region}=1',
+                        str(path), '-o', '-'], capture_output=True, text=True, check=True)
+                    layout = result.stdout.split('moonshine_layout:', 1)[1].split('.size', 1)[0]
+                    self.assertEqual(tuple(map(int, re.findall(r'\.long\s+(\d+)', layout))), expected)
 
     def test_import_directory_tracks_launcher(self):
         paths = (ROOT / 'include/susamune/data_paths.h').read_text()
@@ -100,6 +129,8 @@ class StateShareTests(unittest.TestCase):
             folder = Path(temporary)
             valid = archive()
             (folder / 'valid.mss').write_bytes(valid)
+            size, _, checkpoint, owner, checkpoint_bytes, _ = CURRENT_LAYOUTS['PAL']
+            tail = size - 24
             cases = {
                 'bad-region': archive(f6=0x474D5358),
                 'bad-version': archive(f1=2),
@@ -110,6 +141,9 @@ class StateShareTests(unittest.TestCase):
                 'oversized-metadata': archive(f3=7169),
                 'bad-scene': archive(f13=0xFF020000),
                 'reserved-header': archive(f15=1),
+                'local-checkpoint-header': archive(f14=0x4D535243, f15=checkpoint),
+                'version-18-envelope-with-19-layout': archive(f8=18),
+                'version-19-envelope-with-18-layout': archive(snapshot=18, f8=19),
                 'truncated': valid[:-1],
                 'trailing': valid + b'!'
             }
@@ -119,22 +153,25 @@ class StateShareTests(unittest.TestCase):
                 ('metadata-heap', 12, 0x817FFFF0), ('metadata-region-count', 24, 19),
                 ('metadata-region-offset', 48, 1), ('metadata-region-address', 40, 0x90000000),
                 ('metadata-heap-region', 40, 0x80500020),
-                ('metadata-generation', 6912, 0), ('metadata-raw-size', 6916, 381),
-                ('metadata-packed-size', 6920, 999), ('metadata-parent', 6928, 1),
-                ('owner-magic', 992, 0), ('owner-version', 996, 2), ('owner-region', 1000, 1),
-                ('owner-build', 1004, 0x12345678), ('owner-config', 1008, 999),
-                ('owner-count', 1012, 641), ('owner-keep-count', 1016, 97),
-                ('owner-address', 1024, 0x12345678), ('owner-keep-range', 6144, 0x94000000)):
+                ('metadata-generation', tail, 0), ('metadata-raw-size', tail + 4, 381),
+                ('metadata-packed-size', tail + 8, 999), ('metadata-parent', tail + 16, 1),
+                ('owner-magic', owner, 0), ('owner-version', owner + 4, 2), ('owner-region', owner + 8, 1),
+                ('owner-build', owner + 12, 0x12345678), ('owner-config', owner + 16, 999),
+                ('owner-count', owner + 20, 641), ('owner-keep-count', owner + 24, 97),
+                ('owner-address', owner + 32, 0x12345678), ('owner-keep-range', owner + 5152, 0x94000000),
+                ('local-checkpoint', checkpoint, 0x4d534743),
+                ('nonzero-checkpoint-tail', checkpoint + checkpoint_bytes - 4, 1)):
                 cases[name] = damaged_metadata(valid, offset, value)
-            cases['metadata-tag'] = damaged_metadata(valid, 6932, 1, tag=False)
-            cases['owner-checksum'] = damaged_metadata(valid, 1020, 1, profile=False)
+            cases['metadata-tag'] = damaged_metadata(valid, tail + 20, 1, tag=False)
+            cases['owner-checksum'] = damaged_metadata(valid, owner + 28, 1, profile=False)
             for label, offset in [('bad-header-crc', 24), ('bad-metadata-crc', 100), ('bad-payload-crc', -1)]:
                 damaged = bytearray(valid); damaged[offset] ^= 1
                 cases[label] = damaged
             for name, data in cases.items(): (folder / (name + '.mss')).write_bytes(data)
             (folder / 'unknown-build.mss').write_bytes(archive(f7=0xABCDEF12))
-            (folder / 'valid-jp.mss').write_bytes(archive(f6=0x474D534A))
-            (folder / 'valid-us.mss').write_bytes(archive(f6=0x474D5345))
+            for region, game in (('jp', 0x474D534A), ('us', 0x474D5345), ('pal', 0x474D5350)):
+                for snapshot in (18, 19):
+                    (folder / f'valid-{region}-{snapshot}.mss').write_bytes(archive(snapshot, f6=game))
             with zipfile.ZipFile(folder / 'traversal.zip', 'w') as out:
                 out.writestr('../state.mss', valid)
             with zipfile.ZipFile(folder / 'duplicate.zip', 'w') as out:
@@ -159,10 +196,14 @@ function Fingerprint($file) { [Convert]::ToBase64String([IO.File]::ReadAllBytes(
 $valid=Join-Path $Fixtures 'valid.mss'
 $original=[IO.File]::ReadAllBytes($valid)
 $info=[MoonshineStateShare.Files]::Read($valid)
-Verify ($info.Region -eq 'PAL' -and $info.Snapshot -eq 18 -and $info.Build -eq '4D530011' -and $info.KnownBuildContract) 'Header metadata was not decoded'
-Verify ([MoonshineStateShare.Files]::Read((Join-Path $Fixtures 'valid-jp.mss')).Region -eq 'JP') 'JP metadata layout rejected'
-Verify ([MoonshineStateShare.Files]::Read((Join-Path $Fixtures 'valid-us.mss')).Region -eq 'US') 'US metadata layout rejected'
-Get-ChildItem -LiteralPath $Fixtures -Filter '*.mss' | Where-Object { $_.Name -notin @('valid.mss','valid-jp.mss','valid-us.mss','unknown-build.mss') } | ForEach-Object {
+Verify ($info.Region -eq 'PAL' -and $info.Snapshot -eq 19 -and $info.Build -eq '4D530011' -and $info.KnownBuildContract) 'Header metadata was not decoded'
+foreach ($snapshot in @(18,19)) {
+    foreach ($region in @('JP','US','PAL')) {
+        $checked=[MoonshineStateShare.Files]::Read((Join-Path $Fixtures ('valid-{0}-{1}.mss' -f $region.ToLowerInvariant(),$snapshot)))
+        Verify ($checked.Region -eq $region -and $checked.Snapshot -eq $snapshot) "Incorrect layout for $region snapshot $snapshot"
+    }
+}
+Get-ChildItem -LiteralPath $Fixtures -Filter '*.mss' | Where-Object { $_.Name -notlike 'valid*.mss' -and $_.Name -ne 'unknown-build.mss' } | ForEach-Object {
     $candidate=$_.FullName
     Reject { [MoonshineStateShare.Files]::Read($candidate) } ('Corruption accepted: '+$_.Name)
 }

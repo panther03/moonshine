@@ -7,6 +7,7 @@ PREFIX=r"""
 #include <cstring>
 #include <cstdio>
 #define MOONSHINE_GHOST_TRACE 1
+#define MOONSHINE_GHOST_TRACE_CONTROL 1
 static unsigned gameVersion=1;
 #define SUSAMUNE_GAME_VERSION gameVersion
 static unsigned char memory[256] __attribute__((aligned(32)));

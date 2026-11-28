@@ -49,7 +49,7 @@ static int value(struct GhostJson *j, unsigned depth) {
                 if (n == 'u') {
                     unsigned k;
                     for (k=0; k<4; ++k) if (j->pos == j->size || hex(j->text[j->pos++]) < 0) return -1;
-                } else if (!strchr("\"\\/bfnrt", n)) return -1;
+                } else if (!n || !strchr("\"\\/bfnrt", n)) return -1;
             }
         }
     } else {
@@ -125,7 +125,19 @@ int string(struct GhostJson *j, unsigned id, char *out, unsigned cap, int label)
 }
 int GhostServicePathValid(const char *path) {
     unsigned i, segment=0, dots=1, prefix=sizeof(GHOST_SERVICE_STORAGE)-1;
-    if (strncmp(path,GHOST_SERVICE_STORAGE,prefix)) return 0;
+    if (strncmp(path,GHOST_SERVICE_STORAGE,prefix)) {
+        if (strncmp(path,GHOST_SERVICE_API,sizeof(GHOST_SERVICE_API)-1)) return 0;
+        const char *id = path + sizeof(GHOST_SERVICE_API) - 1;
+        if (strncmp(id,"/ghosts/",8)) return 0;
+        id+=8;
+        for (i=0;i<36;++i) {
+            unsigned c=(unsigned char)id[i];
+            if (i==8 || i==13 || i==18 || i==23) {
+                if (c!='-') return 0;
+            } else if (hex(c)<0) return 0;
+        }
+        return !strcmp(id+36,"/raw") || !strcmp(id+36,"/msgt");
+    }
     for (i=prefix; i<384 && path[i]; ++i) {
         unsigned c=(unsigned char)path[i];
         if (!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||strchr("-._~/%",c))) return 0;
@@ -149,39 +161,57 @@ int GhostJsonParse(struct GhostJson *j,const void *data,unsigned size) {
     if(size>32768 || value(j,0)!=1 || j->tokens[0].type!='{')return 0;
     space(j);return j->pos==size;
 }
-int GhostServiceEntryValid(const struct GhostServiceEntry *e) {
-    return e->bytes >= SUSAMUNE_GHOST_FILE_HEADER_SIZE && e->bytes <= SUSAMUNE_GHOST_MAX_FILE_SIZE &&
+int GhostServiceDownloadValid(const struct GhostServiceEntry *e) {
+    const int trace=GhostServiceTracePath(e->path);
+    return e->bytes >= (trace?128u:SUSAMUNE_GHOST_FILE_HEADER_SIZE) &&
+        e->bytes <= (trace?GHOST_SERVICE_MSGT_MAX_BYTES:SUSAMUNE_GHOST_MAX_FILE_SIZE) &&
         GhostServicePathValid(e->path);
 }
-int GhostServiceParsePage(struct GhostJson *j, const void *data, unsigned size, struct GhostServicePage *page) {
-    unsigned i, items, v, cursor;
+int GhostServiceEntryValid(const struct GhostServiceEntry *e) {
+    return !GhostServiceTracePath(e->path) && GhostServiceDownloadValid(e);
+}
+int GhostServiceParsePageMode(struct GhostJson *j, const void *data, unsigned size,
+                              struct GhostServicePage *page,int admitTrace) {
+    unsigned i, items, v, cursor, seen=0;
     memset(page,0,sizeof(*page));
     j->text=data; j->size=size; j->pos=j->count=0;
     if (size > 32768 || value(j,0) != 1) return 0;
     space(j); if(j->pos!=size)return 0;
     if (!integer(j,field(j,1,"api_version"),&v)||v!=1 ||
-        !integer(j,field(j,1,"catalogue_schema"),&v)||v!=1 ||
+        !integer(j,field(j,1,"catalogue_schema"),&v) ||
         !integer(j,field(j,1,"total"),&page->total))return 0;
+    const int trace=admitTrace && v==2;
+    if(v!=1 && !trace)return 0;
+    const int legacyOnly=admitTrace && !trace;
+    page->reserved=trace?GHOST_SERVICE_CAN_DOWNLOAD_MSGT:legacyOnly?GHOST_SERVICE_LEGACY_CATALOGUE:0;
     items=field(j,1,"items"); cursor=field(j,1,"next_cursor");
     if(!items || j->tokens[items-1].type!='[' || !cursor)return 0;
     if(j->tokens[cursor-1].type!='n' && !string(j,cursor,page->next,sizeof(page->next),0))return 0;
     for(i=items+1;i<j->tokens[items-1].next;i=j->tokens[i-1].next){
         struct GhostServiceEntry *e;
-        unsigned file, author, timing, k; char sha[65], url[448];
+        unsigned file, author, timing, download, k, format; char sha[65], url[448], magic[5];
         static const char origin[]="https://" GHOST_SERVICE_HOST;
-        if(page->count==GHOST_SERVICE_PAGE_COUNT)return 0;
-        e=&page->entries[page->count++];
+        if(seen++==GHOST_SERVICE_PAGE_COUNT || j->tokens[i-1].type!='{')return 0;
+        // A trace request cannot use legacy rows, including their archive URLs.
+        if(legacyOnly)continue;
+        format=field(j,i,"format");
+        const int msgt=string(j,field(j,format,"magic"),magic,sizeof(magic),0) && !strcmp(magic,"MSTR");
+        if(msgt!=trace)continue;
+        if(trace && (!integer(j,field(j,format,"version"),&v)||v!=3))continue;
+        e=&page->entries[page->count];
         file=field(j,i,"file"); author=field(j,i,"author"); timing=field(j,i,"timing");
+        download=field(j,file,"raw");
+        if(!download)download=field(j,file,"download_url");
         if(!string(j,field(j,i,"title"),e->title,sizeof(e->title),1)||
            !string(j,field(j,i,"id"),e->id,sizeof(e->id),0)||
            !string(j,field(j,author,"username"),e->author,sizeof(e->author),1)||
            !string(j,field(j,file,"sha256"),sha,sizeof(sha),0)||strlen(sha)!=64||
            !integer(j,field(j,file,"byte_length"),&e->bytes)||
-           !string(j,field(j,file,"download_url"),url,sizeof(url),0)||
+           !string(j,download,url,sizeof(url),0)||
            strncmp(url,origin,sizeof(origin)-1))return 0;
         if(strlen(url+sizeof(origin)-1)>=sizeof(e->path))return 0;
         strcpy(e->path,url+sizeof(origin)-1);
-        if(!GhostServiceEntryValid(e))return 0;
+        if(GhostServiceTracePath(e->path)!=trace || !GhostServiceDownloadValid(e))return 0;
         for(k=0;k<32;++k){int a=hex(sha[k*2]),b=hex(sha[k*2+1]);if(a<0||b<0)return 0;e->sha256[k]=(a<<4)|b;}
         e->resultQf=SUSAMUNE_GHOST_RESULT_QF_NONE;
         v=field(j,timing,"result_qf");
@@ -189,8 +219,27 @@ int GhostServiceParsePage(struct GhostJson *j, const void *data, unsigned size, 
            (!integer(j,v,&e->resultQf) || e->resultQf>SUSAMUNE_GHOST_QF_MAX)) ||
            !integer(j,field(j,timing,"duration_qf"),&e->durationQf) ||
            e->durationQf>SUSAMUNE_GHOST_QF_MAX)return 0;
+        ++page->count;
     }
     page->magic=GHOST_SERVICE_PAGE_MAGIC; return 1;
+}
+int GhostServiceParsePage(struct GhostJson *j,const void *data,unsigned size,struct GhostServicePage *page) {
+    return GhostServiceParsePageMode(j,data,size,page,0);
+}
+int GhostServiceMsgtUploadSupported(struct GhostJson *j, const void *data, unsigned size) {
+    unsigned list, i;
+    if (!GhostJsonParse(j, data, size)) return 0;
+    list = field(j, 1, "formats");
+    if (!list || j->tokens[list-1].type != '[') return 0;
+    for (i = list+1; i < j->tokens[list-1].next; i = j->tokens[i-1].next) {
+        char magic[5], extension[6];
+        unsigned version;
+        if (string(j, field(j, i, "magic"), magic, sizeof(magic), 0) && !strcmp(magic, "MSTR") &&
+            string(j, field(j, i, "extension"), extension, sizeof(extension), 0) && !strcmp(extension, ".msgt") &&
+            integer(j, field(j, i, "current_version"), &version) && version == 3)
+            return 1;
+    }
+    return 0;
 }
 int GhostServiceRouteSortSupported(struct GhostJson *j,const void *data,unsigned size) {
     unsigned list,i;

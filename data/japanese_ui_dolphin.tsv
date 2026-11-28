@@ -1,16 +1,16 @@
 # Console key	Dolphin key	Dolphin translation
-Choose a memory slot here, or press Y on an SD file.	Choose a memory slot here, or press Y on a file.	メモリー枠を選ぶか、ファイルでYを押してください。
-Choose a memory slot with A or C-stick; choose SD files on the SD page.	A or C-stick: choose a memory slot. Files: browse saved states.	A・Cでメモリー枠を選択。ファイルはファイル一覧から。
+Choose a memory slot here, or press Y on an SD file.	Choose a memory slot here, or press Y on a file.	メモリー枠を選択。ファイルはY。
+Choose a memory slot with A or C-stick; choose SD files on the SD page.	A or C-stick: choose a memory slot. Files: browse saved states.	A・Cでメモリー枠を選択。ファイルは一覧から。
 Choose a memory state, or save and browse SD states.	Choose a memory state, or save and browse files.	メモリステートを選択。またはファイルに保存・読込。
 Delete this SD state?	Delete this saved state?	このステートを削除しますか？
 Deleting the SD project. Memory checkpoints stay.	Deleting the file. Memory checkpoints stay.	ファイルのTASを削除中です。メモリの中間地点は残ります。
-Finishing the SD transfer; please wait	Finishing the file transfer; please wait	ファイル転送を終了しています。お待ちください。
+Finishing the SD transfer; please wait	Finishing the file transfer; please wait	ファイル転送を終了中。
 Finishing the SD update...	Finishing the file update...	ファイルの更新を終了しています...
 Keep the SD card connected until this finishes.	Keep Dolphin open until this finishes.	完了までDolphinを閉じないでください。
 Name SD state	Name saved state	ステートに名前を付ける
 Name a new SD file from the Save to memory slot.	Name a new file from the Save to memory slot.	「保存先」のステートに名前を付けてファイルへ保存。
 No more SD states	No more saved states	これ以上ステートはありません。
-Opening TAS and checkpoints. Keep SD connected.	Opening TAS and checkpoints. Keep Dolphin open.	TASと中間地点を読込中です。ファイルを抜かないでください。
+Opening TAS and checkpoints. Keep SD connected.	Opening TAS and checkpoints. Keep Dolphin open.	TAS読込中。Dolphinを閉じないでください。
 Removes this file from SD. Memory states stay saved.	Deletes the file. Memory states stay saved.	ファイルを削除。メモリステートは保持。
 Rename SD state	Rename saved state	ステートの名前変更
 Replaces the Save to memory slot. The SD file stays saved.	Replaces the Save to slot. The file stays saved.	「保存先」の枠を上書き。ファイルは保持。
@@ -27,6 +27,6 @@ TAS changed on SD; open it again.	TAS file changed; open it again.	ファイル�
 TAS could not be opened or saved. Existing SD projects are safe.	Could not open or save TAS. Existing files are safe.	TAS読込・保存失敗。ファイルの既存TASは保持。
 TAS deleted from SD. Memory checkpoints were kept.	TAS file deleted. Memory checkpoints were kept.	ファイルのTASを削除。メモリの中間地点は保持。
 TAS recording, Beginning and checkpoints saved to SD.	TAS recording, Beginning and checkpoints saved.	入力記録・開始地点・中間地点をファイルに保存済み。
-TAS renamed on SD.	TAS file renamed.	ファイル上のTASの名前を変更しました。
+TAS renamed on SD.	TAS file renamed.	TASの名前を変更しました。
 Exporting .smsghost file	Close Dolphin; use manage_data.py export-ghost	終了後、PCの書き出しツールを使用。
 {A} Select  {C} L{SLASH}R Section  {X} Delete  {Z} Export	{A} Select  {C} L{SLASH}R Section  {X} Delete  {Z} Export help	{A} 選択 {C} 左右:区間 {X} 削除 {Z} 書出方法

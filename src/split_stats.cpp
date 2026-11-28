@@ -9,6 +9,7 @@
 #include <Dolphin/string.h>
 
 #include "susamune/creation.hxx"
+#include "susamune/extra_hud_styles.h"
 #include "susamune/ghost_storage.h"
 #include "susamune/iling.hxx"
 #include "susamune/mem2_map.h"
@@ -354,21 +355,24 @@ void endAttempt() {
     if (sState->flags & FLAG_DIRTY) markDirty(true);
 }
 
-void formatDelta(s32 deltaQf, char *out, u32 size) {
-    if (deltaQf == 0) {
+void formatDeltaMagnitude(bool faster, u32 qf, char *out, u32 size) {
+    if (qf == 0) {
         snprintf(out, size, "0.000");
         return;
     }
-    const char sign = deltaQf < 0 ? '-' : '+';
-    const u32 qf = deltaQf < 0 ? (u32)-deltaQf : (u32)deltaQf;
-    const u32 millis = (qf * 1001u) / 120u;
-    if (millis < 60000u) {
-        snprintf(out, size, "%c%lu.%03lu", sign, millis / 1000u,
-                 millis % 1000u);
-    } else {
-        snprintf(out, size, "%c%lu:%02lu.%03lu", sign, millis / 60000u,
-                 (millis / 1000u) % 60u, millis % 1000u);
-    }
+    const char sign = faster ? '-' : '+';
+    // Keep the 1001/120 clock exact across a full unsigned playlist duration.
+    const u32 remainderMs = (qf % 120000u) * 1001u / 120u;
+    const u32 seconds = qf / 120000u * 1001u + remainderMs / 1000u;
+    const u32 ms = remainderMs % 1000u;
+    if (seconds < 60u)
+        snprintf(out, size, "%c%lu.%03lu", sign, seconds, ms);
+    else
+        snprintf(out, size, "%c%lu:%02lu.%03lu", sign, seconds / 60u, seconds % 60u, ms);
+}
+
+void formatDelta(s32 deltaQf, char *out, u32 size) {
+    formatDeltaMagnitude(deltaQf < 0, deltaQf < 0 ? 0u - (u32)deltaQf : (u32)deltaQf, out, size);
 }
 
 void armOverlay(OverlayColor color, bool havePb, s32 deltaQf,
@@ -880,7 +884,7 @@ bool draw(Menu *menu) {
 
     char anchor[20];
     formatAnchorQf(sState->overlayAnchorQf, anchor, sizeof(anchor));
-    gQftDisplay.draw(menu, anchor);
+    gQftDisplay.drawHud(menu, anchor);
     CreationStyle style;
     char layoutText[sizeof(sState->overlayText)];
     const bool customPlus = sState->overlayText[0] == '+';
@@ -896,12 +900,7 @@ bool draw(Menu *menu) {
     if (!gQftDisplay.adjacentStyle(anchor, deltaLayout, &style)) {
         return true;
     }
-    static const u8 kColors[][3] = {
-        {245, 95, 85},
-        {245, 248, 255},
-        {120, 220, 150},
-        {255, 196, 40},
-    };
+    static const u8 kColors[][3] = MOONSHINE_LEVEL_SPLIT_COLOURS;
     const u8 color = sState->overlayColor < 4 ? sState->overlayColor : 1;
     if (customPlus) {
         drawPositiveDelta(menu, style, kColors[color], sState->overlayText,
@@ -911,6 +910,36 @@ bool draw(Menu *menu) {
     Creation::drawTextBox(menu, style, &kColors[color], 1,
                           sState->overlayText, true);
     return true;
+}
+
+void drawStageDeltaText(Menu *menu, const char *text, unsigned color) {
+    if (color > OVERLAY_GOLD) color = OVERLAY_WHITE;
+    const auto &cfg = MOONSHINE_HUD_STYLES_LIVE->entries[MOONSHINE_HUD_STAGE_DELTA];
+    const auto &style = *reinterpret_cast<const CreationStyle *>(&cfg.x);
+    if (text[0] == '+') {
+        char layout[20];
+        strncpy(layout, text, sizeof(layout));
+        layout[sizeof(layout) - 1] = '\0';
+        layout[0] = 'P';
+        drawPositiveDelta(menu, style, cfg.rgb[color], text, layout);
+    } else {
+        Creation::drawTextBox(menu, style, &cfg.rgb[color], 1, text);
+    }
+}
+
+void drawStageDelta(Menu *menu) {
+    if (!menu || menu->shown() || !MOONSHINE_HUD_STYLES_LIVE->showStageDelta) return;
+    u32 current, prior;
+    bool gold;
+    if (!StageLoader::shineDelta(current, prior, gold)) return;
+    char text[20] = "--";
+    unsigned color = OVERLAY_WHITE;
+    if (prior != SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET) {
+        const bool faster = current < prior;
+        formatDeltaMagnitude(faster, faster ? prior - current : current - prior, text, sizeof(text));
+        color = gold ? OVERLAY_GOLD : faster ? OVERLAY_GREEN : current > prior ? OVERLAY_RED : OVERLAY_WHITE;
+    }
+    drawStageDeltaText(menu, text, color);
 }
 
 }  // namespace SplitStats

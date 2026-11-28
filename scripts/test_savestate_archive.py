@@ -34,6 +34,18 @@ Guard::~Guard(){if(mHeld==1){if(!held)++errors;held=false;++releases;}}
 }
 static void feedback(const char*,const char*){}
 static const char *kTransferWaitText="Wait for SD transfer";
+static const char *kOldSnapshotText="Savestate is from another build";
+static const u32 kSnapshotVersion=19;
+#define STORAGE_TEXT(wii,dolphin) wii
+static bool sOrdinaryRamLoad;
+enum {SETTING_EXPERIMENTAL_RAM_LOAD};
+struct Settings {bool getBool(int){return false;}}gSettings;
+namespace GhostRecording {
+template<class T>bool importCheckpoint(const T&trace){return !trace.magic;}
+bool checkpointSaved(unsigned,unsigned,bool){return true;}
+void abandonCheckpoint(){}
+}
+
 extern "C" void *memcpy(void*d,const void*s,__SIZE_TYPE__ n){u8*a=(u8*)d;const u8*b=(const u8*)s;while(n--)*a++=*b++;return d;}
 extern "C" void *memset(void*d,int c,__SIZE_TYPE__ n){u8*a=(u8*)d;while(n--)*a++=(u8)c;return d;}
 extern "C" void *memmove(void*d,const void*s,__SIZE_TYPE__ n){u8*a=(u8*)d;const u8*b=(const u8*)s;
@@ -48,7 +60,7 @@ static StateSlotPool sPool;
 static StatePoolMemory sPoolMemory={{banks[0],banks[1]},{50000,50000}};
 namespace PracticeSession{struct SavestateData{u32 flags,stateKey[2],originKey[2],frames;};
 enum{kMaxFrames=4096,SAVED_PAD=1,SAVED_RNG=2,SAVED_TAKE=4};}
-struct StoredState {u32 generation,rawSize,packedSize,adler32,metadataTag;PracticeSession::SavestateData practice;};
+struct StoredState {u32 generation,rawSize,packedSize,adler32,metadataTag;PracticeSession::SavestateData practice;struct{u32 magic;} trace;};
 static StoredState sSlots[3],sCandidate,returned;
 static u32 sDiskSlot,sDiskGeneration,sDiskPoolUsed,sDiskScene,sDurableSlots;
 static u32 sPackedChecksums[3],fullDecodes,verifiedDecodes,policyBytes;
@@ -151,6 +163,7 @@ __declspec(dllexport) void reset(const void*packed,u32 packedSize,u32 raw,u32 ad
  StateStorage::result={};StateStorage::result.token={1};StateStorage::result.command=SUSAMUNE_STATE_CMD_IMPORT;
  StateStorage::result.status=SUSAMUNE_STATE_OK;StateStorage::result.metadata=&returned;
  StateStorage::result.header.metadataSize=sizeof(returned);
+ StateStorage::result.header.snapshotVersion=kSnapshotVersion;
  StateStorage::result.header.payloadCrc=SusamuneStateCrc(packed,packedSize);
  u32 first=packedSize<4096?packedSize:4096;memcpy(staging,packed,first);
  StatePoolMemoryCopyIn(&sPoolMemory,sPool.used,(const u8*)packed+first,packedSize-first);
@@ -234,7 +247,7 @@ class SavestateArchiveTests(unittest.TestCase):
                      'bool SavestateManager::takeTransferResult('):
             source+=function_source(SOURCE,name)
         load=function_source(SOURCE,'bool SavestateManager::loadSlot(')
-        work_guard=load[load.index('    StateWorkLease::Guard work(!fromSD);'):
+        work_guard='const bool poolOnly=false;\n'+load[load.index('    StateWorkLease::Guard work(!fromSD && !poolOnly);'):
                         load.index('    const u8 previousDirectorState')].replace('return false;', 'return 99;')
         spans=load[load.index('    StateCodec::ReadSpan compressed['):
                    load.index('    StateCodec::WriteSpan destinations[')]
@@ -528,8 +541,9 @@ extern "C" __declspec(dllexport) u32 restorePayload(u32 slot,u32 direct,void*out
             ['if (!fromSD) rebaseMissionStopwatch(restoreStarted);']*2,
             'Profile and decode failures must leave direct SD timing to its queue owner')
         process=function_source(SOURCE,'void SavestateManager::processPendingLoad()')
-        self.assertIn('if (!restored) {\n            rebaseMissionStopwatch(sDiskStarted);',process)
-        self.assertEqual(process.count('if (!restored) {\n            rebaseMissionStopwatch(sDiskStarted);'),1)
+        failure = process.split('if (!restored) {', 1)[1].split('}', 1)[0]
+        self.assertEqual(failure.count('rebaseMissionStopwatch(sDiskStarted);'),1)
+        self.assertIn('GhostRecording::cancelCheckpointLoad();',failure)
 
     def test_rename_and_delete_touch_only_matching_selected_sd_identity_after_success(self):
         header=(ROOT/'include/susamune/state_storage.h').read_text()

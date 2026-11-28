@@ -63,7 +63,7 @@ API void depart(){onDeparture();}
 API void setup(){onStageSetup();}
 '''
         main = (ROOT / "src/main.cpp").read_text()
-        direct_start = main.index("int state = director->direct();")
+        direct_start = main.index("const bool advanced=GhostWorldRuntime::beforeDirect(freeze,")
         direct_fragment = main[direct_start:main.index("// Exit Area is identified", direct_start)]
         setup_start = main.index("director->setupObjects();")
         setup_fragment = main[setup_start:main.index("SplitEvents::onStageSetup(director);", setup_start)]
@@ -71,9 +71,23 @@ API void setup(){onStageSetup();}
 namespace FinishBreakdown {
 void onDeparture(){::onDeparture();}void onStageSetup(){::onStageSetup();}
 }
-struct TApplication {enum{CONTEXT_DIRECT_MAIN_LOOP=1};};
+struct TApplication {
+ enum{CONTEXT_DIRECT_MAIN_LOOP=1,CONTEXT_DIRECT_STAGE=5};
+ struct Scene{int mAreaID,mEpisodeID;} mNextScene;
+} gpApplication;
+enum{MS_LOAD_COMMIT,MS_LOAD_OBJECTS_END};
+namespace LoadingTrace {void mark(int,unsigned=0){}}
+namespace GhostFludd {void beginFrame(){}}
+struct TMarDirector;
+namespace GhostWorldRuntime {
+bool beforeDirect(bool,bool,int){return true;}
+void afterDirect(){}
+void drawHeldStage(TMarDirector *, unsigned){}
+void prepareStartDeparture(){}
+}
 int rawAppState;
 struct TMarDirector {
+ enum {STATE_NORMAL=4};
  int mCurState,mAreaID,mEpisodeID,_260;
  int direct(){return rawAppState;}
  void setupObjects(){now+=400;}
@@ -85,6 +99,9 @@ void cancelPending(bool){++cancellations;}
 }
 void restoreRetailPad(int,int){}
 namespace PracticeSession {void endFrozenDirector(){}void afterDirect(int,bool){}void seekAfterDirect(){}}
+struct TMario {u16 mPerformFlags;};
+static TMario *gpMarioOriginal;
+namespace GhostComparisonNative {void departed(){}}
 namespace Ghost {void afterDirect(int){}}
 namespace WallkickDisplay {void afterDirect(bool){}}
 namespace MovementDisplay {void afterDirect(bool){}}
@@ -92,7 +109,7 @@ namespace MovementTimingDisplay {void afterDirect(bool){}}
 namespace GameplayPolish {void afterDirect(){}}
 enum{SUSAMUNE_CRASH_EVENT_SETUP_RETURN};
 namespace CrashReport {void note(int,u32,int){now+=1000;}}
-namespace ILing {void onStageSetup(){now+=1000;}}
+namespace ILing {void onStageSetup(){now+=1000;}void onDeparture(){}}
 namespace Records {enum Area{OLD,NEW};Area classifyArea(int){return NEW;}}
 namespace RecordsPersistence {void checkpoint(){now+=1000;}}
 void featuresOnStageLoad(){now+=1000;}
@@ -106,8 +123,8 @@ API void integrationReset(){
 }
 API int mainDirect(int returned,int held,int frozen,int disabled,int retailExit){
  rawAppState=returned;LevelWarp::held=held;gSettings.disableWarps=disabled;WarpWheel::retailExit=retailExit;
- TMarDirector *director=&integrationDirector;
- bool suppressPad=false,freeze=frozen,menuOwnsRetailPad=false,stateDiskBusy=false,marioActive=true;
+ TMarDirector *director=&integrationDirector,*stageDirector=director;
+ bool suppressPad=false,freeze=frozen,menuOwnsRetailPad=false,stateDiskBusy=false,marioActive=true,comparisonViewing=false;
  int retailPad=0,retailInput=0,heldDirectorState=4;
 '''
         integration += direct_fragment + r'''

@@ -6,10 +6,9 @@ import tempfile
 import unittest
 import zlib
 
-from mod_transport import encode_quick
 from test_practice_tape import function_source
 from test_state_codec import Guarded, Result
-from test_state_store import StoreCodec, StorePool, Identity
+from test_state_store import StoreCodec, StorePool, Identity, encode_quick
 from test_timewarp_staged_transaction import StageHarness
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,9 +19,19 @@ FIXTURE = r'''
 #include "susamune/state_pool_memory.h"
 #include "susamune/state_import.hxx"
 typedef unsigned int u32; typedef unsigned char u8; typedef long long OSTime;
+#define STORAGE_TEXT(wii,emu) wii
+static const char*kOldSnapshotText="Archived state is incompatible";
+struct TraceSidecar {u32 magic;};
+namespace GhostRecording {
+ bool checkpointExport(TraceSidecar &trace){return !trace.magic;}
+ bool importCheckpoint(const TraceSidecar&trace){return !trace.magic;}
+ bool checkpointSaved(unsigned,unsigned,bool captured){return !captured;}
+ void abandonCheckpoint(){}
+ const char*statusText(){return "No ghost checkpoint";}
+}
 namespace PracticeSession {struct SavestateData{u32 flags,stateKey[2],originKey[2],frames;};}
 struct Header {u32 magic;u8 area_id,episode_id,pad[2];};
-struct StoredState {Header header;u8 sidecars[128];PracticeSession::SavestateData practice;
+struct StoredState {Header header;u8 sidecars[128];PracticeSession::SavestateData practice;TraceSidecar trace;
  u32 archiveProfile,generation,rawSize,packedSize,adler32,parentEpisode,metadataTag;};
 struct SavestateManager {
  enum{kSlotCount=3};bool mLoadPending;u32 mLoadWaitFrames;

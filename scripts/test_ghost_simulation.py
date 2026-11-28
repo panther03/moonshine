@@ -7,10 +7,18 @@ class GhostSimulationTests(unittest.TestCase):
         if not compiler:self.skipTest('host C++ compiler unavailable')
         source=(ROOT/'src/ghost_simulation.cpp').read_text()
         source=re.sub(r'^#include .*\n','',source,flags=re.M)
+        settings=(ROOT/'src/settings.cpp').read_text()
+        setting_edits='\n'.join(re.search(pattern, settings, re.M | re.S).group()
+            for pattern in (r'^bool replayLocksSetting\(.*?^}', r'^void Settings::set\(.*?^}',
+                            r'^void Settings::cycle\(.*?^}'))
         header=(ROOT/'include/susamune/ghost_simulation.hxx').read_text()
         header=re.sub(r'^#include .*\n|^#pragma once\n','',header,flags=re.M)
         validator=(ROOT/'include/susamune/ghost_simulation_settings.h').read_text()
         setting_list=(ROOT/'include/susamune/settings_list.h').read_text()
+        setting_header=(ROOT/'include/susamune/settings.hxx').read_text()
+        setting_ids=re.search(r'^#define SUSAMUNE_SETTING_ENUM.*?^#undef SUSAMUNE_SETTING_ENUM',
+                              setting_header,re.M|re.S).group()
+        timer_flag=re.search(r'static constexpr u8 kTwoDecimalTimers = .*?;', setting_header).group()
         shim=r'''
 #include <cassert>
 #include <cstring>
@@ -23,17 +31,30 @@ class GhostSimulationTests(unittest.TestCase):
 #endif
 using u8=unsigned char;using u32=unsigned;using f32=float;
 SETTINGS
-#define SETTING_ENUM(id,key) id,
-enum SettingId { SUSAMUNE_SETTING_LIST(SETTING_ENUM) SETTING_COUNT };
-#undef SETTING_ENUM
 enum {SETTINGS_SAVE_PENDING=1};static int refuseOnce=-1;
-struct Settings {u8 values[SETTING_COUNT];u8 get(SettingId id)const{return values[id];}
- int saveState()const{return 0;}bool setTransient(SettingId id,u8 value){if(refuseOnce==id){refuseOnce=-1;return false;}values[id]=value;return true;}
+static struct { unsigned char showStageDelta; } extraHud;
+#define MOONSHINE_HUD_STYLES_LIVE (&extraHud)
+struct Settings {
+ TIMER_FLAG
+ u8 mValues[SETTING_COUNT];bool mDirty;
+ u8 get(SettingId id)const{return mValues[id];}
+ int saveState()const{return 0;}bool setTransient(SettingId id,u8 value){if(refuseOnce==id){refuseOnce=-1;return false;}mValues[id]=value;return true;}
+ void set(SettingId,u8);
+ void cycle(SettingId,int);
+ void markDirty(){mDirty=true;}
 } gSettings;
+static const int kSettingDescs[SETTING_COUNT]={};
+static int choiceCount(int){return 4;}
+static bool watchSettings;
+namespace GhostWorldRuntime {bool temporarySettings(){return watchSettings;}}
+static int pineappleEdits;
+namespace ILing {void toggleSirenaPineapple(){++pineappleEdits;}}
+struct Menu {int refused;void toast(const char *msg){assert(strcmp(msg,"Stop watching")==0);++refused;}};
+static Menu menu;static Menu *gMenu=&menu;
 static u8 patterns[3]={1,3,4};static bool suppressText,fastForward,freeCamera;static float cadence=60;
 static u32 stickMode=1;
 #define SUSAMUNE_MEM1_ADDR(j,u,p) reinterpret_cast<__UINTPTR_TYPE__>(&stickMode)
-namespace StageLoader {bool fastTextSuppressed(){return suppressText;}}
+namespace GhostStageContext {bool fastTextSuppressed(){return suppressText;}}
 namespace PracticeSession {bool freeCamera(){return ::freeCamera;}}
 namespace PatternSelector {void copyPatterns(u8 out[3]){memcpy(out,patterns,3);}void setPatternsTransient(const u8 in[3]){memcpy(patterns,in,3);}}
 bool actionsFastForwardActive(){return fastForward;}
@@ -45,7 +66,7 @@ struct CPolarSubCamera {char pad[0x50];int mode;char more[0x258-0x54];short mAng
 struct TMarDirector {bool _260;};
 static TMario*gpMarioOriginal;static CPolarSubCamera*gpCamera;static TMarDirector*gpMarDirector,*activeDirector;
 namespace RetailInput {TMarDirector*stageDirector(){return activeDirector;}}
-'''.replace('\nSETTINGS\n','\n'+setting_list+'\n')
+'''.replace('\nSETTINGS\n','\n'+setting_list+'\n'+setting_ids+'\n').replace('TIMER_FLAG',timer_flag)
         main=r'''
 static unsigned word(const unsigned char*p){return unsigned(p[0])<<24|unsigned(p[1])<<16|unsigned(p[2])<<8|p[3];}
 int main(){
@@ -54,14 +75,17 @@ int main(){
  assert(SusamuneGhostSimulationSettingsValid(a.bytes));
  assert(a.bytes[SIRENA_PINEAPPLE_REMOVED]==255&&a.bytes[PATTERN_0]==1&&a.bytes[PATTERN_1]==3&&a.bytes[PATTERN_2]==4);
  assert(word(a.bytes+CADENCE_F32_BE)==0x42700000&&word(a.bytes+STICK_MODE_U32_BE)==1);
- gSettings.values[SETTING_FAST_TEXT]=1;capture(a);assert(a.bytes[EFFECTIVE_FAST_TEXT]==1);
+ gSettings.mValues[SETTING_FAST_TEXT]=1;capture(a);assert(a.bytes[EFFECTIVE_FAST_TEXT]==1);
  suppressText=true;capture(b);assert(b.bytes[FAST_TEXT]==1&&b.bytes[EFFECTIVE_FAST_TEXT]==0&&memcmp(&a,&b,sizeof(a)));
- a=b;gSettings.values[SETTING_GHOST_OPACITY]=3;capture(b);assert(!memcmp(&a,&b,sizeof(a)));
+ a=b;gSettings.mValues[SETTING_GHOST_OPACITY]=3;capture(b);assert(!memcmp(&a,&b,sizeof(a)));
+ gSettings.cycle(SETTING_STAGE_DELTA,1);capture(b);
+ assert(extraHud.showStageDelta && gSettings.mDirty && !memcmp(&a,&b,sizeof(a)));
+ gSettings.mDirty=false;
  TFlagManager flags={true};TFlagManager::smInstance=&flags;capture(a);assert(a.bytes[SIRENA_PINEAPPLE_REMOVED]==1&&flags.removed);
- gSettings.values[SETTING_GAMEPLAY_SPEED]=33;gSettings.values[SETTING_GELATO_BLUE_BIRD_PATTERN]=4;fastForward=true;freeCamera=true;patterns[2]=2;
- unsigned char before[SETTING_COUNT];memcpy(before,gSettings.values,sizeof(before));capture(a);
+ gSettings.mValues[SETTING_GAMEPLAY_SPEED]=33;gSettings.mValues[SETTING_GELATO_BLUE_BIRD_PATTERN]=4;fastForward=true;freeCamera=true;patterns[2]=2;
+ unsigned char before[SETTING_COUNT];memcpy(before,gSettings.mValues,sizeof(before));capture(a);
  assert(a.bytes[GAMEPLAY_SPEED]==33&&a.bytes[GELATO_BLUE_BIRD_PATTERN]==4&&a.bytes[PATTERN_2]==2&&a.bytes[FAST_FORWARD_ACTIVE]&&a.bytes[FREE_CAMERA_ACTIVE]);
- assert(!memcmp(before,gSettings.values,sizeof(before))&&stickMode==1&&cadence==60&&flags.removed&&patterns[2]==2);
+ assert(!memcmp(before,gSettings.mValues,sizeof(before))&&stickMode==1&&cadence==60&&flags.removed&&patterns[2]==2);
  assert(a.bytes[47]==0);for(unsigned i=56;i<64;++i)assert(a.bytes[i]==0);
  assert(SusamuneGhostSimulationSettingsValid(a.bytes));
  for(unsigned i=0;i<64;++i){b=a;b.bytes[i]=255;if(i!=46 && (i<48 || i>=52))assert(!SusamuneGhostSimulationSettingsValid(b.bytes));}
@@ -72,9 +96,27 @@ int main(){
  unsigned char originalPatterns[3];memcpy(originalPatterns,patterns,3);
  SettingsLease lease={};assert(sizeof(lease)==44);assert(beginSettings(lease,requested.bytes));
  assert(patterns[0]==2&&patterns[1]==1&&patterns[2]==4);assert(!beginSettings(lease,requested.bytes));
- restoreSettings(lease);assert(!lease.active&&!memcmp(originalPatterns,patterns,3));assert(!memcmp(before,gSettings.values,sizeof(before)));
+ watchSettings=lease.active;
+ gSettings.set(SETTING_FAST_TEXT,0);
+ gSettings.cycle(SETTING_PATTERN_SELECTOR,1);
+ gSettings.cycle(SETTING_SIRENA_PINEAPPLE,1);
+ assert(gSettings.get(SETTING_FAST_TEXT)==1&&gSettings.get(SETTING_PATTERN_SELECTOR)==0);
+ assert(menu.refused==3&&!pineappleEdits&&!gSettings.mDirty);
+ gSettings.cycle(SETTING_GHOST_OPACITY,-1);
+ assert(gSettings.get(SETTING_GHOST_OPACITY)==2&&gSettings.mDirty);
+ before[SETTING_GHOST_OPACITY]=2;
+ Snapshot priorPrecision;capture(priorPrecision);
+ gSettings.cycle(SETTING_TIMER_DECIMALS,1);
+ assert(gSettings.get(SETTING_FAVORITES_EXTRA_8)==Settings::kTwoDecimalTimers);
+ capture(b);assert(!memcmp(&b,&priorPrecision,sizeof(b)));
+ before[SETTING_FAVORITES_EXTRA_8]=Settings::kTwoDecimalTimers;
+ restoreSettings(lease);watchSettings=lease.active;
+ assert(!lease.active&&!memcmp(originalPatterns,patterns,3));assert(!memcmp(before,gSettings.mValues,sizeof(before)));
+ gSettings.cycle(SETTING_FAST_TEXT,-1);gSettings.cycle(SETTING_SIRENA_PINEAPPLE,1);
+ assert(gSettings.get(SETTING_FAST_TEXT)==0&&pineappleEdits==1&&menu.refused==3);
+ before[SETTING_FAST_TEXT]=0;
  refuseOnce=SETTING_FLUDD_SECRETS;assert(!beginSettings(lease,requested.bytes));
- assert(!lease.active&&!memcmp(originalPatterns,patterns,3)&&!memcmp(before,gSettings.values,sizeof(before)));
+ assert(!lease.active&&!memcmp(originalPatterns,patterns,3)&&!memcmp(before,gSettings.mValues,sizeof(before)));
  requested.bytes[PATTERN_0]=5;assert(!beginSettings(lease,requested.bytes));assert(!memcmp(originalPatterns,patterns,3));
  void*ram;
 #ifdef _WIN32
@@ -107,7 +149,7 @@ int main(){
 }
 '''
         with tempfile.TemporaryDirectory(dir=ROOT/'build',prefix='ghost-simulation-') as folder:
-            d=pathlib.Path(folder);(d/'test.cpp').write_text(shim+validator+header+source+main)
+            d=pathlib.Path(folder);(d/'test.cpp').write_text(shim+validator+header+source+setting_edits+main)
             env=dict(os.environ,PATH=str(pathlib.Path(compiler).parent)+os.pathsep+os.environ.get('PATH',''))
             subprocess.run([compiler,'-std=c++17','-O2',str(d/'test.cpp'),'-o',str(d/'test.exe')],check=True,env=env)
             subprocess.run([str(d/'test.exe')],check=True,env=env)

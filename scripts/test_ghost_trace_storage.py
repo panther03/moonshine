@@ -10,6 +10,8 @@ ADAPTER=r'''
 #include "susamune/ghost_trace_stream_storage.h"
 #include "susamune/ghost_trace_prepare.h"
 #include "susamune/ghost_trace_checkpoint.h"
+#include "susamune/ghost_trace_share_file.h"
+const char *GhostTraceImportSource(unsigned, unsigned, unsigned, const struct MsTraceSharedFile **);
 #include "susamune/ghost_state_reference.h"
 #ifndef TRACE_READER_INTEGRATION
 static void GhostTraceReadStorageInit(unsigned nonce){(void)nonce;}
@@ -29,7 +31,8 @@ static unsigned char traceBuffers[2][MS_TRACE_BUFFER_BYTES+64];
 static unsigned char traceWork[MS_TRACE_PACK_WORK_BYTES+64] __attribute__((aligned(32)));
 #undef MS_TRACE_PACK_WORK_PHYS
 #define MS_TRACE_PACK_WORK_PHYS ((__UINTPTR_TYPE__)(traceWork+32))
-static int f_truncate(FIL*f){struct TestFile*v=&testFiles[f->index];if(!v->writable||f->position>v->size)return FR_DENIED;v->size=f->position;return FR_OK;}
+static unsigned truncateFailure;
+static int f_truncate(FIL*f){struct TestFile*v=&testFiles[f->index];if(truncateFailure||!v->writable||f->position>v->size)return FR_DENIED;v->size=f->position;return FR_OK;}
 static unsigned testAdmit=1,clockTick,closeFailure,renameFailure,testStatePending,testClusterBytes=32768;
 static int f_close(FIL *f){return closeFailure?FR_DISK_ERR:fixture_close(f);}
 static int f_rename_char(const char*a,const char*b){return renameFailure?FR_DISK_ERR:fixture_rename(a,b);}
@@ -44,11 +47,12 @@ static void DIUpdateRegisters(void){if(pendingDisc){pendingDisc=0;DI_IRQ=1;DILas
 '''
 EXPORTS=r'''
 __declspec(dllexport) void reset(void){
- testCount=writeCount=writeBytes=clockTick=closeFailure=renameFailure=0;
+ testCount=writeCount=writeBytes=clockTick=closeFailure=renameFailure=truncateFailure=0;
  failWriteAfter=0xffffffffu;testAdmit=1;directoryResult=0;testStatePending=0;testClusterBytes=32768;
  memset(testFiles,0,sizeof(testFiles));memset(traceBuffers,0xa5,sizeof(traceBuffers));memset(traceWork,0xa5,sizeof(traceWork));
  testProof.word[MGM_NONCE]=0x12345678u;GhostTraceStorageInit();
 }
+__declspec(dllexport) void truncateError(unsigned active){truncateFailure=active;}
 __declspec(dllexport) void submit(unsigned op,unsigned run,unsigned boundary,unsigned nonce){
  if(op==1)memset(traceMailbox.chunks,0,sizeof(traceMailbox.chunks));
  struct MsTraceRequest *r=&traceMailbox.request;r->magic=MS_TRACE_MAGIC;r->version=MS_TRACE_VERSION;
@@ -70,6 +74,26 @@ __declspec(dllexport) const void *file(unsigned complete,unsigned *n){
  char p[160];_sprintf(p,"/Moonshine data/ghosts/recordings/trace_%08X_%08X.%s",traceMailbox.response.nonce,traceMailbox.request.run,complete?"msgt":"part");
  int i=lookup(p);if(i<0){*n=0;return NULL;}*n=testFiles[i].size;return testFiles[i].bytes;
 }
+__declspec(dllexport) unsigned powerClose(void) {
+ unsigned before=fixtureCloseCalls;
+ GhostTraceStorageShutdown();
+ return fixtureCloseCalls-before;
+}
+__declspec(dllexport) void shutdownOwners(unsigned owners,unsigned writable,unsigned valid,int linking) {
+ struct TraceWriter *w=WRITER;
+ FIL *files[]={&w->file,&w->prepare.file,&w->retiring.file,&w->recovery.file,&EXPORT_WRITER->file};
+ for (unsigned i=0;i<5;++i) {
+     files[i]->obj.fs=valid&(1u<<i)?&testProof:NULL;
+     files[i]->flag=writable&(1u<<i)?FA_WRITE:FA_READ;
+ }
+ w->active=owners&1u;
+ w->prepare.phase=linking?MS_PREP_LINKING:MS_PREP_READY;
+ w->prepare.active=linking?0:(owners&2u);
+ if(linking)w->prepare.link.open=owners&2u;
+ w->retiring.phase=(owners&4u)?RETAIN_FAILED:RETIRE_NONE;
+ w->recovery.open=owners&8u;
+ EXPORT_WRITER->active=owners&16u;
+}
 __declspec(dllexport) void failures(unsigned after,unsigned close,unsigned rename){failWriteAfter=after;closeFailure=close;renameFailure=rename;}
 __declspec(dllexport) void identity(unsigned game,unsigned nonce){GAME_ID=game;testProof.word[MGM_NONCE]=nonce;GhostTraceStorageInit();}
 __declspec(dllexport) void capabilities(unsigned flags){traceMailbox.request.capabilities=flags;}
@@ -86,7 +110,9 @@ def writer_source(root=ROOT):
  if (root/'launcher/kernel/GhostTraceExportStorage.inc').exists():source=source.replace('#include "GhostTraceExportStorage.inc"',(root/'launcher/kernel/GhostTraceExportStorage.inc').read_text())
  if (root/'launcher/kernel/GhostTraceRecoveryStorage.inc').exists():source=source.replace('#include "GhostTraceRecoveryStorage.inc"',(root/'launcher/kernel/GhostTraceRecoveryStorage.inc').read_text())
  source=re.sub(r'^#include .*$', '',source,flags=re.M).replace('writeBytes(', 'traceWriteBytes(')
+ source=source.replace('#define PREVIOUS ((struct TracePrevious*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_PREVIOUS_ARM_OFFSET))','static struct TracePrevious testPrevious[MS_TRACE_PREVIOUS_COUNT];\n#define PREVIOUS testPrevious')
  source=source.replace('#define WRITER ((struct TraceWriter*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_ARM_OFFSET))','static struct TraceWriter testWriter;\n#define WRITER (&testWriter)')
+ source=source.replace('#define IMPORT_SELECTION ((struct TraceImportSelection*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_IMPORT_ARM_OFFSET))','static struct TraceImportSelection testImportSelection;\n#define IMPORT_SELECTION (&testImportSelection)')
  source=source.replace('#define MAILBOX ((volatile struct MsTraceMailbox*)MS_TRACE_CONTROL_PHYS)','#define MAILBOX (&traceMailbox)')
  source=source.replace('#define PREPBOX ((volatile struct MsTracePrepareMailbox*)MS_TRACE_PREPARE_PHYS)','#define PREPBOX (&prepareMailbox)')
  source=source.replace('#define FENCE_MAILBOX ((volatile struct MsTraceFenceInfo*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_FENCE_INFO_OFFSET))','#define FENCE_MAILBOX (&traceFence)')
@@ -129,6 +155,28 @@ class TraceWriterTests(unittest.TestCase):
   n=C.c_uint();p=self.lib.file(complete,C.byref(n));return C.string_at(p,n.value) if p else None
  def chunk(self,index,seq,data,run=1,bad=0):self.lib.chunk(index,run,seq,data,len(data),bad)
  def start(self):self.submit(1);self.execute();self.assertEqual(self.r[4],2)
+ def test_power_closes_only_owned_open_writers(self):
+  for linking in (False, True):
+   for owners in (0, 1, 2, 4, 8, 16, 31):
+    for writable, valid in ((31, 31), (0, 31), (31, 0), (21, 23)):
+     with self.subTest(linking=linking,owners=owners,writable=writable,valid=valid):
+      self.lib.shutdownOwners(owners,writable,valid,linking)
+      self.lib.admit(0)
+      self.assertEqual(self.lib.powerClose(),0)
+      self.lib.admit(1)
+      self.assertEqual(self.lib.powerClose(),(owners & writable & valid).bit_count())
+      self.assertEqual(self.lib.powerClose(),0)
+
+ def test_power_preserves_partial_without_publishing_or_draining_new_chunks(self):
+  self.start()
+  self.chunk(0,1,b'preserve the completed chunk')
+  self.execute()
+  before, response = self.data(), self.r
+  self.chunk(1,2,b'queued but not yet written')
+  self.assertEqual(self.lib.powerClose(),1)
+  self.assertEqual((self.data(),self.r),(before,response))
+  self.assertIsNone(self.data(1))
+
  def test_two_buffers_ack_order_and_exact_file(self):
   self.start();a=bytes(range(256))*2048;b=b'last payload'*3
   self.chunk(0,1,a);self.chunk(1,2,b);self.submit(2,boundary=2)

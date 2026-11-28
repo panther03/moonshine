@@ -27,7 +27,8 @@ SEARCH_CODE(contains) static bool contains(const char *text, const char *word, u
     return !length;
 }
 SEARCH_CODE(labelContains) static bool labelContains(const char *text, const char *word, unsigned length) {
-    return contains(text, word, length) || contains(JapaneseUi::translated(text), word, length);
+    JapaneseUi::TextBuffer translation;
+    return contains(text, word, length) || contains(JapaneseUi::translated(text, translation), word, length);
 }
 SEARCH_CODE(matches) bool matches(const char *query, const Entry &entry) {
     while (*query) {
@@ -65,7 +66,7 @@ static const Group groups[] = {
     SEARCH_GROUP(timer, CATEGORY, 2), SEARCH_GROUP(creation, CREATION, 5),
     SEARCH_GROUP(layoutProfiles, LAYOUT, 5), SEARCH_GROUP(ui, CATEGORY, 5),
     SEARCH_GROUP(cosmetic, CATEGORY, 5), SEARCH_GROUP(binds, BINDS, 6),
-    SEARCH_GROUP(guide, GUIDE, 6), SEARCH_GROUP(ghosts, GHOSTS, 4),
+    SEARCH_GROUP(guide, GUIDE, 6), SEARCH_GROUP(ghosts, GHOSTS, 3),
     SEARCH_GROUP(soundDisplay, DISPLAY, 5),
 #if TIMEWARP_LIVE_RACING
     SEARCH_GROUP(online, ONLINE, 7),
@@ -117,7 +118,7 @@ SEARCH_CODE(entry) bool Menu::searchEntry(unsigned index, MenuSearch::Entry &ent
         entry = {nullptr, mTabs[group.top + firstTop]->title(), tab->title(), nullptr};
         int page = 0, row = -1;
         // Direct top tabs already appeared above.
-        if (group.top != 4 && group.top != 7 && group.kind != DISPLAY &&
+        if (group.kind != GHOSTS && group.top != 7 && group.kind != DISPLAY &&
             offer(tab->title())) goto found;
         switch (group.kind) {
         case CATEGORY: {
@@ -233,7 +234,7 @@ SEARCH_CODE(entry) bool Menu::searchEntry(unsigned index, MenuSearch::Entry &ent
             page = 1;
             entry.page = GhostVisualMenu::kTitle;
             for (row = 0; row < GhostVisualMenu::kCount; ++row)
-                if (offer(row == GhostVisualMenu::kCount - 1 ? "Extra replay data" : Settings::name(GhostVisualMenu::kSettings[row]))) goto found;
+                if (offer(GhostVisualMenu::rowLabel(row))) goto found;
             break;
         case GUIDE:
             for (row = 0; row < 6; ++row)
@@ -333,6 +334,9 @@ found:
 SEARCH_CODE(active) bool Menu::searchActive() const { return sMenuRuntime.search.mode != MenuSearch::CLOSED; }
 SEARCH_CODE(available) bool Menu::searchAvailable() const {
     if (!mShown || searchActive() || mTabs[mCurTab]->grabsInput()) return false;
+#if TIMEWARP_LIVE_RACING
+    if (mTabs[mCurTab] == reinterpret_cast<const MenuTab *>(sMenuRuntime.online)) return true;
+#endif
     const u8 *hubs[] = {sMenuRuntime.settingsHub, sMenuRuntime.ilsHub,
                        sMenuRuntime.systemHub};
     for (const u8 *storage : hubs)

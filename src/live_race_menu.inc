@@ -152,6 +152,10 @@ public:
     }
 
     void update(Menu *menu, TMarioGamePad *pad) override {
+        updateOnline(menu, pad);
+    }
+
+    __attribute__((noinline)) void updateOnline(Menu *menu, TMarioGamePad *pad) {
         const u16 pressed = mInput.update();
         const LiveRace::Status status = LiveRace::status();
         if (mMode == KICK) {

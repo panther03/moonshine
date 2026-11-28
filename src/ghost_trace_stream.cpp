@@ -73,6 +73,15 @@ bool rotate(Stream &s) {
     }
     return false;
 }
+void retain(Stream &s,const unsigned char *source,unsigned bytes,bool first) {
+    if(!s.encoded.data)return;
+    const unsigned capacity=s.encoded.bytes/2;
+    auto &copied=s.slots[s.fill].encodedBytes;
+    if(first)copied=0;
+    if(copied>capacity||bytes>capacity-copied){copied=~0u;return;}
+    __builtin_memcpy(static_cast<unsigned char*>(s.encoded.data)+s.fill*capacity+copied,source,bytes);
+    copied+=bytes;
+}
 bool accept(Stream &s) {
     const A::View data=I::view(*s.transport,s.channel);
     if(!s.pending.bytes || !data.data || data.bytes!=s.cacheBytes || s.pending.offset<s.cacheOffset ||
@@ -102,8 +111,13 @@ bool accept(Stream &s) {
     if(offset==s.reader.fileBytes-32&&bytes==32){s.actual.chunks=s.reader.expectedChunks;
         s.actual.footerHash=MsTraceHash(2166136261u,source,32);s.identityReady|=2;
         if(s.constrained&&__builtin_memcmp(&s.actual,&s.expected,sizeof(s.actual))){fail(s,IDENTITY);return false;}}
-    if(s.reader.chunks!=chunks){s.chunkStart=offset;s.encodedHash=MsTraceHash(2166136261u,source,bytes);}
-    else if(s.reader.chunks&&offset>s.chunkStart&&offset<s.reader.fileBytes-32)s.encodedHash=MsTraceHash(s.encodedHash,source,bytes);
+    if(s.reader.chunks!=chunks){
+        s.chunkStart=offset;s.encodedHash=MsTraceHash(2166136261u,source,bytes);
+        retain(s,source,bytes,true);
+    }else if(s.reader.chunks&&offset>s.chunkStart&&offset<s.reader.fileBytes-32){
+        s.encodedHash=MsTraceHash(s.encodedHash,source,bytes);
+        retain(s,source,bytes,false);
+    }
     return true;
 }
 }
@@ -176,7 +190,8 @@ Phase poll(Stream &s,unsigned budget) {
         }
         // Retain a checked transport view for tiny headers and adjacent compressed blocks.
         s.cacheOffset=s.pending.offset;s.cacheBytes=s.reader.fileBytes-s.pending.offset;
-        if(s.cacheBytes>kScratchBytes)s.cacheBytes=kScratchBytes;
+        // The footer comes next at open. Keep read-ahead only if it can reach both.
+        if(s.cacheBytes>kScratchBytes)s.cacheBytes=s.cacheOffset?kScratchBytes:s.pending.bytes;
         if(!I::read(*s.transport,s.channel,s.cacheOffset,s.cacheBytes)) {
             fail(s,IO,I::status(*s.transport,s.channel).error);break;
         }
@@ -262,6 +277,18 @@ Result nextChunk(Stream&s,A::View&out,Cursor&where,unsigned&ticket){
     if(decoded==D::FAILED){fail(s,DECODER,s.decoder.error);return ERROR;}
     out.bytes=slot.bytes;s.current=chosen;
     where={s.file,slot.sequence,slot.bytes,slot.hash,slot.fileOffset,slot.fileEnd,0,slot.bytes,slot.frame,slot.tick,slot.encodedHash};ticket=s.borrowed=++s.ticket;return EVENT;
+}
+bool retainEncoded(Stream &s,A::Span storage) {
+    if(!s.transport||s.reader.chunks||s.borrowed||s.mode==1||!A::validSpan(storage)||
+       (storage.bytes&63u)||!controlOutput(s,storage.data,storage.bytes))return false;
+    s.encoded=storage;return true;
+}
+A::View encodedChunk(const Stream &s,unsigned ticket) {
+    if(!s.encoded.data||!ticket||s.borrowed!=ticket||s.current>=2||s.mode!=2)return {};
+    const Slot &slot=s.slots[s.current];
+    const unsigned capacity=s.encoded.bytes/2;
+    if(slot.encodedBytes>capacity||slot.encodedBytes!=slot.fileEnd-slot.fileOffset)return {};
+    return {static_cast<const unsigned char*>(s.encoded.data)+s.current*capacity,slot.encodedBytes};
 }
 bool releaseChunk(Stream&s,unsigned ticket){
     if(s.mode!=2||!ticket||s.borrowed!=ticket||s.current>=2)return false;Slot&slot=s.slots[s.current];

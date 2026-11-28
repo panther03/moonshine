@@ -6,7 +6,7 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'build/ghost-service-native-tests'
+OUT = Path(os.environ.get('MOONSHINE_TEST_WORK', ROOT / 'build')) / 'ghost-service-native-tests'
 CC = Path('C:/msys64/mingw64/bin/gcc.exe')
 
 PLATFORM = r'''
@@ -46,6 +46,7 @@ static unsigned opened, closed, cancelCommand, malformedDns, unrelated;
 static int socketResult, sendResult, recvResult, randomResult, rejectCommand;
 static unsigned kdWait, ipWait, tlsCalls, reusedCalls, failReused, failFresh, partialResponse, randomCalls;
 static int tlsFailure;
+static unsigned pageFlags;
 static struct ipcmessage *queued;
 static struct ipcmessage *pending;
 static unsigned char argsCopy[64], dataCopy[2048];
@@ -173,19 +174,29 @@ int GhostTlsRequest(struct GhostTls *t,const struct GhostTlsIo *io,const char *p
 }
 int GhostAccountRun(struct GhostAccount *a,struct GhostAccountWork *w,unsigned op,unsigned now,
  const void *ghost,unsigned bytes,GhostAccountHttp http){(void)a;(void)w;(void)op;(void)now;(void)ghost;(void)bytes;(void)http;return 0;}
+int GhostAccountRunHashed(struct GhostAccount *a,struct GhostAccountWork *w,unsigned op,unsigned now,
+ const void *ghost,unsigned bytes,unsigned format,const unsigned char hash[32],GhostTlsBodyRead readBody,
+ GhostAccountHttp http){(void)format;(void)hash;(void)readBody;return GhostAccountRun(a,w,op,now,ghost,bytes,http);}
+int GhostServiceMsgtUploadSupported(struct GhostJson *j,const void *p,unsigned n){(void)j;(void)p;(void)n;return 0;}
 void GhostAccountInfo(const struct GhostAccount *a,unsigned now,struct GhostServiceAccountInfo *out){(void)a;(void)now;memset(out,0,sizeof(*out));}
 unsigned GhostHttpRetryDelay(const struct GhostHttp *h,unsigned now){(void)now;return h->retryAfter;}
 int GhostServiceRouteSortSupported(struct GhostJson *j,const void *p,unsigned n){(void)j;(void)p;(void)n;return 1;}
 int GhostServiceParsePage(struct GhostJson *j, const void *body, unsigned n, struct GhostServicePage *page) {
-    (void)j; (void)body; (void)n; memset(page, 0, sizeof(*page)); page->magic = GHOST_SERVICE_PAGE_MAGIC; return 1;
+    (void)j; (void)body; (void)n; memset(page, 0, sizeof(*page));
+    page->magic = GHOST_SERVICE_PAGE_MAGIC; page->reserved = pageFlags; return 1;
 }
 int GhostServiceEntryValid(const struct GhostServiceEntry *entry) { return entry->bytes != 0; }
+int GhostServiceDownloadValid(const struct GhostServiceEntry *entry) { return GhostServiceEntryValid(entry); }
+int GhostServiceParsePageMode(struct GhostJson *j, const void *body, unsigned n,
+                              struct GhostServicePage *page, int admitTrace) {
+    (void)admitTrace; return GhostServiceParsePage(j,body,n,page);
+}
 
 API void reset(void) {
     memset(stage, 0, sizeof(stage)); pending = NULL;
     memset(session,0,sizeof(session));sTls=NULL;sClosing=sCapabilities=sCapabilitiesKnown=sBackoffUntil=0;
     kdWait=ipWait=tlsCalls=reusedCalls=failReused=0;
-    failFresh=partialResponse=randomCalls=0;tlsFailure=0;queued=NULL;
+    failFresh=partialResponse=randomCalls=pageFlags=0;tlsFailure=0;queued=NULL;
     sBusy = sDone = sInitialized = sCancel = 0; sThread = sQueue = sTop = sSocket = -1;
     sWrite = sRead = sBytes = 0; sWork = NULL;
     violations = calls = tick = opened = closed = cancelCommand = malformedDns = unrelated = 0;
@@ -204,6 +215,21 @@ API int sendBytes(const void *p, unsigned n) { return sendIo(NULL, p, n); }
 API int recvBytes(void *p, unsigned n) { return recvIo(NULL, p, n); }
 API int publish(const void *p, unsigned n) { return sinkIo(NULL, p, n); }
 API unsigned readBytes(void *p) { void *data; unsigned n = GhostServiceRead(&data); memcpy(p, data, n); GhostServiceReadAck(n); return n; }
+API int beginUpload(void) {
+    static struct GhostAccount account;
+    static struct GhostServiceUpload upload;
+    static unsigned char hash[32];
+    return GhostServiceUploadTrace(stage,sizeof(stage),1792900000u,0x200000u,&account,session,&upload,hash);
+}
+API unsigned queueUpload(const void *p,unsigned bytes) {
+    void *data;
+    unsigned room=GhostServiceWriteBuffer(&data);
+    if(bytes>room)bytes=room;
+    if(bytes){memcpy(data,p,bytes);GhostServiceWriteAck(bytes);}
+    return bytes;
+}
+API int readUpload(void *p,unsigned bytes) {return sourceIo(p,bytes);}
+API unsigned uploadConsumed(void){unsigned finished;return GhostServiceUploadBytes(&finished);}
 API int result(void) { unsigned n; return GhostServicePoll(&n); }
 API void release(void) { GhostServiceRelease(); }
 API unsigned inspect(unsigned n) { return n == 0 ? violations : n == 1 ? calls : n == 2 ? sBusy : n == 3 ? closed : sWork != NULL; }
@@ -223,6 +249,7 @@ API void fault(unsigned n, int v) {
     case 6: sTime = v; break; case 7: rejectCommand = v; break; case 8: tick = v; break;
     case 9: kdWait=v;break;case 10:ipWait=v;break;case 11:failReused=v;break;
     case 12:failFresh=v;break;case 13:partialResponse=v;break;case 14:tlsFailure=v;break;
+    case 15:pageFlags=v?GHOST_SERVICE_LEGACY_CATALOGUE:0;break;
     }
 }
 '''
@@ -247,12 +274,35 @@ class NativeTests(unittest.TestCase):
         cls.lib.sendBytes.argtypes = cls.lib.publish.argtypes = [C.c_void_p, C.c_uint]
         cls.lib.recvBytes.argtypes = [C.c_void_p, C.c_uint]
         cls.lib.readBytes.argtypes = [C.c_void_p]
+        cls.lib.queueUpload.argtypes = cls.lib.readUpload.argtypes = [C.c_void_p, C.c_uint]
 
     def setUp(self): self.lib.reset()
     def tearDown(self): self.assertEqual(self.lib.inspect(0), 0, 'IOS ABI or buffer ownership violation')
     def begin(self, cursor=b''):
         self.assertEqual(self.lib.begin(cursor, b'jp'), 1)
         self.assertEqual(self.lib.inspect(1), 0, 'Start must not perform IOS work on the caller')
+
+    def test_upload_ring_wraps_without_overwriting_unconsumed_bytes(self):
+        self.assertEqual(self.lib.beginUpload(), 1)
+        self.assertEqual(self.lib.inspect(1), 0)
+        chunk = 16384
+        ring = 4 * chunk
+        out = C.create_string_buffer(ring)
+        self.assertEqual(self.lib.readUpload(out, ring), 0)
+        for byte in range(4):
+            self.assertEqual(self.lib.queueUpload(bytes([byte]) * chunk, chunk), chunk)
+        self.assertEqual(self.lib.queueUpload(b'x', 1), 0)
+        self.assertEqual(self.lib.uploadConsumed(), 0)
+        self.assertEqual(self.lib.readUpload(out, chunk + 13), chunk + 13)
+        self.assertEqual(self.lib.uploadConsumed(), chunk + 13)
+        self.assertEqual(out.raw[:chunk + 13], bytes(chunk) + b'\x01' * 13)
+        self.assertEqual(self.lib.queueUpload(b'c' * chunk, chunk), chunk)
+        self.assertEqual(self.lib.queueUpload(b'd' * 25, 25), 13)
+        self.assertEqual(self.lib.readUpload(out, ring), ring - chunk - 13)
+        self.assertEqual(out.raw[:ring - chunk - 13], b'\x01' * (chunk - 13) + b'\x02' * chunk + b'\x03' * chunk)
+        self.assertEqual(self.lib.readUpload(out, ring), chunk + 13)
+        self.assertEqual(out.raw[:chunk + 13], b'c' * chunk + b'd' * 13)
+        self.assertEqual(self.lib.readUpload(out, ring), 0)
 
     def test_cursor_and_connection_abi(self):
         self.begin(b'a&b=/+')
@@ -339,9 +389,38 @@ class NativeTests(unittest.TestCase):
         self.lib.idleClose();self.assertEqual(self.lib.shutdown(),1)
         self.assertEqual(self.lib.inspect(3),2)
 
+    def test_cancel_during_startup_retires_handle_before_reopen(self):
+        self.begin();self.lib.fault(3,16);self.lib.job()
+        self.assertEqual(self.lib.result(),-26)
+        self.assertEqual(self.lib.inspect(3),2)
+        self.lib.release();self.lib.fault(3,0)
+        self.assertEqual(self.lib.begin(b'',b'jp'),1)
+        self.lib.job();self.assertEqual(self.lib.result(),1)
+
+    def test_reopen_reinitializes_ios_if_cached_handle_lost_address(self):
+        self.begin();self.lib.job();self.lib.release();self.lib.forget()
+        self.lib.idleClose();self.lib.reclaim()
+        self.lib.fault(10,1)
+        self.assertEqual(self.lib.begin(b'',b'jp'),1)
+        self.lib.job();self.assertEqual(self.lib.result(),1)
+        self.assertEqual(self.lib.inspect(3),3)
+        self.assertEqual(self.lib.inspect(1),15)
+
+    def test_successful_transport_can_report_missing_msgt_support(self):
+        self.begin();self.lib.fault(15,1);self.lib.job()
+        self.assertEqual(self.lib.metric(0),2)
+        self.assertEqual(self.lib.result(),-37)
+        self.lib.release()
+        self.lib.fault(15,0)
+        self.assertEqual(self.lib.begin(b'',b'jp'),1)
+        self.lib.job()
+        self.assertEqual(self.lib.result(),1)
+
     def test_startup_timeout_is_distinct(self):
         self.begin();self.lib.fault(10,2000);self.lib.job()
         self.assertEqual(self.lib.result(),-28)
+        self.assertGreater(self.lib.metric(2),20*1898437)
+        self.assertLess(self.lib.metric(2),21*1898437)
 
     def test_pages_reuse_tls_after_transfer_workspace_is_overwritten(self):
         self.begin();self.lib.job();self.assertEqual(self.lib.result(),1)

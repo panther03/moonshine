@@ -103,8 +103,19 @@ int GhostTlsRequest(struct GhostTls *t,const struct GhostTlsIo *io,const char *p
         } else if((state&BR_SSL_SENDAPP) && sent<length+(req?req->bytes:0)){
             p=br_ssl_engine_sendapp_buf(&t->client.eng,&n);
             if(sent<length){if(n>length-sent)n=length-sent;memcpy(p,t->request+sent,n);}
-            else{if(n>req->bytes-(sent-length))n=req->bytes-(sent-length);
-                memcpy(p,(const unsigned char*)req->body+sent-length,n);}
+            else{
+                if(n>req->bytes-(sent-length))n=req->bytes-(sent-length);
+                if(req->readBody){
+                    result=req->readBody(p,(unsigned)n);
+                    if(result<0)return result;
+                    if(!result)continue;
+                    if((unsigned)result>n)return GHOST_SERVICE_RESPONSE;
+                    n=(unsigned)result;
+                }else{
+                    if(!req->body)return GHOST_SERVICE_RESPONSE;
+                    memcpy(p,(const unsigned char*)req->body+sent-length,n);
+                }
+            }
             sent+=(unsigned)n;
             br_ssl_engine_sendapp_ack(&t->client.eng,n);
             if(sent==length+(req?req->bytes:0))br_ssl_engine_flush(&t->client.eng,0);

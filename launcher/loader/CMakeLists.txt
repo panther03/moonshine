@@ -6,7 +6,9 @@ file(GLOB _loader_srcs CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/source/*.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/source/unzip/*.c")
 
-add_executable(loader ${_loader_srcs})
+add_executable(loader ${_loader_srcs} "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/lz4/lz4.c")
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/lz4/lz4.c"
+    PROPERTIES COMPILE_OPTIONS "-std=gnu99;-include;stddef.h;-include;stdint.h")
 set_target_properties(loader PROPERTIES OUTPUT_NAME loader SUFFIX ".elf")
 
 set(_guide_source "${CMAKE_CURRENT_SOURCE_DIR}/../../doc/launcher-guide-en.md")
@@ -48,6 +50,7 @@ target_include_directories(loader PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
     "${CMAKE_CURRENT_SOURCE_DIR}/../fatfs"
     "${CMAKE_CURRENT_SOURCE_DIR}/extlibs/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/lz4"
     "${LAUNCHER_GEN_DIR}"
     "${LIBOGC_INC}")
 

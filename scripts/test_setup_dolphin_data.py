@@ -20,6 +20,15 @@ class Tests(unittest.TestCase):
             with self.assertRaises(ValueError): setup.validate_seed(bytes(bad), region)
             with self.assertRaises(ValueError): setup.identity(first[:-1])
 
+    def test_oversized_gci_rejected_without_loading_its_payload(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "too-big.gci"
+            with path.open("wb") as oversized:
+                oversized.truncate(setup.MAX_GCI_SIZE + 1)
+            with self.assertRaisesRegex(ValueError, "Invalid GCI length"):
+                setup.read_gci_bytes(path)
+
     def test_repeat_setup_retains_every_private_file(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

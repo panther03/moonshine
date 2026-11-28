@@ -255,21 +255,24 @@ static bool IsSpace(char c)
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-// Trim in place; returns the first non-space character and terminates the
-// string after the last one.
-static char *Trim(char *s)
+static char *SkipIniPrefix(char *s)
 {
-	char *end;
-
 	while (*s && IsSpace(*s))
 		s++;
-	/* A UTF-8 byte order mark (some editors add one) can only open the first line. */
 	if ((u8)s[0] == 0xEF && (u8)s[1] == 0xBB && (u8)s[2] == 0xBF)
 	{
 		s += 3;
 		while (*s && IsSpace(*s))
 			s++;
 	}
+	return s;
+}
+
+// Trim in place for parsing. Copy-through uses the unmodified source bytes.
+static char *Trim(char *s)
+{
+	char *end;
+	s = SkipIniPrefix(s);
 
 	end = s + strlen(s);
 	while (end > s && IsSpace(end[-1]))
@@ -355,6 +358,8 @@ static void ApplyKey(const char *key, const char *value)
 		ParseBool(value, &gIni.forceProgressive);
 	else if (strcmp(key, "disable_rumble") == 0)
 		ParseBool(value, &gIni.disableRumble);
+	else if (strcmp(key, "power_button_shutdown") == 0)
+		ParseBool(value, &gIni.powerButtonShutdown);
 	else if (strcmp(key, "language") == 0)
 		ParseLanguage(value, &gIni.language);
 }
@@ -471,6 +476,8 @@ static void EmitNintendontSection(FIL *f, int *err)
 	snprintf(line, sizeof(line), "force_progressive = %u\r\n", gIni.forceProgressive);
 	EmitStr(f, err, line);
 	snprintf(line, sizeof(line), "disable_rumble = %u\r\n", gIni.disableRumble);
+	EmitStr(f, err, line);
+	snprintf(line, sizeof(line), "power_button_shutdown = %u\r\n", gIni.powerButtonShutdown);
 	EmitStr(f, err, line);
 	snprintf(line, sizeof(line), "language = %s\r\n", LanguageToken(gIni.language));
 	EmitStr(f, err, line);
@@ -620,9 +627,9 @@ void SusamuneIniLoad(const char *device)
 	}
 	ret = f_read(&f, buf, (u32)fileSize, &read);
 	closeRet = f_close(&f);
-	if (ret != FR_OK || read != fileSize || closeRet != FR_OK)
+	if (ret != FR_OK || read != fileSize || closeRet != FR_OK || memchr(buf, '\0', read))
 	{
-		gprintf("Moonshine: incomplete read of %s, settings disabled\n", path);
+		gprintf("Moonshine: incomplete or invalid %s, settings disabled\n", path);
 		free(buf);
 		return;
 	}
@@ -704,6 +711,11 @@ int SusamuneIniSave(const char *device)
 				return ret;
 			return closeRet != FR_OK ? closeRet : FR_DISK_ERR;
 		}
+		if (memchr(buf, '\0', read))
+		{
+			free(buf);
+			return FR_INT_ERR;
+		}
 		buf[read] = '\0';
 	}
 	else if (ret != FR_NO_FILE && ret != FR_NO_PATH)
@@ -732,20 +744,15 @@ int SusamuneIniSave(const char *device)
 	line = buf;
 	while (*line)
 	{
-		char *next;
-		char *text;
-
-		next = strchr(line, '\n');
-		if (next)
-			*next++ = '\0';
-		else
-			next = line + strlen(line);
-
-		text = Trim(line);	// also drops the \r of a CRLF file
+		char *newline = strchr(line, '\n');
+		char *next = newline ? newline + 1 : line + strlen(line);
+		if (newline)
+			*newline = '\0';
+		const char *text = SkipIniPrefix(line);
 
 		if (text[0] == '[')
 		{
-			char *close = strchr(text, ']');
+			const char *close = strchr(text, ']');
 			if (close)
 			{
 				// Copy the name out rather than punching a NUL into the
@@ -763,7 +770,7 @@ int SusamuneIniSave(const char *device)
 				}
 
 				skipping = ours;
-				if (ours)
+				if (ours && !wroteSection)
 				{
 					EmitNintendontSection(&f, &err);
 					wroteSection = true;
@@ -773,8 +780,9 @@ int SusamuneIniSave(const char *device)
 
 		if (!skipping)
 		{
-			EmitStr(&f, &err, text);
-			EmitStr(&f, &err, "\r\n");
+			if (newline)
+				*newline = '\n';
+			Emit(&f, &err, line, (u32)(next - line));
 		}
 		line = next;
 	}

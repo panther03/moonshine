@@ -7,13 +7,27 @@ import tempfile
 import unittest
 import zlib
 
-from mod_transport import encode_quick
+from lz4.block import compress as lz4_block
 from test_state_codec import Guarded, Span, Result, DirectPolicy
 from test_timewarp_staged_transaction import StageHarness, StagePool, StageMemory
 from timewarp_root_codec import RootCodec
 from timewarp_state_measure import quick_blocks
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def encode_quick(raw):
+    """Build the 128 KiB StateCodec frame independently of the boot-image format."""
+    block_size = 128 * 1024
+    output = bytearray(struct.pack(">4sI", b"MSL4", block_size))
+    for offset in range(0, len(raw), block_size):
+        block = raw[offset:offset + block_size]
+        encoded = lz4_block(block, store_size=False)
+        plain = len(encoded) >= len(block)
+        payload = block if plain else encoded
+        output.extend(struct.pack(">2I", len(block), len(payload) | (0x80000000 if plain else 0)))
+        output.extend(payload)
+    return bytes(output)
 
 
 class Identity(C.Structure):
@@ -41,6 +55,15 @@ __declspec(dllexport) int sx(StateStore::Store*s,unsigned seq,StateStore::Identi
  return write?StateStore::restore(*s,seq,*i,w,wn,d,dn,copy,p,direct):StateStore::validateRestore(*s,seq,*i,w,wn,d,dn);}
 __declspec(dllexport) int sl(StateStore::Store*s,unsigned slot,StateStore::Identity*i,void*w,unsigned wn,StateCodec::WriteSpan*d,unsigned dn,void*p){
  return StateStore::restoreSlot(*s,slot,*i,w,wn,d,dn,copy,p,direct);}
+__declspec(dllexport) int slp(StateStore::Store*s,unsigned slot,StateStore::Identity*i,void*w,unsigned wn,StateCodec::WriteSpan*d,unsigned dn,void*p){
+ const auto *original=s->memory;int result;
+ {
+   StateStore::PoolReadScope only(*s,true);
+   if(!only || s->memory==original || s->memory->size)return -1;
+   result=StateStore::restoreSlotExperimental(*s,slot,*i,w,wn,d,dn,copy,p,direct);
+ }
+ return s->memory==original?result:-2;
+}
 __declspec(dllexport) int sle(StateStore::Store*s,unsigned slot,StateStore::Identity*i,void*w,unsigned wn,StateCodec::WriteSpan*d,unsigned dn,void*p){
  return StateStore::restoreSlotExperimental(*s,slot,*i,w,wn,d,dn,copy,p,direct);}
 __declspec(dllexport) int se(StateStore::Store*s,unsigned seq,StateStore::Identity*i,unsigned crc,SusamuneStateExportPlan*p){return StateStore::exportPlan(*s,seq,*i,crc,*p);}
@@ -69,6 +92,7 @@ class StoreCodec(RootCodec):
             'zpack': [p, u, spans, u, spans, u, C.POINTER(Result)],
             'zrepack': [p, u, p, u, spans, u, spans, u, u, u, C.POINTER(Result)]}
         for name, sig in signatures.items(): getattr(self.lib, name).argtypes = sig
+        self.lib.slp.argtypes=self.lib.sle.argtypes
         self.lib.st.restype = p
 
 
@@ -176,6 +200,34 @@ class StoreTests(unittest.TestCase):
             packed = zlib.compress(raw) if kind else encode_quick(raw)
             assert store.put(slot, raw, packed, 101 + slot * 127, kind)
         return store
+
+    def test_foreign_transfer_does_not_read_or_modify_any_staging_byte(self):
+        store=StorePool(self.harness,self.codec,[0x60000]*4)
+        for slot,kind in enumerate((0,1,0)):
+            raw=random.Random(172+slot).randbytes(0x20121)
+            self.assertTrue(store.put(slot,raw,zlib.compress(raw) if kind else encode_quick(raw),100+slot,kind))
+        stage=store.pool.stage_memory
+        original=stage.staging
+        C.memset(original,0x6d,stage.size)
+        expected=b'\x6d'*stage.size
+        stage.staging=1 # Any actual read or write through the borrow would fault.
+        try:
+            for slot in range(3):
+                raw,_=store.roots[slot];destination=Guarded(len(raw))
+                spans=(Span*1)(Span(destination.ptr,len(raw)))
+                policy=DirectPolicy()
+                self.assertEqual(store.call('slp',slot,C.byref(store.identities[slot]),
+                    self.codec.work.ptr,self.codec.work.size,spans,1,C.byref(policy)),0)
+                self.assertEqual(destination.data(),raw)
+                self.assertTrue(destination.guards())
+            self.assertEqual(C.string_at(original,stage.size),expected)
+            stage.staging=original
+            self.assertTrue(store.begin(0))
+            self.assertEqual(store.call('slp',0,C.byref(store.identities[0]),self.codec.work.ptr,
+                self.codec.work.size,spans,1,C.byref(policy)),-1)
+            self.assertTrue(store.call('sa'))
+        finally:stage.staging=original
+        store.pool.canaries()
 
     def test_immediate_restore_preserves_filters_and_rejects_before_writes(self):
         store = StorePool(self.harness, self.codec, [0x60000] * 4)

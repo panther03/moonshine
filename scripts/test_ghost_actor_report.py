@@ -17,7 +17,16 @@ __declspec(dllexport) void reset(){std::memset(memory,0,sizeof(memory));std::mem
  put(0x310,2);put(0x314,2);put(0x318,0x80010400);put(0x400,0x80011000);put(0x404,0x80012000);
  for(unsigned p=0x1000;p<=0x2000;p+=0x1000){memory[p+8]=0x12;memory[p+9]=0x34;put(p+0x4c,0x08000004);for(unsigned i=0;i<3;++i)put(p+0x24+i*4,0x3f800000);put(p+0xf0,1);}
  original=W::capture({nullptr,read},0x80010100,scratch,16);reads=0;}
-__declspec(dllexport) unsigned take(unsigned capacity){snapshot=W::captureSnapshot({nullptr,read},0x80010100,scratch,16,output+32,capacity,count);return snapshot.status;}
+__declspec(dllexport) unsigned takeSized(unsigned capacity,unsigned slots){snapshot=W::captureSnapshot({nullptr,read},0x80010100,scratch,slots,output+32,capacity,count);return snapshot.status;}
+__declspec(dllexport) unsigned take(unsigned capacity){return takeSized(capacity,16);}
+__declspec(dllexport) bool rejectNonfinite(){
+ W::Hash hash;
+ W::Actor actor={};actor.scalar[17]=0x7f800000;
+ if(!W::begin(hash,scratch,16))return false;
+ const unsigned initial=hash.value;
+ return !W::add(hash,0x80011000u,actor)&&hash.status==W::NONFINITE&&
+     hash.value==initial&&!hash.count&&hash.references==1&&!scratch[0];
+}
 __declspec(dllexport) unsigned value(unsigned key){return key==0?count:key==1?reads:key==2?snapshot.hash:key==3?original.hash:snapshot.count;}
 __declspec(dllexport) int guards(unsigned capacity){for(unsigned i=0;i<32;++i)if(output[i]!=0xa5)return 0;for(unsigned i=32+capacity*256;i<sizeof(output);++i)if(output[i]!=0xa5)return 0;return 1;}
 __declspec(dllexport) int rows(){for(unsigned i=0;i<count;++i){const unsigned char*r=output+32+i*256;unsigned address=0x80011000+i*0x1000;for(unsigned n=0;n<4;++n)if(r[n]!=((address>>(24-8*n))&255))return 0;if(std::memcmp(r+8,memory+0x1000+i*0x1000,0xf4))return 0;for(unsigned n=252;n<256;++n)if(r[n])return 0;}return 1;}
@@ -38,4 +47,12 @@ class ActorReportTests(unittest.TestCase):
   self.assertNotEqual(self.lib.take(1),0);self.assertEqual(self.lib.value(0),1);self.assertTrue(self.lib.guards(1));self.assertTrue(self.lib.rows())
  def test_zero_capacity_does_not_write_output(self):
   self.assertNotEqual(self.lib.take(0),0);self.assertEqual(self.lib.value(0),0);self.assertTrue(self.lib.guards(0))
+ def test_full_table_keeps_diagnostic_rows_in_roster_order(self):
+  self.assertEqual(self.lib.takeSized(4,1),2)
+  self.assertEqual((self.lib.value(0),self.lib.value(1),self.lib.value(4)),(2,2,0))
+  self.assertTrue(self.lib.rows())
+  self.assertTrue(self.lib.guards(4))
+ def test_nonfinite_actor_does_not_commit_a_partial_hash(self):
+  self.lib.rejectNonfinite.restype=C.c_bool
+  self.assertTrue(self.lib.rejectNonfinite())
 if __name__=='__main__':unittest.main()

@@ -3,7 +3,7 @@
 #include "susamune/addresses.hxx"
 #include "susamune/practice_session.hxx"
 #include "susamune/settings.hxx"
-#include "susamune/stage_loader.hxx"
+#include "susamune/ghost_stage_context.hxx"
 #include "SMS/System/Application.hxx"
 #include "SMS/Manager/FlagManager.hxx"
 #include "Dolphin/mem.h"
@@ -67,6 +67,12 @@ void putWord(u8 *out, u32 value) {
 }
 }
 
+bool recordedSetting(unsigned id) {
+    for (u8 setting : kSettingIds)
+        if (setting == id) return true;
+    return false;
+}
+
 void restoreSettings(SettingsLease &lease) {
     if(!lease.active)return;
     for(unsigned i=0;i<kSettingCount;++i)
@@ -92,7 +98,7 @@ void capture(Snapshot &out) {
     memset(out.bytes, 0, sizeof(out.bytes));
     for (u32 i = 0; i < kSettingCount; ++i)
         out.bytes[i] = gSettings.get(static_cast<SettingId>(kSettingIds[i]));
-    out.bytes[EFFECTIVE_FAST_TEXT] = out.bytes[FAST_TEXT] && !StageLoader::fastTextSuppressed();
+    out.bytes[EFFECTIVE_FAST_TEXT] = out.bytes[FAST_TEXT] && !GhostStageContext::fastTextSuppressed();
     PatternSelector::copyPatterns(out.bytes + PATTERN_0);
     out.bytes[FAST_FORWARD_ACTIVE] = actionsFastForwardActive();
     out.bytes[FREE_CAMERA_ACTIVE] = PracticeSession::freeCamera();

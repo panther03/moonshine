@@ -11,6 +11,8 @@ class Menu;
 class TMarDirector;
 namespace GhostCamera { struct View; }
 
+namespace GhostTraceRaceProjection { struct Track; }
+
 namespace Ghost {
 
 struct PlaybackInfo {
@@ -74,7 +76,7 @@ enum { kSavestateSpanCount = 5 };
 struct SavestateData { u32 words[128]; };
 // Prefix bytes join the game snapshot; metadata never supplies restore addresses.
 bool captureSavestate(SavestateData &out,
-                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount]);
+                      StateCodec::ReadSpan (&spans)[kSavestateSpanCount], bool optionalTrack = false);
 bool savestateRestoreSpans(const SavestateData &data,
                           StateCodec::WriteSpan (&spans)[kSavestateSpanCount]);
 // The fixed opaque block also retains mod-owned crane state, outside the retail heap.
@@ -97,6 +99,8 @@ bool exportLatest(void *out, u32 capacity, u8 sourceProfile,
                   u32 *outRecordToken);
 bool inspectFile(const void *data, u32 size, SusamuneGhostFileHeader *header);
 bool importPlayback(const void *data, u32 size, bool imported);
+bool pinProjectedRace(const GhostTraceRaceProjection::Track &, const void *manifest,
+                      u32 bytes, bool imported);
 // Frozen when a pinned library opponent begins a matching QFT attempt.
 bool raceContext(RaceContext *out);
 bool bindRaceContext(s16 ilEntry, s32 startingPbQf);

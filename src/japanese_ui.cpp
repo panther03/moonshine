@@ -123,15 +123,27 @@ void vertex(float x, float y, u32 rgba, u16 s, u16 t) {
 }
 
 namespace JapaneseUi {
+static_assert(sizeof(TextBuffer) == SUSAMUNE_JP_UI_TEXT_LIMIT, "translation buffer size");
 bool available() { return ready(); }
 bool enabled() { return ready() && !sEnglish; }
 void toggle() { if (ready()) sEnglish = !sEnglish; }
 
-const char *text(const char *english) {
-    return sEnglish ? english : translated(english);
+const char *text(const char *english, TextBuffer &buffer) {
+    return sEnglish ? english : translated(english, buffer);
 }
 
-const char *translated(const char *english) {
+const char *text(const char *english) {
+    // The immutable V3 payload stops before this synchronous draw scratch.
+#if IS_EMULATOR
+    const auto base = SUSAMUNE_JP_UI_DOLPHIN_BASE;
+#else
+    const auto base = SUSAMUNE_JP_UI_PPC_BASE;
+#endif
+    auto *buffer = reinterpret_cast<TextBuffer *>(base + SUSAMUNE_JP_UI_SIZE - sizeof(TextBuffer));
+    return text(english, *buffer);
+}
+
+const char *translated(const char *english, TextBuffer &buffer) {
     if (!english || !ready()) return english;
     unsigned int hash = 0x811C9DC5, fingerprint = 5381;
     for (const u8 *p = reinterpret_cast<const u8 *>(english); *p; ++p) {
@@ -146,14 +158,22 @@ const char *translated(const char *english) {
     }
     if (lo == word(20)) return english;
     const u8 *entry = sAsset + 64 + lo * 8;
-    return SusamuneJpUiWord(entry) == hash && SusamuneJpUiHalf(entry + 4) == fingerprint
-        ? reinterpret_cast<const char *>(sAsset + word(24) + SusamuneJpUiHalf(entry + 6)) : english;
+    if (SusamuneJpUiWord(entry) != hash || SusamuneJpUiHalf(entry + 4) != fingerprint)
+        return english;
+    const unsigned int offset = SusamuneJpUiHalf(entry + 6);
+    if (word(4) == SUSAMUNE_JP_UI_LEGACY_VERSION)
+        return reinterpret_cast<const char *>(sAsset + word(24) + offset);
+    const unsigned int bytes = word(28);
+    const u8 *packed = sAsset + word(32) - bytes;
+    return SusamuneJpUiText(packed + offset, bytes - offset, sAsset + word(24), buffer)
+        ? buffer : english;
 }
 
 int format(char *out, size_t capacity, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    int result = vsnprintf(out, capacity, text(fmt), args);
+    TextBuffer buffer;
+    int result = vsnprintf(out, capacity, text(fmt, buffer), args);
     va_end(args);
     if (out && capacity) {
         const u8 *p = reinterpret_cast<const u8 *>(out);

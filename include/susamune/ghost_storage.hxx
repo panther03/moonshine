@@ -33,7 +33,11 @@ bool browseOnline(bool nextPage = false, int level = -2);
 bool downloadOnline(int row);
 bool accountAction(unsigned action);
 const GhostServiceAccountInfo *accountInfo();
+bool canRace(const SusamuneGhostSlotInfo &info);
+bool canUpload(const Identity &identity);
 bool uploadOnline(const Identity &identity);
+// -2 when idle, -1 during unknown-length work, or 0..100 for the current stage.
+int uploadProgress();
 struct UploadDraft {
     GhostServiceUpload upload, backup;
     u8 length, page, cursor;
@@ -42,6 +46,7 @@ struct UploadDraft {
 UploadDraft &uploadDraft();
 bool beginUploadDraft();
 void closeOnline();
+bool closeUpload();
 const struct GhostServicePage *onlinePage();
 u32 pageOffset(bool imported);
 u32 pageCount(bool imported);
@@ -55,6 +60,9 @@ bool isLoaded(const Identity &identity);
 bool saveNew(u32 expectedSelectionToken = 0);
 bool load(const Identity &identity);
 bool loadObserver(const Identity &identity, bool secondary);
+bool beginComparison(const Identity &, const Identity &);
+bool comparisonPending();
+void cancelComparison();
 bool remove(const Identity &identity);
 bool exportShare(const Identity &identity);
 

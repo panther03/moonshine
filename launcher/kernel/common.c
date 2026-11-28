@@ -162,43 +162,20 @@ static u8 stm_in[0x20] ALIGNED(32);
 static u8 stm_out[0x20] ALIGNED(32);
 
 //extern bool isWiiVC;
-void Shutdown( void )
+void Shutdown(void)
 {
-	dbgprintf("Got Shutdown button call\n");
-	if( ConfigGetConfig(NIN_CFG_MEMCARDEMU) )
+	if (ConfigGetConfig(NIN_CFG_MEMCARDEMU))
 		EXIShutdown();
-	
-	if(IsWiiU())
-		write32( 0x0D8005E0, 0xFFFFFFFE );
+	ShutdownConsole();
+}
 
-	write32( HW_RESETS, (read32( HW_RESETS ) | 0x20 ) & (~1) );
-
-#if 0
-
-#ifdef DEBUG
-	int i;
-	//if( ConfigGetConfig(NIN_CFG_MEMEMU) )
-	//{
-	//	for( i = 0; i < 0x20; i+=4 )
-	//		dbgprintf("0x%08X:0x%08X\t0x%08X\r\n", i, read32( EXI_BASE + i ), read32( EXI_SHADOW + i ) );
-	//	dbgprintf("\r\n");
-	//}
-
-	for( i = 0; i < 0x30; i+=4 )
-		dbgprintf("0x%08X:0x%08X\r\n", i, read32( DI_BASE + i ) );
-	dbgprintf("\r\n");
-
-	for( i = 0; i < 0x30; i+=4 )
-		dbgprintf("0x%08X:0x%08X\t0x%08X\r\n", 0x0D806000 + i, read32( 0x0D806000 + i ), read32( 0x0D006000 + i ) );
-#endif
-
-#endif
-	/* Allow all IOS IRQs again */
+void ShutdownConsole(void)
+{
+	// Restore IOS IRQs before the Nintendont STM power-off request.
 	write32(HW_IPC_ARMCTRL, 0x36);
-	/* Send STM Shutdown Ioctl (works on Wii, vWii and Wii VC) */
-	s32 stm_fd = IOS_Open(stm_imm, 0);
-	IOS_Ioctl(stm_fd,0x2003,stm_in,0x20,stm_out,0x20);
-	while(1) mdelay(100);
+	const s32 stm_fd = IOS_Open(stm_imm, 0);
+	IOS_Ioctl(stm_fd, 0x2003, stm_in, sizeof(stm_in), stm_out, sizeof(stm_out));
+	while (1) mdelay(100);
 }
 
 /**

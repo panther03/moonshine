@@ -55,7 +55,8 @@ class JapaneseUiTests(unittest.TestCase):
         harness = '''
 #include "susamune/japanese_ui.h"
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
-static const u8 *sAsset, *sProbeAsset; static bool sChecked, sEnglish;
+using TextBuffer = char[SUSAMUNE_JP_UI_TEXT_LIMIT];
+static const u8 *sAsset; static u8 *sProbeAsset; static bool sChecked, sEnglish;
 static u16 sCacheIds[64]; static u8 sCache[64][128];
 static unsigned int sNext, barriers, flushes, invalidations;
 #define IS_EMULATOR 0
@@ -67,18 +68,23 @@ static void GXInvalidateTexAll() {++invalidations;}
 extern "C" void *memset(void *p,int v,__SIZE_TYPE__ n) {volatile u8 *b=(volatile u8*)p;while(n--)*b++=v;return p;}
 '''
         for signature in ('bool ready()', 'unsigned int word(', 'unsigned int nextCode(', 'int glyph(',
-                          'int units(', 'u8 *image(', 'const char *translated(', 'const char *text(', 'bool available()', 'bool enabled()', 'void toggle()', 'const char *fitLine('):
+                          'int units(', 'u8 *image(', 'const char *translated(',
+                          'const char *text(const char *english, TextBuffer &buffer)',
+                          'const char *text(const char *english)', 'bool available()', 'bool enabled()', 'void toggle()', 'const char *fitLine('):
             harness += function(source, signature)+'\n'
         harness += '''
 extern "C" {
 __declspec(dllexport) int valid(const u8 *p,unsigned int n) {return SusamuneJpUiValid(p,n);}
-__declspec(dllexport) void reset(const u8 *p,unsigned int n) {
+__declspec(dllexport) void reset(u8 *p,unsigned int n) {
  sAsset=nullptr;sProbeAsset=p;sChecked=false;sEnglish=false;ready();sNext=barriers=flushes=invalidations=0;
  for(unsigned int i=0;i<64;++i)sCacheIds[i]=0;
 }
 __declspec(dllexport) void switchLanguage() {toggle();}
-__declspec(dllexport) const char *rawLookup(const char *p) {return translated(p);}
-__declspec(dllexport) const char *lookup(const char *p) {return text(p);}
+static TextBuffer lookupBuffer;
+__declspec(dllexport) const char *rawLookup(const char *p) {return translated(p,lookupBuffer);}
+__declspec(dllexport) const char *lookup(const char *p) {return text(p,lookupBuffer);}
+__declspec(dllexport) const char *drawLookup(const char *p) {return text(p);}
+__declspec(dllexport) const char *lookupInto(const char *p, TextBuffer *buffer) {return text(p,*buffer);}
 __declspec(dllexport) int measure(const char *p) {return units(p);}
 __declspec(dllexport) const char *line(const char *p,char *out,unsigned int n,int max,int size) {return fitLine(p,out,n,max,size);}
 __declspec(dllexport) const u8 *getImage(int id) {return image(id);}
@@ -94,7 +100,9 @@ __declspec(dllexport) unsigned int counts(unsigned int which) {return which==0?b
         cls.lib.valid.argtypes = [C.c_void_p,C.c_uint]
         cls.lib.reset.argtypes = [C.c_void_p,C.c_uint]
         cls.lib.lookup.argtypes = [C.c_char_p]; cls.lib.lookup.restype = C.c_char_p
+        cls.lib.drawLookup.argtypes = [C.c_char_p]; cls.lib.drawLookup.restype = C.c_char_p
         cls.lib.rawLookup.argtypes = [C.c_char_p]; cls.lib.rawLookup.restype = C.c_char_p
+        cls.lib.lookupInto.argtypes = [C.c_char_p,C.c_void_p]; cls.lib.lookupInto.restype = C.c_void_p
         cls.lib.measure.argtypes = [C.c_char_p]; cls.lib.measure.restype = C.c_int
         cls.lib.line.argtypes = [C.c_char_p,C.c_void_p,C.c_uint,C.c_int,C.c_int]
         cls.lib.line.restype = C.c_void_p
@@ -127,6 +135,82 @@ __declspec(dllexport) unsigned int counts(unsigned int which) {return which==0?b
         self.assertEqual(len(self.asset)%32,0)
         self.assertTrue(self.lib.valid(self.buffer,len(self.asset)))
 
+    def test_legacy_asset_and_wii_and_dolphin_compressed_exports(self):
+        from timewarp_emulator_export import language_operations
+
+        source = ROOT / 'data/japanese_ui.tsv'
+        uncompressed, _ = text_pool(value for _, value in catalogue(source))
+        self.assertLess(self.report['text_bytes'] + self.report['text_dictionary_bytes'], len(uncompressed))
+
+        # Exercise old-format loading with representative labels. Releases use the packed catalogue.
+        keys = {'Savestates', 'Hiragana', 'Katakana', 'Take over here',
+                'Online  %u - %u   Best of %u', '{A} Watch / Take over    {X} Stop Watch'}
+        rows = [row for row in source.read_text(encoding='utf-8').splitlines()
+                if row.split('\t', 1)[0] in keys]
+        self.assertEqual(len(rows), len(keys))
+        legacy_source = Path(self.work.name) / 'legacy.tsv'
+        legacy_source.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+        legacy, _ = build(legacy_source, legacy=True)
+
+        asset = C.create_string_buffer(bytes(legacy))
+        self.assertTrue(self.lib.valid(asset, len(legacy)))
+        self.lib.reset(asset, len(legacy))
+        self.assert_catalogue_roundtrips(rows)
+
+        dolphin, _ = build(dolphin=True)
+        asset = C.create_string_buffer(bytes(dolphin))
+        self.assertTrue(self.lib.valid(asset, len(dolphin)))
+        self.lib.reset(asset, len(dolphin))
+        self.assertNotEqual(self.lib.lookup(b'Saved states'), b'Saved states')
+        self.assertEqual(self.lib.lookup(b'SD savestates'), b'SD savestates')
+        for version in (legacy, self.asset, dolphin):
+            ops, evidence = language_operations([], [], 'jp', 'ja', version)
+            self.assertEqual(ops[0]['value'], version)
+            self.assertEqual(evidence['bytes'], len(version))
+
+    def test_text_buffers_preserve_two_translations_and_apply_bounds(self):
+        first = C.create_string_buffer(b'X' * 140)
+        second = C.create_string_buffer(b'Y' * 140)
+        left = self.lib.lookupInto(b'Hiragana', first)
+        right = self.lib.lookupInto(b'Katakana', second)
+        self.assertEqual((left, right), (C.addressof(first), C.addressof(second)))
+        self.assertEqual(C.string_at(left), self.lib.lookup(b'Hiragana'))
+        self.assertEqual(C.string_at(right), self.lib.lookup(b'Katakana'))
+        self.assertEqual(first.raw[128:], b'X' * 12 + b'\0')
+        self.assertEqual(second.raw[128:], b'Y' * 12 + b'\0')
+
+    def test_pinned_draw_borrows_only_the_reserved_asset_tail(self):
+        asset = C.create_string_buffer(MAX_SIZE)
+        C.memmove(asset, bytes(self.asset), len(self.asset))
+        self.lib.reset(asset, len(self.asset))
+        original = asset.raw[:MAX_SIZE - 128]
+        self.assertEqual(self.lib.drawLookup(b'Katakana'), self.lib.lookup(b'Katakana'))
+        self.assertEqual(asset.raw[:MAX_SIZE - 128], original)
+        self.assertNotEqual(asset.raw[MAX_SIZE - 128:], bytes(128))
+        self.lib.switchLanguage()
+        tail = asset.raw[MAX_SIZE - 128:]
+        self.assertEqual(self.lib.drawLookup(b'Katakana'), b'Katakana')
+        self.assertEqual(asset.raw[MAX_SIZE - 128:], tail)
+
+        invalid = bytearray(self.asset)
+        invalid.extend(bytes(MAX_SIZE - len(invalid)))
+        struct.pack_into('>II', invalid, 8, len(invalid), 0)
+        struct.pack_into('>I', invalid, 12, zlib.crc32(invalid))
+        self.assertFalse(self.lib.valid(C.create_string_buffer(bytes(invalid)), len(invalid)))
+
+    def test_rejects_invalid_text_dictionary_and_overlong_expansion_after_valid_crc(self):
+        start, packed_size, end = struct.unpack_from('>3I', self.asset, 24)
+        packed = end - packed_size
+        mutations = [(start, b'\x00\x01'), (start + 2, b'\xff\xff'),
+                     (start + 64, b'\0'), (packed, b'A' * 128),
+                     (70, struct.pack('>H', packed_size))]
+        for offset, data in mutations:
+            bad = bytearray(self.asset)
+            bad[offset:offset + len(data)] = data
+            struct.pack_into('>I', bad, 12, 0)
+            struct.pack_into('>I', bad, 12, zlib.crc32(bad))
+            self.assertFalse(self.lib.valid(C.create_string_buffer(bytes(bad)), len(bad)), offset)
+
     def test_all_keyboard_characters_have_glyphs(self):
         offset, count = struct.unpack_from('>II', self.asset, 32)
         codes = {struct.unpack_from('>H', self.asset, offset + 4*i)[0] for i in range(count)}
@@ -134,11 +218,16 @@ __declspec(dllexport) unsigned int counts(unsigned int which) {return which==0?b
         for character in characters:
             self.assertIn(int.from_bytes(character.encode('cp932'),'big'),codes,character)
 
+    def assert_catalogue_roundtrips(self, rows):
+        for line in rows:
+            if not line.strip() or line.startswith('#'):
+                continue
+            en, ja = line.split('\t')
+            self.assertEqual(self.lib.lookup(expand(en, TOKENS)), expand(ja, JA_TOKENS), en)
+
     def test_entire_catalogue_roundtrips_through_production_lookup(self):
-        for line in (ROOT/'data/japanese_ui.tsv').read_text(encoding='utf-8').splitlines():
-            if not line.strip() or line.startswith('#'):continue
-            en,ja=line.split('\t')
-            self.assertEqual(self.lib.lookup(expand(en,TOKENS)),expand(ja,JA_TOKENS),en)
+        rows = (ROOT / 'data/japanese_ui.tsv').read_text(encoding='utf-8').splitlines()
+        self.assert_catalogue_roundtrips(rows)
 
     def test_achievement_supplement_changes_only_the_missing_glyph(self):
         supplement = supplemental_glyphs()

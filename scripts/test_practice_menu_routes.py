@@ -44,7 +44,7 @@ struct TMarioGamePad {enum{CSTICK_UP=1,CSTICK_DOWN=2,CSTICK_LEFT=4,CSTICK_RIGHT=
 static int action,events,closeCount,fromMenu,bindTarget,settingDirection;
 void hit(int id){action=id;++events;}
 struct Menu {u32 navigationInput(TMarioGamePad *p){return p->nav;}
-    void hide(){++closeCount;}void toast(const char*){}};
+    void hide(){++closeCount;}void hideReplayCameraAfterDraw(){hide();}void toast(const char*){}};
 struct Binds {bool rec;bool recording(){return rec;}
     void beginRecord(BindId id){rec=true;bindTarget=id;}
     void cancelRecord(){rec=false;}}gBinds;
@@ -60,19 +60,24 @@ bool requestPauseToggle(bool menu){fromMenu=menu;hit(1);return true;}
 bool requestStep(bool menu){fromMenu=menu;hit(2);return true;}
 bool requestFreeCameraToggle(){hit(5);return true;}
 void recenterCamera(){hit(6);}
+bool cameraPathAction(int,int=1){return false;}
 bool requestRecord(){hit(7);return true;}
 bool requestPlayback(){hit(8);return true;}
 bool requestContinue(){hit(10);return true;}
 void requestStop(){hit(9);}
 const char *status(){return "status";}
 }
+namespace GhostWorldRuntime { bool active(){return false;} }
+namespace GhostComparisonNative { bool displaying(){return false;} }
+namespace ReplayCamera { bool toggle(){return PracticeSession::requestFreeCameraToggle();} }
+namespace Noclip { bool enter(){hit(11);return true;} }
 '''
         body = r'''
 class PracticeControlsTab {
 public:
-PracticeControlsTab(int):mSel(0),mBinding(false){focus();}
+PracticeControlsTab(int):mSel(0),mBinding(false),mPath(false){focus();}
 METHODS
-u8 mSel;bool mBinding;RawPromptInput mInput;
+u8 mSel;bool mBinding,mPath;RawPromptInput mInput;
 };
 static void reset(){action=events=closeCount=fromMenu=settingDirection=0;
     bindTarget=-1;gBinds.rec=false;JUTGamePad::mPadStatus[0].mButton=0;
@@ -133,7 +138,8 @@ extern "C" __declspec(dllexport) int fourthButton(int button,int *out){
 
     def test_each_page_reaches_its_own_actions(self):
         for page, row, action, closes, from_menu in (
-                (1, 0, 5, 1, 0), (1, 1, 1, 1, 1), (1, 7, 6, 0, 0)):
+                (1, 0, 5, 1, 0), (1, 1, 1, 1, 1), (1, 7, 6, 0, 0),
+                (1, 9, 11, 1, 0)):
             self.assertEqual(self.route(page, row),
                              (1, [action, closes, from_menu, row, -1, 0]))
 
@@ -179,7 +185,7 @@ extern "C" __declspec(dllexport) int fourthButton(int button,int *out){
             self.assertEqual(list(out), [1, 0, 0, 0])
 
     def test_navigation_stays_within_each_page(self):
-        for page, last in ((1, 7),):
+        for page, last in ((1, 9),):
             self.assertEqual(self.route(page, 0, 1, 0)[1][3], last)
             self.assertEqual(self.route(page, last, 2, 0)[1][3], 0)
 

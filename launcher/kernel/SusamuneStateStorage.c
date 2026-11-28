@@ -42,7 +42,7 @@ typedef char StateNamePathsFit[
 typedef char StateDirectoriesFit[
     sizeof("1:" MOONSHINE_DATA_ROOT MOONSHINE_TAS_DIR "/tas_4294967295") <=
         sizeof(Directory) ? 1 : -1];
-static u32 ScanId, ScanSize;
+static u32 ScanId;
 static char RequestName[SUSAMUNE_STATE_NAME_BYTES];
 static struct SusamuneTasRequest TasContext;
 static struct SusamuneTasManifest TasProject;
@@ -224,7 +224,8 @@ static bool ReadNames(u32 id, u32 crc, struct SusamuneStateNameRecord *latest, u
     char path[72];
     FRESULT result, closed;
     UINT done;
-    u32 i, size;
+    u32 i;
+    FSIZE_t size;
     bool readable = true;
     memset(latest, 0, sizeof(*latest));
     *copy = 1;
@@ -365,6 +366,12 @@ static void Finish(u32 status)
     Phase = IDLE;
 }
 
+void SusamuneStateStorageShutdown(void)
+{
+    if (FileOpen && f_close(&File) == FR_OK)
+        FileOpen = false;
+}
+
 bool SusamuneStateStorageQuiescent(void)
 {
     return Phase == IDLE && !FileOpen && !DirOpen && !CloseFailed && StateGhostIdle();
@@ -424,7 +431,7 @@ bool SusamuneStateStoragePending(void)
         STATE_MAILBOX->request.seq, STATE_MAILBOX->request.session, STATE_MAILBOX->request.command);
 }
 
-static bool ValidFileSize(u32 size)
+static bool ValidFileSize(FSIZE_t size)
 {
     return size == sizeof(Header) + Header.metadataSize + Header.packedSize;
 }
@@ -467,7 +474,6 @@ static void AddCatalog(void)
     struct SusamuneStateCatalog *c = &STATE_MAILBOX->catalog;
     struct SusamuneStateCatalogEntry entry;
     u32 at, i;
-    if (!SusamuneStateHeaderValid(&Header) || !ValidFileSize(ScanSize)) return;
     memset(&entry, 0, sizeof(entry));
     entry.id = ScanId; entry.packedSize = Header.packedSize;
     entry.metadataSize = Header.metadataSize; entry.rawSize = Header.rawSize;
@@ -729,7 +735,6 @@ void SusamuneStateStorageService(void)
             }
             ScanId = CatalogId(info.fname);
             if ((info.fattrib & AM_DIR) || (ScanId && ScanId <= Request.id)) continue;
-            ScanSize = info.fsize;
             if (ScanId) Paths(ScanId);
             else {
                 char leaf[64];
@@ -743,11 +748,12 @@ void SusamuneStateStorageService(void)
         return;
     }
     if (Phase == CATALOG_HEADER) {
+        const FSIZE_t fileSize = f_size(&File);
         result = f_read(&File, &Header, sizeof(Header), &done);
         if (f_close(&File) != FR_OK) result = FR_DISK_ERR;
         FileOpen = false; Phase = CATALOG_NEXT;
         if (result != FR_OK || done != sizeof(Header) ||
-            !SusamuneStateHeaderValid(&Header) || !ValidFileSize(ScanSize)) return;
+            !SusamuneStateHeaderValid(&Header) || !ValidFileSize(fileSize)) return;
         if (ScanId) AddCatalog();
         else {
             FileId = Request.id + 1u;

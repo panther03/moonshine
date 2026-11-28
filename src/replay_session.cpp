@@ -11,12 +11,15 @@ ReplayPolicy::State &state=*reinterpret_cast<ReplayPolicy::State*>(MS_TRACE_CONT
 bool initialized;
 static_assert(sizeof(ReplayPolicy::State)<=0x100,"replay policy excludes the report worker");
 }
-void begin(bool tas){initialized=true;ReplayPolicy::begin(state,tas);}
+void begin(bool tas){if(!initialized)state={};initialized=true;ReplayPolicy::begin(state,tas);}
 void stop(){
     if(!initialized)return;
     if(ReplayPolicy::playing(state))gQFTTimer.markPracticeAssisted();
     ReplayPolicy::stop(state);
 }
+void takeOver(){if(initialized)ReplayPolicy::takeOver(state);}
+void fileSelect(){if(initialized)ReplayPolicy::fileSelect(state);}
+bool blocksNativeSave(){return initialized&&ReplayPolicy::blocksNativeSave(state);}
 void stageEntry(bool replaying){if(initialized)ReplayPolicy::stageEntry(state,replaying);}
 bool blocksResults(){return initialized&&ReplayPolicy::blocksResults(state);}
 bool sourceTas(){return initialized&&ReplayPolicy::sourceTas(state);}

@@ -86,7 +86,8 @@ extern "C" __declspec(dllexport) void rate(float value){cadence=value;}
             "SETTING_NATIVE_GRADIENT_MOTION", "SETTING_NATIVE_GRADIENT_SPEED",
             "SETTING_GAMEPLAY_SPEED", "SETTING_SLOWDOWN_PRESET", "SETTING_COLLISION_VIEWER",
             "SETTING_COLLISION_LEGEND", "SETTING_GHOST_CAMERA", "SETTING_FINISH_BREAKDOWN",
-            "SETTING_MENU_SOUNDS", "SETTING_EXPERIMENTAL_RAM_LOAD"}
+            "SETTING_MENU_SOUNDS", "SETTING_EXPERIMENTAL_RAM_LOAD", "SETTING_GHOST_PATH",
+            "SETTING_NATIVE_TIMER_DECIMAL_SEPARATOR", "SETTING_MENU_CUSTOM_BACKGROUND"}
         actual = {name for i, name in enumerate(self.ids) if self.lib.excluded(i)}
         self.assertEqual(actual, expected)
 

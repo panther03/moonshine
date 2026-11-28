@@ -117,6 +117,130 @@ bool startWatch(){
     state.mode=WATCHING;return true;
 }
 }
+#elif MOONSHINE_GHOST_TRACE && IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+#include "susamune/dolphin_trace.hxx"
+#include "susamune/dolphin_trace_archive.hxx"
+#include "susamune/dolphin_files.hxx"
+#include "susamune/ghost_recording.hxx"
+#include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_trace.hxx"
+#include "susamune/ghost.hxx"
+#include "susamune/menu.hxx"
+#include "Dolphin/mem.h"
+#include "Dolphin/printf.h"
+
+namespace GhostRecordingNative {
+namespace {
+enum Mode { IDLE, WAIT_FOR_WRITER, READING, READY, WATCHING, CANCELING };
+struct Native {
+    unsigned char manifest[256];
+    void *image;
+    Mode mode;
+    unsigned waitFrames;
+    bool two, imported;
+};
+static_assert(sizeof(Native) <= MS_TRACE_NATIVE_BYTES, "Dolphin recording controls exceed their lease");
+Native &state = *reinterpret_cast<Native *>(MS_TRACE_CONTROL_PPC + MS_TRACE_NATIVE_OFFSET);
+bool installed;
+void message(const char *text) { if (gMenu) gMenu->toast(text); }
+void release() {
+    if (state.image) DolphinTrace::releaseReplay();
+    state.image = nullptr;
+    state.mode = IDLE;
+}
+bool load(const void *manifest, unsigned bytes, bool observer, bool secondary) {
+    if (!installed || !observer || secondary || state.two || state.mode != IDLE ||
+        !Ghost::observerPreparing() || !manifest || bytes != sizeof(state.manifest)) return false;
+    const auto *p = static_cast<const unsigned char *>(manifest);
+    if (MsRecordingWord(p + 32) != *reinterpret_cast<volatile const unsigned *>(0x80000000u) ||
+        MsRecordingWord(p + 224) > DolphinTrace::kImageCapacity) return false;
+    memcpy(state.manifest, manifest, bytes);
+    state.mode = WAIT_FOR_WRITER;
+    state.waitFrames = 0;
+    return true;
+}
+bool checkpoint(GhostRecording::Checkpoint &, bool) { return false; }
+int discard(GhostRecording::Identity id, bool) { return DolphinTrace::discard(id.nonce, id.run) ? 1 : 0; }
+const GhostRecording::Backend backend = {load, checkpoint, discard};
+}
+void poll() {
+    if (!installed) {
+        unsigned nonce;
+        if (!DolphinFiles::available() || !GhostTrace::backendIdentity(nonce)) return;
+        auto &runtime = *reinterpret_cast<GhostRecording::Runtime *>(MS_TRACE_CONTROL_PPC + 0x2400);
+        state = {};
+        installed = GhostRecording::install(runtime, nonce, GhostRecordingLifecycle::kRequired, backend);
+        return;
+    }
+    if (state.mode == WAIT_FOR_WRITER) {
+        const unsigned bytes = MsRecordingWord(state.manifest + 224);
+        state.image = DolphinTrace::acquireReplay(bytes);
+        if (!state.image) {
+            if (++state.waitFrames < 120) return;
+            release();
+            message("Not enough replay memory - save or discard unsaved ghosts");
+            return;
+        }
+        const bool opened = state.imported ? DolphinTraceArchive::beginImported(state.manifest, state.image, bytes)
+                                           : DolphinTraceArchive::begin(state.manifest, state.image, bytes);
+        if (!opened) {
+            release();
+            message("Could not open saved replay");
+            return;
+        }
+        state.mode = READING;
+    }
+    if (state.mode == READING || state.mode == CANCELING) {
+        const auto result = DolphinTraceArchive::poll();
+        if (result == DolphinTraceArchive::PENDING) return;
+        if (state.mode == READING && result == DolphinTraceArchive::READY) state.mode = READY;
+        else release();
+    }
+    if (state.mode == WATCHING) {
+        unsigned status[32];
+        GhostWorldRuntime::status(status);
+        if (status[3]) {
+            GhostWorldRuntime::stop();
+            release();
+            char text[64];
+            snprintf(text, sizeof(text), "Replay stopped at check %u (%u)", status[3], status[4]);
+            message(text);
+        } else if (!GhostWorldRuntime::active()) {
+            release();
+            message("Replay ended");
+        }
+    }
+}
+void prepareWatch(bool two) { if (installed && state.mode == IDLE) { state.two = two; state.imported = false; } }
+void selectDolphinImport(bool imported) { if (installed && state.mode == IDLE) state.imported = imported; }
+void cancelWatch() {
+    if (!installed) return;
+    if (state.mode == READING) {
+        DolphinTraceArchive::cancel();
+        state.mode = CANCELING;
+    } else if (state.mode != CANCELING) {
+        if (state.mode == WATCHING) GhostWorldRuntime::stop();
+        release();
+    }
+}
+bool fileBusy() { return installed && state.mode == CANCELING; }
+bool watchReady() { return installed && state.mode == READY; }
+bool watchWaiting() {
+    return installed && (state.mode == WAIT_FOR_WRITER || state.mode == READING || state.mode == CANCELING);
+}
+bool startWatch() {
+    if (!watchReady()) return false;
+    if (!GhostWorldRuntime::armSaved(state.image, MsRecordingWord(state.manifest + 224)) ||
+        !GhostWorldRuntime::setSourceRunFlags(MsRecordingWord(state.manifest + 28)) ||
+        !GhostWorldRuntime::startRecorded()) {
+        GhostWorldRuntime::stop();
+        release();
+        return false;
+    }
+    state.mode = WATCHING;
+    return true;
+}
+}
 #else
 namespace GhostRecordingNative {
 void poll(){}

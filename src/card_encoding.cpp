@@ -1,5 +1,6 @@
 #include "Dolphin/CARD.h"
 #include "susamune/addresses.hxx"
+#include "susamune/replay_session.hxx"
 
 namespace {
 
@@ -21,6 +22,8 @@ s32 mountCard(s32 channel, void *workArea, CARDCallback detachCallback) {
 
 extern "C" s32 susamuneCardMount(s32 channel, void *workArea,
                                   CARDCallback detachCallback) {
+    if (channel == CARD_SLOTA && ReplaySession::blocksNativeSave())
+        return CARD_ERROR_NOCARD;
     s32 result = mountCard(channel, workArea, detachCallback);
     if (result != CARD_ERROR_ENCODING) return result;
 

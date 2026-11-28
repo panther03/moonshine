@@ -26,17 +26,26 @@ class PracticeCheckpointTests(unittest.TestCase):
 #include "susamune/practice_session.hxx"
 #include "susamune/savestate.hxx"
 #include "susamune/mem2_map.h"
+#include "susamune/tas_tape_codec.hxx"
 extern "C" void *memcpy(void*d,const void*s,size_t n){for(size_t i=0;i<n;++i)((volatile u8*)d)[i]=((const u8*)s)[i];return d;}
 extern "C" void *memset(void*d,int v,size_t n){for(size_t i=0;i<n;++i)((volatile u8*)d)[i]=(u8)v;return d;}
-const u32 kMaxFrames=4096,kSavedTakeVersion=2,kFrameFingerprintMask=0x7fffffff,kDigitalButtons=0x1f7f;
+extern "C" void *memmove(void*d,const void*s,size_t n){
+    auto *dst=(volatile u8*)d;auto *src=(const u8*)s;
+    if(dst<src)for(size_t i=0;i<n;++i)dst[i]=src[i];else while(n){--n;dst[n]=src[n];}
+    return d;
+}
+const u32 kMaxFrames=SUSAMUNE_TAS_MAX_FRAMES,kRawFrames=SUSAMUNE_TAS_RAW_FRAMES,kCompactAt=4000;
+const u32 kSavedTakeVersion=2,kPackedSavedTakeVersion=3,kFrameFingerprintMask=0x7fffffff,kDigitalButtons=0x1f7f;
 enum SavedTakeFlags {SAVED_PAD=1,SAVED_RNG=2,SAVED_TAKE=4,SAVED_RECORDING=8,SAVED_PAUSED=16};
-struct Frame {SusamunePracticeInput input;u32 fingerprint;};
+using Frame=TasTape::Frame;
 struct PadHistory {u8 shared[80],controls[80],meaning[0x4c];};
 struct Pad {PadHistory history;};
 static Pad pad;
 static struct {void*mCurrentHeap;Pad*mGamePads[1];} gpApplication;
 static struct PracticeSeed {PadHistory pad;u32 generation,stage,heap;bool valid,rngSaved;} sSeeds[3];
-static Frame storage[kMaxFrames],*sFrames=storage;
+static Frame storage[kRawFrames],*sFrames=storage;
+static u8 *sTape=reinterpret_cast<u8 *>(storage);
+static unsigned int sPackedTapeBytes;
 static SusamuneTasTransition sTransitions[32];
 static u32 sTransitionCount,sTransitionCursor,sStartScene;
 static PadHistory sStatePad,sModalPad;
@@ -66,6 +75,7 @@ void message(const char*p){lastMessage=p;}
 void warnDesync(u32 frame){if(sDesyncFrame<0){sDesyncFrame=frame;message("desync warning");}}
 void invalidate(){}
 namespace Ghost {bool observerStatsSuppressed(){return observer;}}
+namespace GhostWorldRuntime {unsigned controls(){return 0;}}
 const int SETTING_SAVE_RNG_STATE=1,BIND_SAVESTATE_LOAD=2;
 struct JUTGamePad {enum{A=0x100,B=0x200,START=0x1000};};
 static struct {bool getBool(int){return rng;}} gSettings;
@@ -79,9 +89,11 @@ bool SavestateManager::practiceData(u32 i,PracticeSession::SavestateData*out)con
 }
 SavestateManager::SlotInfo SavestateManager::slotInfo(u32 i)const{return i<3?infos[i]:SlotInfo{};}
 ''' + '\n'.join(function_source(production, name) for name in (
-    "u32 hashBytes(", "bool validSavedTake(", "bool findTakeStart()", "bool validSceneKey(",
+    "u32 hashBytes(", "u32 packedSavedBytes(", "u32 tapePrefixBytes(", "bool tapeHash(",
+    "bool tapeHashMatches(", "Frame tapeFrame(", "void truncateTape(", "bool appendTapeFrame(",
+    "bool validSavedTake(", "bool findTakeStart()", "bool validSceneKey(",
     "bool validTransitions(", "u32 transitionsThrough(")) + r'''
-void stopTape(const char*){if(sRecord)sTapeHash=hashBytes(2166136261u,sFrames,sCount*sizeof(Frame));sRecord=sReplay=sEditArmed=false;}
+void stopTape(const char*){if(sRecord&&!tapeHash(sCount,tapePrefixBytes(sCount),sTapeHash))sTapeHash=0;sRecord=sReplay=sEditArmed=false;}
 namespace PracticeSession {
 bool available(){return true;}
 ''' + functions + r'''
@@ -92,7 +104,7 @@ static SusamuneTasTakeData exported;
 static Frame exportedFrames[kMaxFrames];
 static SusamuneTasTransition exportedTransitions[32];
 extern "C" __declspec(dllexport) void reset(){
-    memset(storage,0,sizeof(storage));memset(infos,0,sizeof(infos));memset(metadata,0,sizeof(metadata));
+    memset(storage,0,sizeof(storage));sPackedTapeBytes=0;memset(infos,0,sizeof(infos));memset(metadata,0,sizeof(metadata));
     memset(archives,0,sizeof(archives));memset(&pad,0,sizeof(pad));
     liveScene=0x02000000;memset(sTransitions,0,sizeof(sTransitions));sTransitionCount=sTransitionCursor=0;sStartScene=currentSceneKey();
     sOriginKey[0]=sOriginKey[1]=sCount=sCursor=sTakePosition=sTapeSeed=sTapeSlot=sTapeHash=sTapeStage=sTapeStart=sSteps=0;
@@ -117,13 +129,19 @@ extern "C" __declspec(dllexport) int save(unsigned i){
 }
 extern "C" __declspec(dllexport) void start(unsigned i){
     sOriginKey[0]=archives[i].data.stateKey[0];sOriginKey[1]=archives[i].data.stateKey[1];
-    sTakeAttached=sRecord=true;sCount=sTakePosition=0;sSettingsHash=liveSettings;sTapeStart=liveFingerprint;
+    sTakeAttached=sRecord=true;sCount=sTakePosition=sPackedTapeBytes=0;sSettingsHash=liveSettings;sTapeStart=liveFingerprint;
     sStartScene=liveScene;sTransitionCount=sTransitionCursor=0;
 }
-extern "C" __declspec(dllexport) void append(unsigned value){
-    sFrames[sCount].input.buttons=(u16)value;sFrames[sCount].fingerprint=++liveFingerprint;
-    ++sCount;sTakePosition=sCount;sTakeAttached=true;
+extern "C" __declspec(dllexport) int append(unsigned value){
+    Frame frame={};frame.input.buttons=(u16)value;frame.fingerprint=++liveFingerprint;
+    if(!appendTapeFrame(sCount,frame))return 0;
+    ++sCount;sTakePosition=sCount;sTakeAttached=true;return 1;
 }
+extern "C" __declspec(dllexport) unsigned packedBytes(){return sPackedTapeBytes;}
+extern "C" __declspec(dllexport) unsigned archiveVersion(unsigned slot){return archives[slot].data.version;}
+extern "C" __declspec(dllexport) unsigned tapeVersion(){return exported.version;}
+extern "C" __declspec(dllexport) void corruptPackedIndex(){reinterpret_cast<u8 *>(exportedFrames)[0]^=4;}
+
 extern "C" __declspec(dllexport) int load(unsigned i,unsigned own){
     StateCodec::WriteSpan spans[3];if(!PracticeSession::savestateRestoreSpans(archives[i].data,spans))return 0;
     sOwnLoad=own!=0;
@@ -139,7 +157,7 @@ extern "C" __declspec(dllexport) void config(unsigned key,unsigned value){
     case 2:observer=value;break;case 3:storageReady=value;break;
     case 4:rng=value;break;case 5:pad.history.meaning[0]=(u8)value;break;
     case 6:archives[1].data.frames=value;break;case 7:archives[1].frames[0].input.buttons^=1;break;
-    case 8:sRecord=false;sTapeHash=hashBytes(2166136261u,sFrames,sCount*sizeof(Frame));break;
+    case 8:sRecord=false;if(!tapeHash(sCount,tapePrefixBytes(sCount),sTapeHash))sTapeHash=0;break;
     case 9:for(unsigned i=0;i<3;++i)infos[i].valid=false;++sStageGeneration;break;
     case 10:metadata[value]=archives[0].data;infos[value]={true,2,0,99,1000};break;
     case 11:sTakePosition=value;break;
@@ -174,7 +192,7 @@ extern "C" __declspec(dllexport) void corruptTake(unsigned key){
     case 3:exported.frames=4097;break;case 4:exported.transitionCount=33;break;
     case 5:exported.originKey[1]^=1;break;case 6:exported.position=4097;break;}
 }
-extern "C" __declspec(dllexport) unsigned input(unsigned i){return sFrames[i].input.buttons;}
+extern "C" __declspec(dllexport) unsigned input(unsigned i){return tapeFrame(i).input.buttons;}
 extern "C" __declspec(dllexport) int resume(){return PracticeSession::requestContinue();}
 extern "C" __declspec(dllexport) int origin(){return findTakeStart();}
 extern "C" __declspec(dllexport) const char*status(){return lastMessage;}
@@ -183,7 +201,7 @@ extern "C" __declspec(dllexport) const char*status(){return lastMessage;}
         seek = seek[seek.index('namespace {'):]
         seek = seek.split('\nnamespace PracticeSession {\n__attribute__((section(".text.practice_recorded_input")))', 1)[0]
         text += r'''
-static bool sStepping,sFreeze,sTransitionSetup,sModal;
+static bool sStepping,sFreeze,sTransitionSetup,sModal,sBorrowedPause;
 static unsigned sMenuAction,sTransitionMode;
 static u16 sPriorButtons,sStartRelease;
 static SusamunePracticeInput sPhysical;
@@ -195,7 +213,7 @@ namespace StageLoader {bool resultOwnsInput(){return false;}}
 namespace ModelEditorPreview {void restoreAll(){}}
 void restoreCamera(){}
 static bool sFreeCamera;
-struct TMarDirector {enum {STATE_GAME_STARTING=2,STATE_STAGE_EXIT=9,STATE_STAGE_EXIT_2=12};u32 mCurState;u8 padding[0x50];s32 mTickBudget;};
+struct TMarDirector {enum {STATE_GAME_STARTING=2,STATE_STAGE_EXIT=9,STATE_STAGE_EXIT_2=12};u32 mCurState;u8 padding[0x50];s32 mTickBudget;void direct(){}};
 static TMarDirector director,*gpMarDirector=&director;
 bool stageReady(){return gameplay;}
 namespace PracticeSession {
@@ -236,7 +254,7 @@ extern "C" __declspec(dllexport) void seekTick(unsigned failure){
     PracticeSession::seekBeforeDirect();
     if(sSeek.phase!=PracticeSession::SEEK_PLAYING)return;
     if(sReplay && !sFreeze && sCursor<sCount) {
-        ++sCursor;sTakePosition=sCursor;liveFingerprint=sFrames[sCursor-1].fingerprint;
+        ++sCursor;sTakePosition=sCursor;liveFingerprint=tapeFrame(sCursor-1).fingerprint;
     }
     PracticeSession::seekAfterDirect();
 }
@@ -595,6 +613,61 @@ extern "C" __declspec(dllexport) int attemptLabel(){return PracticeSession::atte
         for state, visible in ((0, 0), (1, 0), (2, 1), (4, 1), (5, 1), (7, 1), (9, 0), (12, 0)):
             self.lib.seekMutate(10, state)
             self.assertEqual(self.lib.attemptLabel(), visible)
+
+    def test_packed_take_crosses_raw_limit_and_keeps_checkpoint_prefix(self):
+        self.assertTrue(self.lib.save(0))
+        self.lib.start(0)
+        for i in range(8192):
+            self.assertTrue(self.lib.append((i // 4) % 71))
+            if i == 5110:
+                self.assertTrue(self.lib.save(1))
+        self.assertEqual(self.lib.value(0), 8192)
+        self.assertEqual(self.lib.archiveVersion(1), 3)
+        self.assertGreater(self.lib.packedBytes(), 0)
+        self.assertLessEqual(self.lib.packedBytes(), 65536)
+        self.assertFalse(self.lib.append(1))
+        for i in (0, 31, 32, 3999, 4000, 4096, 5110, 8191):
+            self.assertEqual(self.lib.input(i), (i // 4) % 71)
+
+        self.assertTrue(self.lib.exportTake())
+        self.assertEqual(self.lib.tapeVersion(), 2)
+        self.assertTrue(self.lib.load(1, 1))
+        self.assertEqual(self.lib.value(0), 8192)
+        self.assertTrue(self.lib.load(1, 0))
+        self.assertEqual(self.lib.value(0), 5111)
+        self.assertEqual(self.lib.input(5110), (5110 // 4) % 71)
+        self.assertTrue(self.lib.importTake(1))
+        self.assertEqual((self.lib.value(0), self.lib.value(7)), (8192, 5111))
+        self.assertTrue(self.lib.resume())
+        self.assertTrue(self.lib.append(417))
+        self.assertEqual(self.lib.input(5111), 417)
+        self.assertEqual(self.lib.value(0), 5112)
+
+    def test_packed_archive_rejects_invalid_index_before_replacing_live_tape(self):
+        self.assertTrue(self.lib.save(0))
+        self.lib.start(0)
+        for i in range(4200):
+            self.assertTrue(self.lib.append(i // 8))
+        self.assertTrue(self.lib.exportTake())
+        self.lib.corruptPackedIndex()
+        self.assertFalse(self.lib.importTake(0))
+        self.assertEqual(self.lib.value(0), 4200)
+        self.assertEqual(self.lib.input(4199), 4199 // 8)
+
+    def test_incompressible_take_keeps_old_raw_capacity(self):
+        self.assertTrue(self.lib.save(0))
+        self.lib.start(0)
+        for i in range(4096):
+            self.assertTrue(self.lib.append(i))
+        self.assertFalse(self.lib.append(4096))
+        self.assertEqual(self.lib.packedBytes(), 0)
+        self.assertEqual(self.lib.value(0), 4096)
+        self.assertTrue(self.lib.save(1))
+        self.assertEqual(self.lib.archiveVersion(1), 2)
+        self.assertTrue(self.lib.exportTake())
+        self.assertEqual(self.lib.tapeVersion(), 1)
+        self.assertTrue(self.lib.importTake(1))
+        self.assertEqual(self.lib.value(0), 4096)
 
     def test_corrupt_or_oversized_prefix_cannot_resume(self):
         self.checkpoint()

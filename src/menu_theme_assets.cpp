@@ -28,6 +28,7 @@ const u32 kGuideOffset = 0x5ae00;
 const u32 kOptionOffset = 0x48000;
 const u32 kPoseOffset = kOptionOffset + SUSAMUNE_MENU_ASSET_BACKUP_SIZE;
 const u32 kTitleOffset = kPoseOffset + MenuIconFrames::PoseBytes + 32;
+const u32 kTitleScratchOffset = kTitleOffset + 32 + MenuSubtitleTitle::Bytes;
 const u32 kGuideMagic = 0x4d544732;
 const u32 kOptionMagic = 0x4d544f34;
 const unsigned kGuideCount = 12;
@@ -51,8 +52,8 @@ static_assert(kOptionOffset + SUSAMUNE_MENU_ASSET_BACKUP_SIZE <= kGuideOffset,
               "option GPU upload overlaps the persistent guide cache");
 static_assert(kPoseOffset + MenuIconFrames::PoseBytes + 32 <= kGuideOffset,
               "alternate artwork exceeds the checked archive gap");
-static_assert(kTitleOffset + MenuSubtitleTitle::Bytes + 32 <= kGuideOffset,
-              "subtitle heading exceeds the existing artwork gap");
+static_assert(kTitleScratchOffset + MenuSubtitleTitle::Bytes <= kGuideOffset,
+              "subtitle heading workspace exceeds the existing artwork gap");
 
 bool sOptionReady;
 bool sBooAttempted;
@@ -86,6 +87,10 @@ struct Archive {
     u32 size, data, entries, count, strings, stringBytes;
 };
 
+Archive sDrawArchive;
+const u8 *sDrawBase;
+bool sCacheDrawArchive, sDrawArchiveValid;
+
 // Include every file extent, not just RARC's claimed total, before borrowing slack.
 bool openArchive(const u8 *base, u32 capacity, Archive &out) {
     if (!base || capacity < 0x40) return false;
@@ -107,6 +112,15 @@ bool openArchive(const u8 *base, u32 capacity, Archive &out) {
         if (!(f[1] & 0x02000000) && !range(f[2], f[3], h[4])) return false;
     }
     return true;
+}
+
+bool guideArchive(const u8 *base, Archive &archive) {
+    if (!sCacheDrawArchive) return openArchive(base, kGuideOffset, archive);
+    if (base != sDrawBase) {
+        sDrawBase = base;
+        sDrawArchiveValid = openArchive(base, kGuideOffset, archive);
+    }
+    return sDrawArchiveValid;
 }
 
 const u8 *find(const Archive &archive, const char *name, u32 &bytes) {
@@ -288,6 +302,14 @@ void loadGuide(void *guide, JSUMemoryInputStream &stream) {
 }
 
 namespace MenuThemeAssets {
+DrawScope::DrawScope(bool shown) {
+    // Validate once per synchronous draw when the setup thread is idle.
+    sCacheDrawArchive = shown && OSIsThreadTerminated(&gSetupThread);
+    sDrawBase = nullptr;
+}
+
+DrawScope::~DrawScope() { sCacheDrawArchive = false; }
+
 const char *worldTitle(unsigned line) {
     static const char names[] = "Delfino\0Airstrip\0Delfino\0Plaza\0Bianco\0Hills\0"
         "Ricco\0Harbor\0Gelato\0Beach\0Pinna\0Park\0Sirena\0Beach\0"
@@ -334,27 +356,28 @@ const ResTIMG *get(Asset asset, unsigned pose) {
     if (!director || (!director->_260 && !OSIsThreadTerminated(&gSetupThread)))
         return nullptr;
     u8 *buffer = gameBuffer(director);
-    Archive archive;
-    if (!buffer || !openArchive(buffer, kGuideOffset, archive)) return nullptr;
+    Archive temporary;
+    Archive &archive = sCacheDrawArchive ? sDrawArchive : temporary;
+    if (!buffer || !guideArchive(buffer, archive)) return nullptr;
     if(asset==MoonshineTitle) {
         if(!sBooAttempted || archive.size>kOptionOffset)return nullptr;
         u32 *tag=reinterpret_cast<u32 *>(buffer+kTitleOffset);
         u8 *gpu=reinterpret_cast<u8 *>(tag)+32;
         if(*tag!=0x4d544831){
-            GXDrawDone();MenuSubtitleTitle::copy(gpu);*tag=0x4d544831;
+            GXDrawDone();
+            MenuSubtitleTitle::copy(gpu, buffer + kTitleScratchOffset);
+            *tag = 0x4d544831;
             DCFlushRange(tag,MenuSubtitleTitle::Bytes+32);GXInvalidateTexAll();
         }
         return texture(gpu,MenuSubtitleTitle::Bytes);
     }
-    const unsigned frame = asset == TabPad ? 0 : 1;
-    const u8 *alternate = (pose & 1) ? MenuIconFrames::get(frame) : nullptr;
-    if (alternate && sBooAttempted && archive.size <= kOptionOffset) {
+    if (asset == TabPad && (pose & 1) && sBooAttempted && archive.size <= kOptionOffset) {
         u32 *tag = reinterpret_cast<u32 *>(buffer + kPoseOffset);
         u8 *gpu = reinterpret_cast<u8 *>(tag) + 32;
-        const u32 identity = 0x4d545030 + frame;
+        const u32 identity = 0x4d545030;
         if (*tag != identity) {
             GXDrawDone();
-            memcpy(gpu, alternate, MenuIconFrames::PoseBytes);
+            MenuIconFrames::copyController(gpu);
             *tag = identity;
             DCFlushRange(tag, MenuIconFrames::PoseBytes + 32);
             GXInvalidateTexAll();

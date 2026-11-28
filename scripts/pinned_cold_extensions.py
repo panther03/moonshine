@@ -187,7 +187,7 @@ ILING = frozenset((
     'reconcileRecordsPBs__0Fv',
     'episodeChoiceIndex__0Fi',
     'pbSlot__0Fi',
-    'selectedStart__0Fi',
+    'selectedStart__0Fib',
     'parentOrSelf__0FUc',
     'entryFinish__0FRCQ205Entry',
     'sameCourse__0FRCQ29LevelWarp4DestRCQ29LevelWarp4Dest',
@@ -306,7 +306,6 @@ STAGE_LOADER = frozenset((
     'departureResultPending__11StageLoaderFv',
     'draw__11StageLoaderFP4Menu',
     'fastAnyStart__11StageLoaderFi',
-    'fastTextSuppressed__11StageLoaderFv',
     'holdGameModeBeforeUpdate__11StageLoaderFP12TMarDirector',
     'holdPostSaveDeparture__11StageLoaderFv',
     'init__11StageLoaderFv',
@@ -696,7 +695,7 @@ NEW_MODULES.update({
         "beginUploadDraft__12GhostStorageFv", "uploadDraft__12GhostStorageFv",
         "sanitizeSlot__Q212GhostStorage0FRC21SusamuneGhostSlotInfoP21SusamuneGhostSlotInfob",
         "browseOnline__12GhostStorageFbi", "downloadOnline__12GhostStorageFi",
-        "closeOnline__12GhostStorageFv", "onlinePage__12GhostStorageFv",
+        "closeOnline__12GhostStorageFv", "closeUpload__12GhostStorageFv", "onlinePage__12GhostStorageFv",
         "accountAction__12GhostStorageFUi", "accountInfo__12GhostStorageFv",
         "uploadOnline__12GhostStorageFRCQ212GhostStorage8Identity",
         "webStatus__Q212GhostStorage0Fl",
@@ -715,7 +714,7 @@ NEW_MODULES.update({
         "phaseForSpeed__14GradientMotionFUc",
         "sample__14GradientMotionFPA3_CUcUsUsUcUsPUc",
     )),
-    "ghost.cpp": frozenset(("takeOverObserver__5GhostFv",)),
+    "ghost.cpp": frozenset(),
     "section_history.cpp": frozenset((
         "adopt__21SectionHistoryDisplayFUc",
         "draw__21SectionHistoryDisplayFP4Menub",
@@ -994,8 +993,8 @@ NEW_CONSOLE_ONLY = frozenset(("live_transport.cpp", "menu_theme_assets.cpp", "me
 NEW_MODULES.update({
     "menu_palette.cpp": frozenset(("adopt__11MenuPaletteFv", "colour__11MenuPaletteFUiQ28JUtility6TColor",
         "names__11MenuPaletteFv", "reset__11MenuPaletteFv", "stage__11MenuPaletteFv")),
-    "metadata_values.cpp": frozenset(("format__14MetadataValuesFPcUlUiRCQ214MetadataValues5Extra",
-        "label__14MetadataValuesFUib", "read__14MetadataValuesFPC6TMarioUl", "reset__14MetadataValuesFv")),
+    "metadata_values.cpp": frozenset(("format__14MetadataValuesFPcUlUiRCQ214MetadataValues5Extrai",
+        "label__14MetadataValuesFUib", "read__14MetadataValuesFPC6TMarioUlUi", "reset__14MetadataValuesFv")),
     "metadata_display.cpp": frozenset(("fieldLabel__0FRC22MetadataDisplayLiveCfgi",)),
 })
 NEW_MODULES["menu_theme.cpp"] |= frozenset(("spine__0FQ28JUtility6TColor",))
@@ -1010,7 +1009,7 @@ MODULES["japanese_ui.cpp"] = frozenset((
 ))
 NEW_MODULES["japanese_ui.cpp"] = frozenset((
     "available__10JapaneseUiFv", "enabled__10JapaneseUiFv", "toggle__10JapaneseUiFv",
-    "translated__10JapaneseUiFPCc",
+    "translated__10JapaneseUiFPCcRA128_c", "SusamuneJpUiText__FPCUcUiPCUcPc",
 ))
 NEW_MODULES["creation_extras.cpp"] = frozenset(("keyboardPages__0FUc", "keyboardGlyph__0FUcbUiPc"))
 
@@ -1346,9 +1345,12 @@ def extract(build, region, sections, relocations, protected, target):
     owners["__modules__"] = set(objects)
     image = budget.LinkedImage(build / f"susamune_{region}.o", owners)
     active = selectors(target)
+    if target == "console" and region == "jp":
+        active["ghost_storage.cpp"] |= SAVED_RACE_JP_RAW
     jp_only = {"japanese_ui.cpp": MODULES["japanese_ui.cpp"] | NEW_MODULES["japanese_ui.cpp"],
                "creation_extras.cpp": frozenset(("keyboardPages__0FUc",)),
                "pachinko_spin.cpp": frozenset(("init__12PachinkoSpinFv",))}
+    jp_only.update(JP_ON_DEMAND_FUNCTIONS)
     if region != "jp":
         active = {module: names - jp_only.get(module, frozenset()) for module, names in active.items()}
     new_modules = list(NEW_MODULES.items())
@@ -1367,7 +1369,15 @@ def extract(build, region, sections, relocations, protected, target):
             active[module] = active.get(module, frozenset()) | names
     # New interfaces may be present in an object but unused in a regional link.
     # Keep the source inventory strict; relocate only exclusively owned live bodies.
+    demo = objects.get("ghost_replay_test.cpp")
+    replay_tools = demo and any(d["name"] == "action__15GhostReplayTestFUi"
+                                for group in demo["definitions"].values() for d in group)
     for module, names in OPTIONAL_NEW_MODULES.items():
+        if not replay_tools:
+            if module == "ghost_replay_test.cpp":
+                continue
+            if module == "menu.cpp":
+                names = names - REPLAY_TEST_TAB_FUNCTIONS
         if region != "jp":
             names = names - jp_only.get(module, frozenset())
         obj = objects.get(module)
@@ -1692,7 +1702,7 @@ OPTIONAL_NEW_MODULES = {
         'separate__Q216GhostWorldReplay0FPCvUiPCvUi',
         'missing__Q216GhostWorldReplay0FRQ216GhostWorldReplay6ReplayUi',
         'closeSourceFrame__Q216GhostWorldReplay0FRQ216GhostWorldReplay6Replay',
-        'SusamuneGhostSimulationSettingsValid__FPCUc',
+        'acceptSettings__Q216GhostWorldReplay0FRQ216GhostWorldReplay6ReplayPCUc',
         'beginFrame__16GhostWorldReplayFRQ216GhostWorldReplay6ReplayRCQ216GhostWorldReplay11NativeFrameRQ216GhostWorldReplay9FrameView',
         'begin__16GhostWorldReplayFRQ216GhostWorldReplay6ReplayUiUiUiUiQ216GhostWorldReplay4ModePQ216GhostWorldReplay8MovementUiPQ216GhostWorldReplay10RandomCallUi',
         'cancel__16GhostWorldReplayFRQ216GhostWorldReplay6Replay',
@@ -1806,7 +1816,7 @@ TRACE_MENU_CODE_FUNCTIONS |= frozenset(('observeFrame__17GhostWorldRuntimeFv',))
 # Keep transport headroom for the recording/library and replay integrations.
 TRACE_MENU_CODE_FUNCTIONS |= frozenset((
     'drawFullNotice__0FP4Menu',
-    'format__14MetadataValuesFPcUlUiRCQ214MetadataValues5Extra',
+    'format__14MetadataValuesFPcUlUiRCQ214MetadataValues5Extrai',
     'recordResult__0Fil',
     'formatCustomLine__0FPCcUlRCQ206ValuesRUlPci',
     'adopt__14CreationExtrasFPCV19SusamuneCreationCfg',
@@ -1858,15 +1868,18 @@ TRACE_MENU_CODE_FUNCTIONS |= frozenset((
 
 OPTIONAL_NEW_MODULES['ghost_world_witness.cpp'] = frozenset((
     'actor__Q217GhostWorldWitness0FRCQ217GhostWorldWitness6MemoryRQ217GhostWorldWitness4HashUi',
+    'actorSlot__Q217GhostWorldWitness0FRCQ217GhostWorldWitness4HashUi',
     'add__17GhostWorldWitnessFRQ217GhostWorldWitness4HashUiRCQ217GhostWorldWitness5Actor',
     'address__Q217GhostWorldWitness0FUiUi',
     'begin__17GhostWorldWitnessFRQ217GhostWorldWitness4HashPUiUi',
     'captureNative__17GhostWorldWitnessFUiPUiUi',
     'capture__17GhostWorldWitnessFRCQ217GhostWorldWitness6MemoryUiPUiUi',
+    'countReference__Q217GhostWorldWitness0FRQ217GhostWorldWitness4Hash',
     'decode__17GhostWorldWitnessFPCvUiRQ217GhostWorldWitness6Record',
     'encode__17GhostWorldWitnessFRA20_UcRCQ217GhostWorldWitness6Record',
     'finish__17GhostWorldWitnessFRCQ217GhostWorldWitness4Hash',
     'hashWord__Q217GhostWorldWitness0FUiUi',
+    'insertActor__Q217GhostWorldWitness0FRQ217GhostWorldWitness4HashUiUiRCQ217GhostWorldWitness5Actor',
     'list__Q217GhostWorldWitness0FRCQ217GhostWorldWitness6MemoryRQ217GhostWorldWitness4HashUibRUi',
     'matches__17GhostWorldWitnessFRCQ217GhostWorldWitness6RecordRCQ217GhostWorldWitness6Record',
     'read__Q217GhostWorldWitness0FRCQ217GhostWorldWitness6MemoryUiPvUi',
@@ -2192,7 +2205,7 @@ OPTIONAL_NEW_MODULES["ghost_trace.cpp"] = NEW_MODULES.pop("ghost_trace.cpp") | f
     'checkpointExport__10GhostTraceFRQ210GhostTrace18CheckpointSnapshot',
     'checkpointPoll__Q210GhostTrace0Fv',
     'checkpointReady__10GhostTraceFRCQ210GhostTrace18CheckpointSnapshot',
-    'checkpointSaved__10GhostTraceFUiUi',
+    'checkpointSaved__10GhostTraceFUiUib',
     'checkpointSourceOwned__10GhostTraceFUiUi',
     'clear__16GhostCheckpointsFRQ216GhostCheckpoints5StateUiUi',
     'command__Q210GhostTrace0FUiUi',
@@ -2232,7 +2245,7 @@ OPTIONAL_NEW_MODULES["ghost_recording.cpp"] |= frozenset((
     'checkpointExport__14GhostRecordingFRQ210GhostTrace18CheckpointSnapshot',
     'checkpointLoadPending__14GhostRecordingFv',
     'checkpointLoadReady__14GhostRecordingFRCQ210GhostTrace18CheckpointSnapshotUiUi',
-    'checkpointSaved__14GhostRecordingFUiUi',
+    'checkpointSaved__14GhostRecordingFUiUib',
     'commitCheckpointLoad__14GhostRecordingFv',
     'discard__14GhostRecordingFUi',
     'install__14GhostRecordingFRQ214GhostRecording7RuntimeUiUiRCQ214GhostRecording7Backend',
@@ -2294,7 +2307,7 @@ TRACE_MENU_CODE_FUNCTIONS |= frozenset((
     'onILResult__8LiveRaceFilb',
     'holdPostSaveDeparture__11StageLoaderFv',
     'copySaveableName__5GhostFPcUlPUl',
-    'translated__10JapaneseUiFPCc',
+    'translated__10JapaneseUiFPCcRA128_c',
     'configPayload__Q28LiveRace0FPUcUi',
     'applyEntryOverlay__0Fi',
     'unlock__0FQ27Records13AchievementIdb',
@@ -2395,7 +2408,7 @@ TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES['ghost_recording.cpp']
 TRACE_MENU_CODE_FUNCTIONS |= frozenset((
     'ban__14LiveGroupRulesFRQ214LiveGroupRules5StateUiUiQ214LiveGroupRules5Token',
     'searchAvailable__4MenuCFv',
-    'selectedStart__0Fi',
+    'selectedStart__0Fib',
     'worldPBSummary__7RecordsFQ27Records5WorldbPUcPUcPl',
     'shinePublishPending__0Fv',
     'publishPose__13LiveTransportFRC0PCvUi',
@@ -2545,7 +2558,6 @@ TRACE_MENU_CODE_FUNCTIONS |= frozenset((
     'forfeit__8LiveRaceFv',
     'hasUnsavedPB__5GhostFv',
     'liveRejectionCause__0Fv',
-    'fastTextSuppressed__11StageLoaderFv',
     'cancelLocal__Q29LiveGroup0FRQ29LiveGroup4Room',
     'reset__11LiveInvitesFRQ211LiveInvites5StateUiUi',
     'abortRound__Q28LiveRace0FPCcb',
@@ -2581,7 +2593,8 @@ TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES["ghost_world_replay.cpp"] | OP
 MODULES.setdefault("ghost_storage.cpp", frozenset())
 MODULES["ghost_storage.cpp"] |= frozenset(("saveNew__12GhostStorageFUl",))
 
-OPTIONAL_NEW_MODULES["ghost_world_runtime.cpp"] |= frozenset(("active__17GhostWorldRuntimeFv",))
+OPTIONAL_NEW_MODULES["ghost_world_runtime.cpp"] |= frozenset((
+    "active__17GhostWorldRuntimeFv", "drawHeldStage__17GhostWorldRuntimeFP12TMarDirectorUi"))
 TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES["ghost_world_runtime.cpp"]
 
 # Checked publication/encoded-copy exporter inventory.
@@ -2592,6 +2605,7 @@ OPTIONAL_NEW_MODULES['ghost_trace_export_io.cpp'] |= frozenset((
     'buffer__18GhostTraceExportIoFRQ218GhostTraceExportIo6Client',
     'close__18GhostTraceExportIoFRQ218GhostTraceExportIo6Client',
     'commit__18GhostTraceExportIoFRQ218GhostTraceExportIo6ClientUi',
+    'discardUpload__18GhostTraceExportIoFRQ218GhostTraceExportIo6ClientUiUiUi',
     'configure__18GhostTraceExportIoFRQ218GhostTraceExportIo6ClientRCQ218GhostTraceExportIo5HooksUi',
     'issue__Q218GhostTraceExportIo0FRQ218GhostTraceExportIo6ClientUiUiUiUi',
     'poll__18GhostTraceExportIoFRQ218GhostTraceExportIo6Client',
@@ -2713,7 +2727,7 @@ OPTIONAL_NEW_MODULES['ghost_trace.cpp'] |= frozenset((
     'checkpointExport__10GhostTraceFRQ210GhostTrace18CheckpointSnapshot',
     'checkpointPoll__Q210GhostTrace0Fv',
     'checkpointReady__10GhostTraceFRCQ210GhostTrace18CheckpointSnapshot',
-    'checkpointSaved__10GhostTraceFUiUi',
+    'checkpointSaved__10GhostTraceFUiUib',
     'checkpointSourceOwned__10GhostTraceFUiUi',
     'clear__16GhostCheckpointsFRQ216GhostCheckpoints5StateUiUi',
     'command__Q210GhostTrace0FUiUi',
@@ -2787,7 +2801,7 @@ OPTIONAL_NEW_MODULES['ghost_recording.cpp'] |= frozenset((
     'checkpointExport__14GhostRecordingFRQ210GhostTrace18CheckpointSnapshot',
     'checkpointLoadPending__14GhostRecordingFv',
     'checkpointLoadReady__14GhostRecordingFRCQ210GhostTrace18CheckpointSnapshotUiUi',
-    'checkpointSaved__14GhostRecordingFUiUi',
+    'checkpointSaved__14GhostRecordingFUiUib',
     'checkpoint__14GhostRecordingFRQ223GhostRecordingLifecycle10Checkpointb',
     'commitCheckpointLoad__14GhostRecordingFv',
     'completed__23GhostRecordingLifecycleFRQ223GhostRecordingLifecycle5StateRCQ223GhostRecordingLifecycle10Completion',
@@ -2829,6 +2843,7 @@ OPTIONAL_NEW_MODULES["ghost_trace.cpp"] -= frozenset(("saveProbeIdle__10GhostTra
 
 OPTIONAL_NEW_MODULES["ghost_trace_share.cpp"] = frozenset((
     "begin__15GhostTraceShareFPCvUi", "poll__15GhostTraceShareFv", "busy__15GhostTraceShareFv", "cancel__15GhostTraceShareFv",
+    "cancelUpload__15GhostTraceShareFv",
 ))
 TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES["ghost_trace_share.cpp"]
 
@@ -2966,13 +2981,14 @@ OPTIONAL_NEW_MODULES['ghost_world_runtime.cpp'] |= frozenset((
 ))
 TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES['ghost_world_runtime.cpp']
 OPTIONAL_NEW_MODULES.setdefault('menu.cpp', frozenset())
-OPTIONAL_NEW_MODULES['menu.cpp'] |= frozenset((
+REPLAY_TEST_TAB_FUNCTIONS = frozenset((
     'draw__13ReplayTestTabFP4Menuiiii',
     'focus__13ReplayTestTabFv',
     'summary__13ReplayTestTabCFv',
     'title__13ReplayTestTabCFv',
     'update__13ReplayTestTabFP4MenuP13TMarioGamePad',
 ))
+OPTIONAL_NEW_MODULES['menu.cpp'] |= REPLAY_TEST_TAB_FUNCTIONS
 TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES['menu.cpp']
 
 NEW_COMDAT_MODULES |= frozenset(("menu.cpp",))
@@ -3225,6 +3241,10 @@ TRACE_MENU_CODE_FUNCTIONS -= frozenset((
 
 # JP stages these already-relocated UI helpers in the packed trace span.
 JP_PACKED_TRACE_UI_FUNCTIONS = frozenset((
+    "performCamera__11GhostCameraFP15CPolarSubCameraUlPQ26JDrama9TGraphics",
+    "hookSimulation__Q212ReplayCamera0Fb",
+    "toggle__12ReplayCameraFv",
+    "update__12ReplayCameraFv",
     "drawPanel__0FP4Menub",
     "cameraPathValue__15PracticeSessionFiPcUi",
     "webStatus__Q212GhostStorage0Fl",
@@ -3311,13 +3331,13 @@ _PR76_CPU_HELPERS = {
         'continuationBackgroundPending__10GhostTraceFv',
         'continuationPublicationPending__10GhostTraceFv',
         'fastContinuationUntracked__10GhostTraceFv',
-        'fastPreparedRun__10GhostTraceFUi',
+        'fastPreparedRun__10GhostTraceFUib',
         'initializeCapture__10GhostTraceFUiUib',
         'pollFastContinuation__Q210GhostTrace0Fv',
         'stopFastContinuation__10GhostTraceFv',
+        'takeRewindRefusal__10GhostTraceFv',
     )),
     'ghost_recording.cpp': frozenset((
-        'authorizeFastCheckpointLoad__14GhostRecordingFRCQ210GhostTrace18CheckpointSnapshotUiUi',
         'checkpointLoadRecorded__14GhostRecordingFv',
         'prepareFastCheckpointLoad__14GhostRecordingFRCQ210GhostTrace18CheckpointSnapshotUiUi',
         'stopUnrecorded__Q214GhostRecording0Fv',
@@ -3366,3 +3386,348 @@ _PR78_STAGE_BOOKKEEPING = {
 for _owner, _names in _PR78_STAGE_BOOKKEEPING.items():
     OPTIONAL_NEW_MODULES[_owner] |= _names
 TRACE_MENU_CODE_FUNCTIONS |= frozenset(name for names in _PR78_STAGE_BOOKKEEPING.values() for name in names)
+
+# The Dolphin trace adapters add no Wii code. Keep these checked CPU bodies in
+# the existing cold span so the Japanese build does not grow its arena.
+EMULATOR_NEW_MODULES["dolphin_trace.cpp"] = frozenset((
+    "service__12DolphinTraceFUi", "init__12DolphinTraceFv",
+    "forkImage__12DolphinTraceFRC13MsTraceBranch", "completionHashes__12DolphinTraceFUiRUiRUiRUi",
+    "keep__Q212DolphinTrace0FRC14MsTraceRequest", "compact__Q212DolphinTrace0Fb",
+))
+EMULATOR_NEW_MODULES["dolphin_trace_archive.cpp"] = frozenset((
+    "poll__19DolphinTraceArchiveFv", "begin__19DolphinTraceArchiveFPCvPvUi",
+))
+EMULATOR_NEW_MODULES.setdefault("state_codec.cpp", frozenset())
+EMULATOR_NEW_MODULES["state_codec.cpp"] |= frozenset(("compressBlock__12DolphinTraceFPvPCUcUiPUc",))
+
+# The replay-only controller restore fits in the existing Wii cold code span.
+_PR82_HELD_PAD = frozenset(("finishPracticeHold__15GhostWorldInputFRQ215GhostWorldInput6Borrow",))
+NEW_MODULES.setdefault("ghost_world_input.cpp", frozenset())
+NEW_MODULES["ghost_world_input.cpp"] |= _PR82_HELD_PAD
+CONSOLE_ONLY.setdefault("ghost_world_input.cpp", frozenset())
+CONSOLE_ONLY["ghost_world_input.cpp"] |= _PR82_HELD_PAD
+TRACE_MENU_CODE_FUNCTIONS |= _PR82_HELD_PAD
+
+# Stage handoff bookkeeping uses the existing compressed Wii code span.
+_PR83_STAGE_HANDOFF = frozenset(("continueOrdinaryStage__14GhostRecordingFUiUi",))
+NEW_MODULES.setdefault("ghost_recording.cpp", frozenset())
+NEW_MODULES["ghost_recording.cpp"] |= _PR83_STAGE_HANDOFF
+CONSOLE_ONLY.setdefault("ghost_recording.cpp", frozenset())
+CONSOLE_ONLY["ghost_recording.cpp"] |= _PR83_STAGE_HANDOFF
+TRACE_MENU_CODE_FUNCTIONS |= _PR83_STAGE_HANDOFF
+
+# Existing call gates can reach the savestate validation and Watch setting checks.
+_PR84_VALIDATION_HELPERS = {
+    "savestate.cpp": frozenset(("checkLoadSlot__16SavestateManagerFUlUlb",
+                                 "updateHook__16SavestateManagerFbb")),
+    "menu.cpp": frozenset(("drawMovieToast__4MenuFv",)),
+    "settings.cpp": frozenset(("replayLocksSetting__0F9SettingId",)),
+    "ghost_simulation.cpp": frozenset(("recordedSetting__15GhostSimulationFUi",)),
+}
+for _owner, _names in _PR84_VALIDATION_HELPERS.items():
+    OPTIONAL_NEW_MODULES.setdefault(_owner, frozenset())
+    OPTIONAL_NEW_MODULES[_owner] |= _names
+TRACE_MENU_CODE_FUNCTIONS |= frozenset(name for names in _PR84_VALIDATION_HELPERS.values() for name in names)
+
+RENAMED_INPUTS.setdefault("iling.cpp", {})["selectedStart__0Fib"] = "selectedStart__0Fi"
+
+# These practice, layout and playlist helpers have ordinary CPU call edges.
+_PR86_CPU = {
+    "noclip.cpp": (
+        "enter__6NoclipFv", "beforeDirect__6NoclipFP12TMarDirectorb",
+        "land__Q26Noclip0Fv", "moveTo__Q26Noclip0FRCQ29JGeometry8TVec3<f>",
+        "positionValid__Q26Noclip0FRCQ29JGeometry8TVec3<f>", "message__Q26Noclip0FPCc", "reset__6NoclipFv",
+    ),
+    "metadata_display.cpp": (
+        "fieldSlots__0FRC22MetadataDisplayLiveCfgPUs", "orderedFieldName__15MetadataDisplayCFi",
+        "moveField__15MetadataDisplayFii",
+    ),
+    "iling.cpp": (
+        "episodeStart__0Fib", "locationCount__0FRCQ29LevelWarp4Dest",
+        "selectedStartKey__5ILingFi", "startChoiceName__5ILingFii",
+        "setStartChoice__5ILingFii", "defaultStart__0Fi",
+    ),
+    "stage_loader.cpp": (
+        "formatDelta__0FUlUlPcUl",
+        "renameCustomPlaylist__11StageLoaderFiPCc", "customPlaylistName__11StageLoaderFiPcUl",
+    ),
+    "practice_visuals.cpp": (
+        "drawLoadZones__Q215PracticeVisuals0FP4MenuRCQ315PracticeVisuals010ProjectionP12TIdxGroupObj",
+        "drawCylinder__Q215PracticeVisuals0FP4MenuRCQ315PracticeVisuals010ProjectionRCQ29JGeometry8TVec3<f>ffUcRCQ28JUtility6TColor",
+    ),
+}
+for _unit, _helpers in _PR86_CPU.items():
+    OPTIONAL_NEW_MODULES[_unit] = OPTIONAL_NEW_MODULES.get(_unit, frozenset()) | frozenset(_helpers)
+
+# Online's retained vtable entry delegates its branch-only implementation.
+_PR86_ONLINE_UPDATE = "updateOnline__Q209OnlineTabFP4MenuP13TMarioGamePad"
+OPTIONAL_NEW_MODULES["menu.cpp"] |= frozenset((_PR86_ONLINE_UPDATE,))
+TRACE_MENU_CODE_FUNCTIONS |= frozenset((_PR86_ONLINE_UPDATE,))
+_PR86_WII_PLAYLIST = frozenset(("finishPlaylistBest__0Fv",))
+NEW_MODULES["stage_loader.cpp"] = NEW_MODULES.get("stage_loader.cpp", frozenset()) | _PR86_WII_PLAYLIST
+CONSOLE_ONLY["stage_loader.cpp"] |= _PR86_WII_PLAYLIST
+
+# The capacity rescue only runs after a Wii manual save has failed to fit.
+# Keep the ordinary encoding and restore functions in their existing locations.
+_PR88_STATE_RESCUE = {
+    "savestate.cpp": frozenset(("saveDenseSharedCandidate__0FPCQ210StateCodec8ReadSpanUlUlRQ210StateCodec6ResultQ210StateCodec9ZeroRange",)),
+    "state_codec.cpp": frozenset(("compressDenseDeflate__10StateCodecFPvUiPCQ210StateCodec8ReadSpanUiPCQ210StateCodec9WriteSpanUiQ210StateCodec9ZeroRange",)),
+    "state_store.cpp": frozenset(("produceDenseDeflate__10StateStoreFRQ210StateStore5StorePvUiPCQ210StateCodec8ReadSpanUiUiQ210StateCodec9ZeroRange",)),
+}
+for _module, _names in _PR88_STATE_RESCUE.items():
+    NEW_MODULES[_module] = NEW_MODULES.get(_module, frozenset()) | _names
+    CONSOLE_ONLY[_module] = CONSOLE_ONLY.get(_module, frozenset()) | _names
+
+# JP moves infrequent archive and editor work to its existing cold code window.
+# The ordinary state capture and restore paths stay in MEM1.
+JP_ON_DEMAND_FUNCTIONS = {
+    "menu.cpp": frozenset(("drawUploadProgress__9GhostsTabFP4Menuiii",)),
+    "ghost_storage.cpp": frozenset(("updateExportStatus__Q212GhostStorage0Fv",)),
+    "state_store.cpp": frozenset(("init__10StateStoreFRQ210StateStore5StoreRC13TWStageMemoryUiPvUi",)),
+    "settings.cpp": frozenset(("hasPendingChanges__8SettingsCFv",)),
+    "live_invites.cpp": frozenset(("noteIncompatibleHello__11LiveInvitesFRQ211LiveInvites5StateRC0PCvUi",)),
+    "finish_breakdown.cpp": frozenset((
+        "drawEditor__15FinishBreakdownFP4Menu",
+        "updateEditor__15FinishBreakdownFP4MenuP13TMarioGamePad",
+    )),
+    "practice_session.cpp": frozenset((
+        "captureTake__15PracticeSessionFR19SusamuneTasTakeDataRA2_Q210StateCodec8ReadSpan",
+        "restoreTake__15PracticeSessionFRC19SusamuneTasTakeDataPCvPCvPCQ215PracticeSession13SavestateData",
+        "requestSeek__15PracticeSessionFUlUlUl",
+    )),
+    "creation.cpp": frozenset((
+        "editGradientStops__0FPA3_UcUibUiii",
+        "resetOption__0FR13CreationStyleRC13CreationStylePA3_UcPA3_CUcUsUsUcUs",
+    )),
+    "tas_scrub.cpp": frozenset(("draw__8TasScrubFP4Menuiiii",)),
+    "ghost_trace_share.cpp": frozenset(("beginExport__Q215GhostTraceShare0FPCvUib",)),
+    "ghost_trace_stream.cpp": frozenset(("retainEncoded__16GhostTraceStreamFRQ216GhostTraceStream6StreamQ210GhostArena4Span",)),
+    "ghost_trace_logical.cpp": frozenset(("retainEncoded__17GhostTraceLogicalFRQ217GhostTraceLogical6StreamUi",)),
+    "ghost_world_witness.cpp": frozenset((
+        "capturePinnaFireStartup__17GhostWorldWitnessFUiPUiUiRQ217GhostWorldWitness16PinnaFireStartup",
+        "restorePinnaFireStartup__17GhostWorldWitnessFUiPUiUiRCQ217GhostWorldWitness16PinnaFireStartup",
+    )),
+}
+for _module, _names in JP_ON_DEMAND_FUNCTIONS.items():
+    if _module in ("ghost_trace_share.cpp", "ghost_storage.cpp"):
+        NEW_MODULES[_module] = NEW_MODULES.get(_module, frozenset()) | _names
+        CONSOLE_ONLY[_module] = CONSOLE_ONLY.get(_module, frozenset()) | _names
+    else:
+        OPTIONAL_NEW_MODULES[_module] = OPTIONAL_NEW_MODULES.get(_module, frozenset()) | _names
+
+OPTIONAL_NEW_MODULES.setdefault("practice_session.cpp", frozenset())
+OPTIONAL_NEW_MODULES["practice_session.cpp"] |= frozenset(("drawReplayHold__15PracticeSessionFv",))
+TRACE_MENU_CODE_FUNCTIONS |= OPTIONAL_NEW_MODULES["practice_session.cpp"] & {"drawReplayHold__15PracticeSessionFv"}
+
+# Takeover runs from the Ghosts menu and returns before play resumes.
+_MODERN_REPLAY_TAKEOVER = "takeOver__17GhostWorldRuntimeFv"
+OPTIONAL_NEW_MODULES["ghost_world_runtime.cpp"] |= frozenset((_MODERN_REPLAY_TAKEOVER,))
+TRACE_MENU_CODE_FUNCTIONS |= frozenset((_MODERN_REPLAY_TAKEOVER,))
+_PR103_WATCH_CLOCK = {
+    "ghost_world_runtime.cpp": frozenset(("compactCadence__17GhostWorldRuntimeFv",
+        "beginViewerFrame__17GhostWorldRuntimeFb", "viewerStageReady__Q217GhostWorldRuntime0Fv",
+        "recordedFastText__17GhostWorldRuntimeFUi")),
+    "ghost_world_replay.cpp": frozenset(("isolatedPracticeHold__16GhostWorldReplayFRCQ216GhostWorldReplay6Replay",)),
+}
+for _owner, _names in _PR103_WATCH_CLOCK.items():
+    OPTIONAL_NEW_MODULES[_owner] |= _names
+    TRACE_MENU_CODE_FUNCTIONS |= _names
+
+
+# The restore marker is only emitted for a recording that crosses a RAM load.
+OPTIONAL_NEW_MODULES["ghost_trace.cpp"] |= frozenset((
+    "appendRestoreMarker__Q210GhostTrace0FRCQ210GhostTrace18CheckpointSnapshotUi",
+    "dropRamBank__Q210GhostTrace0Fv",
+))
+
+# RAM checkpoint handoff shares the recording code reservation.
+_RAM_CHECKPOINT_HELPERS = {
+    "ghost_trace.cpp": frozenset(("bufferRamContinuation__10GhostTraceFRCQ210GhostTrace18CheckpointSnapshot",)),
+    "ghost_recording.cpp": frozenset(("attachRestoredDraft__Q214GhostRecording0FRQ223GhostRecordingLifecycle5DraftUiUi",
+        "completeRamLoad__14GhostRecordingFRCQ210GhostTrace18CheckpointSnapshotUiUib")),
+    "savestate.cpp": frozenset(("retryManualSave__16SavestateManagerFv", "deferManualSave__16SavestateManagerFUl")),
+}
+for _owner, _names in _RAM_CHECKPOINT_HELPERS.items():
+    OPTIONAL_NEW_MODULES[_owner] = OPTIONAL_NEW_MODULES.get(_owner, frozenset()) | _names
+    TRACE_MENU_CODE_FUNCTIONS |= _names
+
+
+# Checked saved MSGT pose projection and publication.
+NEW_MODULES.setdefault('ghost.cpp', frozenset())
+NEW_MODULES['ghost.cpp'] |= frozenset((
+    'captureRaceContext__Q25Ghost0Fv',
+    'pinProjectedRace__5GhostFRCQ224GhostTraceRaceProjection5TrackPCvUlb',
+))
+NEW_MODULES.setdefault('ghost_race_load.cpp', frozenset())
+NEW_MODULES['ghost_race_load.cpp'] |= frozenset((
+    'active__13GhostRaceLoadFv',
+    'begin__13GhostRaceLoadFPvUib',
+    'cancel__13GhostRaceLoadFv',
+    'poll__13GhostRaceLoadFv',
+))
+NEW_MODULES.setdefault('ghost_storage.cpp', frozenset())
+NEW_MODULES['ghost_storage.cpp'] |= frozenset((
+    'canRace__12GhostStorageFRC21SusamuneGhostSlotInfo',
+))
+NEW_MODULES.setdefault('ghost_trace_initial_flags.cpp', frozenset())
+NEW_MODULES['ghost_trace_initial_flags.cpp'] |= frozenset((
+    'parentEpisode__22GhostTraceInitialFlagsFRiPCUcUi',
+))
+NEW_MODULES.setdefault('ghost_trace_race_projection.cpp', frozenset())
+NEW_MODULES['ghost_trace_race_projection.cpp'] |= frozenset((
+    'MsRecordingText__FPCUcUiUii',
+    'MsRecordingWord__FPCUc',
+    'begin__24GhostTraceRaceProjectionFRQ224GhostTraceRaceProjection7BuilderRCQ224GhostTraceRaceProjection6SourceRCQ224GhostTraceRaceProjection7Storage',
+    'closeSegment__Q224GhostTraceRaceProjection0FRQ224GhostTraceRaceProjection7Builder',
+    'feed__24GhostTraceRaceProjectionFRQ224GhostTraceRaceProjection7BuilderRCQ216GhostTraceDecode5Event',
+    'finish__24GhostTraceRaceProjectionFRQ224GhostTraceRaceProjection7Builderb',
+    'flushPose__Q224GhostTraceRaceProjection0FRQ224GhostTraceRaceProjection7Builder',
+    'result__24GhostTraceRaceProjectionFRCQ224GhostTraceRaceProjection7BuilderRQ224GhostTraceRaceProjection5Track',
+    'validManifest__24GhostTraceRaceProjectionFPCvUiUi',
+))
+
+# Logical stream reads on Wii.
+NEW_MODULES.setdefault('ghost_world_runtime.cpp', frozenset())
+NEW_MODULES['ghost_world_runtime.cpp'] |= frozenset((
+    'borrowRaceControls__17GhostWorldRuntimeFPv',
+    'configureFileControls__17GhostWorldRuntimeFUi',
+    'returnRaceControls__17GhostWorldRuntimeFv',
+))
+CONSOLE_ONLY.setdefault('ghost_world_runtime.cpp', frozenset())
+CONSOLE_ONLY['ghost_world_runtime.cpp'] |= frozenset((
+    'borrowRaceControls__17GhostWorldRuntimeFPv',
+    'configureFileControls__17GhostWorldRuntimeFUi',
+    'returnRaceControls__17GhostWorldRuntimeFv',
+))
+NEW_MODULES.setdefault('wii_ghost_race.cpp', frozenset())
+NEW_MODULES['wii_ghost_race.cpp'] |= frozenset((
+    'MsRecordingWord__FPCUc',
+    'begin__Q212WiiGhostRace3JobFPCvUiUiPFUc_UcRCQ224GhostTraceRaceProjection7StorageRCQ212WiiGhostRace8Controlsb',
+    'cancel__Q212WiiGhostRace3JobFv',
+    'drain__Q212WiiGhostRace3JobFv',
+    'outside__Q212WiiGhostRace0FQ312WiiGhostRace05RangeRCQ212WiiGhostRace8ControlsQ312WiiGhostRace05Range',
+    'poll__Q212WiiGhostRace3JobFv',
+    'result__Q212WiiGhostRace3JobCFRQ224GhostTraceRaceProjection5Track',
+    'retire__Q212WiiGhostRace3JobFQ212WiiGhostRace5PhaseQ212WiiGhostRace5ErrorUi',
+    'separate__Q212WiiGhostRace0FQ312WiiGhostRace05RangeQ312WiiGhostRace05Range',
+))
+CONSOLE_ONLY.setdefault('wii_ghost_race.cpp', frozenset())
+CONSOLE_ONLY['wii_ghost_race.cpp'] |= frozenset((
+    'MsRecordingWord__FPCUc',
+    'begin__Q212WiiGhostRace3JobFPCvUiUiPFUc_UcRCQ224GhostTraceRaceProjection7StorageRCQ212WiiGhostRace8Controlsb',
+    'cancel__Q212WiiGhostRace3JobFv',
+    'drain__Q212WiiGhostRace3JobFv',
+    'outside__Q212WiiGhostRace0FQ312WiiGhostRace05RangeRCQ212WiiGhostRace8ControlsQ312WiiGhostRace05Range',
+    'poll__Q212WiiGhostRace3JobFv',
+    'result__Q212WiiGhostRace3JobCFRQ224GhostTraceRaceProjection5Track',
+    'retire__Q212WiiGhostRace3JobFQ212WiiGhostRace5PhaseQ212WiiGhostRace5ErrorUi',
+    'separate__Q212WiiGhostRace0FQ312WiiGhostRace05RangeQ312WiiGhostRace05Range',
+))
+
+# Verified CARD archive reads on Dolphin.
+EMULATOR_NEW_MODULES.setdefault('dolphin_ghost_race.cpp', frozenset())
+EMULATOR_NEW_MODULES['dolphin_ghost_race.cpp'] |= frozenset((
+    'MsRecordingWord__FPCUc',
+    'begin__Q216DolphinGhostRace3JobFPCvUiUiPFUc_UcRCQ224GhostTraceRaceProjection7StorageRCQ216DolphinGhostRace7Scratchb',
+    'cancel__Q216DolphinGhostRace3JobFv',
+    'distinct__Q216DolphinGhostRace0FPCQ316DolphinGhostRace05RangeUi',
+    'poll__Q216DolphinGhostRace3JobFv',
+    'project__Q216DolphinGhostRace3JobFv',
+    'result__Q216DolphinGhostRace3JobCFRQ224GhostTraceRaceProjection5Track',
+    'retire__Q216DolphinGhostRace3JobFQ216DolphinGhostRace5PhaseQ216DolphinGhostRace5ErrorUi',
+))
+EMULATOR_NEW_MODULES.setdefault('ghost_race_load.cpp', frozenset())
+EMULATOR_NEW_MODULES['ghost_race_load.cpp'] |= frozenset((
+    'sourceFitsPlatform__Q213GhostRaceLoad0Fv',
+))
+
+# The resident race clock helpers become reachable through projected tracks.
+MODULES['ghost.cpp'] |= frozenset((
+    'settlePlaybackPin__Q25Ghost0Fv',
+    'pinSurvivesRoute__Q25Ghost0FUcUclUc',
+    'playbackOwnsCourse__Q25Ghost0FUcUclUc',
+))
+
+TRACE_MENU_CODE_FUNCTIONS -= frozenset((
+    'discardUpload__18GhostTraceExportIoFRQ218GhostTraceExportIo6ClientUiUiUi',
+    'cancelUpload__15GhostTraceShareFv',
+    'drawReplayHold__15PracticeSessionFv',
+))
+SAVED_RACE_JP_RAW = frozenset(('refreshPage__12GhostStorageFbUl',))
+
+# Visual comparison keeps its reader callbacks close to their address-taken tables.
+NEW_MODULES['ghost_comparison.cpp'] = NEW_MODULES.get('ghost_comparison.cpp', frozenset()) | frozenset((
+    'rebase__Q215GhostComparison0FRQ215GhostComparison7SessionUiUi',
+    'seek__Q215GhostComparison0FRQ215GhostComparison7Sessionx',
+    'active__15GhostComparisonFRCQ215GhostComparison7Session',
+    'alignElapsed__15GhostComparisonFRQ215GhostComparison7Session',
+    'alignSplit__15GhostComparisonFRQ215GhostComparison7SessionUi',
+    'begin__15GhostComparisonFRQ215GhostComparison7SessionRCQ222GhostComparisonHandoff4PairUi',
+    'sample__15GhostComparisonFRQ215GhostComparison7SessionUiRCQ215GhostComparison5SceneRQ215GhostComparison6Sample',
+    'step__15GhostComparisonFRQ215GhostComparison7Sessioni',
+    'stop__15GhostComparisonFRQ215GhostComparison7Session',
+    'target__15GhostComparisonFRCQ215GhostComparison7SessionRQ215GhostComparison5Scene',
+))
+NEW_MODULES['ghost_comparison_handoff.cpp'] = NEW_MODULES.get('ghost_comparison_handoff.cpp', frozenset()) | frozenset((
+    'accept__22GhostComparisonHandoffFRQ222GhostComparisonHandoff4PairRCQ224GhostTraceRaceProjection5TrackPCvUiUi',
+    'begin__22GhostComparisonHandoffFRQ222GhostComparisonHandoff4PairRCQ224GhostTraceRaceProjection7StorageRCQ224GhostTraceRaceProjection7Storage',
+    'lendSecondaryTail__22GhostComparisonHandoffFRQ222GhostComparisonHandoff4PairUi',
+    'matchSplit__22GhostComparisonHandoffFRCQ222GhostComparisonHandoff4PairUiRUi',
+    'publish__22GhostComparisonHandoffFRQ222GhostComparisonHandoff4PairRCQ224GhostTraceRaceProjection7StorageRCQ224GhostTraceRaceProjection7StorageRCQ222GhostComparisonHandoff4Pair',
+))
+NEW_MODULES['ghost_comparison_load.cpp'] = NEW_MODULES.get('ghost_comparison_load.cpp', frozenset()) | frozenset((
+    'begin__19GhostComparisonLoadFRQ219GhostComparisonLoad4LoadRCQ219GhostComparisonLoad7ControlQ219GhostComparisonLoad6SourceQ219GhostComparisonLoad6SourceUiPvUiUi',
+    'cancel__19GhostComparisonLoadFRQ219GhostComparisonLoad4Load',
+    'poll__19GhostComparisonLoadFRQ219GhostComparisonLoad4Loadb',
+))
+NEW_MODULES['ghost_camera.cpp'] = NEW_MODULES.get('ghost_camera.cpp', frozenset()) | frozenset((
+    'applyPose__Q211GhostCamera0FP15CPolarSubCameraRCQ29JGeometry8TVec3<f>RCQ29JGeometry8TVec3<f>RCQ29JGeometry8TVec3<f>f',
+    'setViewAngles__Q211GhostCamera0FP15CPolarSubCameraPCf',
+))
+NEW_MODULES['ghost_comparison_native.cpp'] = NEW_MODULES.get('ghost_comparison_native.cpp', frozenset()) | frozenset((
+    'begin__21GhostComparisonNativeFRQ219GhostComparisonLoad4LoadRQ221GhostComparisonNative4ViewQ219GhostComparisonLoad6SourceQ219GhostComparisonLoad6SourcePv',
+    'stop__21GhostComparisonNativeFv',
+    'introPlan__21GhostComparisonNativeFv',
+    'fastIntro__21GhostComparisonNativeFv',
+    'skipIntro__21GhostComparisonNativeFUiUi',
+    'cameraFocus__21GhostComparisonNativeFR3VecRf',
+    'paused__21GhostComparisonNativeFv',
+    'pause__21GhostComparisonNativeFb',
+    'speed__21GhostComparisonNativeFb',
+    'setSpeed__21GhostComparisonNativeFUib',
+    'holdFrame__21GhostComparisonNativeFv',
+    'stopShortcut__21GhostComparisonNativeFUi',
+    'departed__21GhostComparisonNativeFv',
+    'alignElapsed__21GhostComparisonNativeFv',
+    'alignSplit__21GhostComparisonNativeFUi',
+    'poll__21GhostComparisonNativeFRQ219GhostComparisonLoad4Loadb',
+    'present__21GhostComparisonNativeFRCQ215GhostComparison5Scenebi',
+    'target__21GhostComparisonNativeFRQ215GhostComparison5Scene',
+    'tick__21GhostComparisonNativeFRCQ215GhostComparison5RoutebibUi',
+    'visual__21GhostComparisonNativeFUiRQ25Ghost11VisualState',
+))
+NEW_MODULES['warp_wheel.cpp'] = NEW_MODULES.get('warp_wheel.cpp', frozenset()) | frozenset((
+    'cancelUnstartedWatchWarp__9LevelWarpFUcUcUc',
+))
+NEW_MODULES['ghost_storage.cpp'] = NEW_MODULES.get('ghost_storage.cpp', frozenset()) | frozenset((
+    'pollComparison__12GhostStorageFb',
+    'beginComparison__12GhostStorageFRCQ212GhostStorage8IdentityRCQ212GhostStorage8Identity',
+))
+NEW_MODULES['ghost.cpp'] = NEW_MODULES.get('ghost.cpp', frozenset()) | frozenset((
+    'sampleAttachments<Q35Ghost18renderComparedPose9PoseTrack>__Q25Ghost0FRCQ35Ghost18renderComparedPose9PoseTrackRC23SusamuneGhostPoseSamplePUcPUlPUs',
+    'renderComparedPose__5GhostFRCQ215GhostComparison6SampleRQ219GhostVisualProvider5Frame',
+))
+
+# PR99 HUD and layout operations run from the existing cold image.
+MODULES.setdefault("layout_profiles.cpp", frozenset())
+MODULES["layout_profiles.cpp"] |= frozenset((
+    "apply__14LayoutProfilesFRC22MoonshineLayoutPayload",
+    "capture__14LayoutProfilesFP22MoonshineLayoutPayload",
+))
+NEW_MODULES["stage_loader.cpp"] |= frozenset(("shineDelta__11StageLoaderFRUlRUlRb",))
+NEW_MODULES.setdefault("split_stats.cpp", frozenset())
+NEW_MODULES["split_stats.cpp"] |= frozenset((
+    "drawStageDelta__10SplitStatsFP4Menu",
+    "drawStageDeltaText__10SplitStatsFP4MenuPCcUi",
+    "formatDeltaMagnitude__0FbUlPcUl",
+))

@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Episodes(C.Structure):
     _fields_ = [("magic", C.c_uint), ("version", C.c_ushort), ("count", C.c_ushort),
-                ("episodes", C.c_ubyte * 21), ("reserved", C.c_ubyte * 35)]
+                ("episodes", C.c_ubyte * 28), ("starts", C.c_ubyte * 17),
+                ("reserved", C.c_ubyte * 11)]
 
 
 class EpisodePersistenceTests(unittest.TestCase):
@@ -37,6 +38,9 @@ class EpisodePersistenceTests(unittest.TestCase):
 #include "susamune/menu_palette.h"
 const unsigned char MoonshineMenuDefaults[MENU_COLOUR_COUNT][3]=MOONSHINE_MENU_DEFAULT_VALUES;
 static MoonshineMenuPalette menuPalette;
+static MoonshineHudStyles hudStyles;
+#undef MOONSHINE_HUD_STYLES_PHYS
+#define MOONSHINE_HUD_STYLES_PHYS (&hudStyles)
 #undef MOONSHINE_MENU_PALETTE_PHYS_PTR
 #define MOONSHINE_MENU_PALETTE_PHYS_PTR (&menuPalette)
 typedef unsigned char u8;typedef unsigned short u16;typedef unsigned u32;typedef int s32;
@@ -49,6 +53,8 @@ int strcmp(const char*a,const char*b){while(*a&&*a==*b){a++;b++;}return (u8)*a-(
 int strncmp(const char*a,const char*b,unsigned n){while(n&&*a&&*a==*b){a++;b++;n--;}return n?(u8)*a-(u8)*b:0;}
 unsigned strlen(const char*s){unsigned n=0;while(s[n])n++;return n;}
 char*strchr(char*s,int c){while(*s&&*s!=c)s++;return *s==c?s:0;}
+const char*strchr(const char*s,int c){return strchr(const_cast<char*>(s),c);}
+const void*memchr(const void*p,int c,unsigned n){const u8*s=static_cast<const u8*>(p);while(n--){if(*s==c)return s;++s;}return 0;}
 char*number(char*out,unsigned v){char d[10];unsigned n=0;do{d[n++]='0'+v%10;v/=10;}while(v);while(n)*out++=d[--n];return out;}
 int _sprintf(char*out,const char*fmt,...){char*start=out;__builtin_va_list a;__builtin_va_start(a,fmt);
  while(*fmt){if(*fmt!='%'){*out++=*fmt++;continue;}fmt++;if(*fmt=='s'){const char*s=__builtin_va_arg(a,const char*);while(*s)*out++=*s++;}
@@ -79,7 +85,7 @@ SusamuneMarioColorsCfg*MarioColorsBlock(){return &mario;}SusamuneFluddColorsCfg*
 static bool SawSettingsSection;
 int FindBindKey(const char*){return -1;}
 bool ParseBindMask(const char*,u16*){return false;}
-enum {FR_OK=0,FR_DISK_ERR=1,FR_NOT_READY=3,FR_NO_FILE=4,FR_NO_PATH=5,FR_DENIED=7,FR_NOT_ENOUGH_CORE=17,FR_INVALID_NAME=6,AM_RDO=1,FA_READ=1,FA_WRITE=2,FA_OPEN_EXISTING=0,FA_CREATE_ALWAYS=8};
+enum {FR_OK=0,FR_DISK_ERR=1,FR_INT_ERR=2,FR_NOT_READY=3,FR_NO_FILE=4,FR_NO_PATH=5,FR_DENIED=7,FR_NOT_ENOUGH_CORE=17,FR_INVALID_NAME=6,AM_RDO=1,FA_READ=1,FA_WRITE=2,FA_OPEN_EXISTING=0,FA_CREATE_ALWAYS=8};
 struct FIL {struct {unsigned attr;}obj;char*text;unsigned length;};
 struct FILINFO {unsigned fattrib;};
 static char original[131072],output[131072],scratch[65536];static unsigned originalLength,outputLength,allocatedBytes;
@@ -120,9 +126,9 @@ unsigned DeviceForName(const char*){return 0;}void RemountDevice(unsigned){}
         keys = kernel[kernel.index("static const char *const CreationColorKeys"):]
         code += keys[:keys.index("};") + 2]
         code += kernel[kernel.index("static const char *const PracticeDisplayKeys"):kernel.index("static u8 ApplyPracticeDisplayStyleKey")]
-        for name in ("BuildSectionName", "IsSpace", "Trim", "ParseU8", "ParseU16", "ParseQftU8", "ParseQftRgb", "ClassifySection",
+        for name in ("BuildSectionName", "IsSpace", "SkipIniPrefix", "Trim", "ParseU8", "ParseU16", "ParseQftU8", "ParseQftRgb", "ClassifySection",
                      "ApplyMenuColourKey", "ApplyILEpisodeKey", "ApplyWallkickStyleKey", "ApplyMovementOverlayStyleKey", "ApplyFinishBreakdownKey", "OnlineNameValid", "ParseOnlineList", "ApplyOnlineContactKey", "ApplyOnlineKey", "ApplyOnlineNameKey", "ApplyPracticeDisplayStyleKey", "InheritPracticeDisplayStyles", "ApplyFailureBannerStyleKey",
-                     "ParseIni", "Emit", "EmitStr", "EmitILEpisodes", "EmitMovementOverlayStyle", "EmitPracticeDisplayStyles", "EmitFailureBannerStyle", "EmitFinishBreakdown", "EmitOnline"):
+                     "ParseIni", "Emit", "EmitStr", "EmitQftU8", "EmitILEpisodes", "EmitMovementOverlayStyle", "EmitPracticeDisplayStyles", "EmitFailureBannerStyle", "EmitFinishBreakdown", "EmitOnline"):
             code += function(kernel, name)
         for name in ("EmitNativeTimerStyle", "EmitMarioColors", "EmitFluddColors"):
             code += f"template<class... T>void {name}(T...){{}}\n"
@@ -139,7 +145,7 @@ unsigned DeviceForName(const char*){return 0;}void RemountDevice(unsigned){}
         read_block = startup[startup.index("settingsReadSafe = false;"):startup.index("if (settingsReadSafe)")]
         code += 'bool kernelReadIni(){FIL f;FSIZE_t fileSize;char*buf;UINT read=0;int ret,closeRet;bool settingsReadSafe,noConfig;SusamuneCfg*cfg=&::cfg;\n'
         code += read_block + '\nreturn settingsReadSafe;}\n'
-        code += 'static u8 sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT];\n'
+        code += 'static u8 sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT];static u8 sStartChoices[SUSAMUNE_IL_START_BYTES];\n'
         for name in ("resetEpisodeChoices", "adoptEpisodes", "stageEpisodes"):
             code += function(iling, name)
         code += r'''
@@ -152,7 +158,7 @@ API void selectRegion(const char*region){
  BuildSectionName(CreationSection,SUSAMUNE_INI_SECTION_CREATION,region);
  resetEpisodeChoices();stageEpisodes(&episodes);memset(&cfg,0,sizeof(cfg));
  SusamunePracticeDisplayStyleInit(&practiceStyles);
- MoonshineMenuPaletteInit(&menuPalette);SusamuneFinishBreakdownInit(&breakdown);
+ MoonshineMenuPaletteInit(&menuPalette);MoonshineHudStylesInit(&hudStyles);SusamuneFinishBreakdownInit(&breakdown);
  memset(&onlineName,0,sizeof(onlineName));onlineName.magic=SUSAMUNE_ONLINE_NAME_MAGIC;
  memset(&contactsFixture,0,sizeof(contactsFixture));contactsFixture.magic=SUSAMUNE_ONLINE_CONTACTS_MAGIC;
  cfg.wallkickStyle.magic=SUSAMUNE_WALLKICK_STYLE_MAGIC;cfg.wallkickStyle.version=SUSAMUNE_WALLKICK_STYLE_VERSION;
@@ -166,6 +172,7 @@ API unsigned getSetting(unsigned index){return SusamuneCfgGetSetting(&cfg,index)
 API void settingCount(unsigned count){cfg.count=count;}
 API void getEpisodes(SusamuneILEpisodesCfg*out){*out=episodes;}
 API const void*styles(){return &practiceStyles;}
+API void hudStyleBlock(MoonshineHudStyles *out){*out=hudStyles;}
 API void menuColours(MoonshineMenuPalette*out){*out=menuPalette;}
 API void finishBreakdown(SusamuneFinishBreakdownCfg*out){*out=breakdown;}
 API SusamuneOnlineNameCfg*onlineNameBlock(){return &onlineName;}
@@ -185,6 +192,10 @@ API const char*rewrite(const char*input){originalLength=strlen(input);memcpy(ori
 API void attributes(unsigned poison,unsigned actual,int stat,int close){attrPoison=poison;realAttr=actual;statError=stat;closeError=close;tempOpens=sourceCloses=commits=0;}
 API int attemptRewrite(unsigned loader,const char*input){originalLength=strlen(input);memcpy(original,input,originalLength+1);return loader?SusamuneIniSave("sd"):WriteIniFile(&cfg);}
 API const char*readOriginal(){return original;}
+API void setOriginalBytes(const char*input,unsigned length){originalLength=length;memcpy(original,input,length);original[length]=0;}
+API const void*readOriginalBytes(){return original;}
+API int rewriteCurrent(unsigned loader){return loader?SusamuneIniSave("sd"):WriteIniFile(&cfg);}
+API unsigned loadCurrent(unsigned loader){if(!loader)return kernelReadIni();SusamuneIniLoad("sd");return LoadSafe;}
 API unsigned operations(){return tempOpens|(sourceCloses<<8)|(commits<<16);}
 API unsigned allocation(){return allocatedBytes;}
 API unsigned readStatus(){return readRequests|(oversizedRead<<16);}
@@ -209,6 +220,9 @@ API unsigned loadKernel(const char*input){originalLength=strlen(input);memcpy(or
         cls.lib.attributes.argtypes = [C.c_uint, C.c_uint, C.c_int, C.c_int]
         cls.lib.attemptRewrite.argtypes = [C.c_uint, C.c_char_p]
         cls.lib.readOriginal.restype = C.c_char_p
+        cls.lib.setOriginalBytes.argtypes = [C.c_char_p, C.c_uint]
+        cls.lib.readOriginalBytes.restype = C.c_void_p
+        cls.lib.loadCurrent.argtypes = cls.lib.rewriteCurrent.argtypes = [C.c_uint]
         cls.lib.load.argtypes = [C.c_char_p]
         cls.lib.loadKernel.argtypes = [C.c_char_p]
         cls.lib.styles.restype = cls.lib.unrelated.restype = C.c_void_p
@@ -250,6 +264,59 @@ API unsigned loadKernel(const char*input){originalLength=strlen(input);memcpy(or
         self.assertEqual(result[8:44], old[8:44])
         self.assertEqual(result[80:116], old[80:116])
         self.assertEqual(int.from_bytes(result[44:46], 'little'),456)
+
+    def test_extra_hud_styles_default_then_roundtrip_separately(self):
+        self.lib.selectRegion(b'jp')
+        current = (C.c_ubyte * 96)()
+        self.lib.hudStyleBlock(current)
+        # Header is followed by two 36-byte styles (swim, Stageloader).
+        self.assertEqual(current[4], 0)
+        self.assertEqual(bytes(current[20:41]), bytes([255]) * 21)
+        self.assertEqual(bytes(current[56:68]), bytes([245,95,85,245,248,255,120,220,150,255,196,40]))
+        self.lib.parse(b"[creation_jp]\nstage_delta_enabled = 1\nswim_jump_x = 321\n"
+                       b"stage_delta_3_rgb = 11,22,33\nswim_jump_7_rgb = 44,55,66\n")
+        self.lib.hudStyleBlock(current)
+        self.assertEqual(current[4],1)
+        self.assertEqual(int.from_bytes(current[8:10],"little"),321)
+        self.assertEqual(bytes(current[38:41]),bytes([44,55,66]))
+        self.assertEqual(bytes(current[62:65]),bytes([11,22,33]))
+        saved = self.lib.rewrite(b"[creation_jp]\n")
+        self.assertIn(b"stage_delta_enabled = 1", saved)
+        self.assertIn(b"swim_jump_7_rgb = 44,55,66", saved)
+        self.assertIn(b"stage_delta_3_rgb = 11,22,33", saved)
+        expected = bytes(current)
+        self.lib.selectRegion(b'jp')
+        self.lib.parse(saved)
+        self.lib.hudStyleBlock(current)
+        self.assertEqual(bytes(current), expected)
+
+    def test_embedded_nul_is_rejected_on_boot_and_before_either_rewrite(self):
+        original = b"[nintendont]\nversion = pal\n\0[settings_pal]\n; keep these bytes"
+        for loader in (0, 1):
+            with self.subTest(loader=loader):
+                self.lib.selectRegion(b"pal")
+                self.lib.setOriginalBytes(original, len(original))
+                self.assertEqual(self.lib.rewriteCurrent(loader), 2)
+                self.assertEqual(self.lib.operations(), 0x100)
+                self.assertEqual(
+                    C.string_at(self.lib.readOriginalBytes(), len(original)), original
+                )
+                self.assertEqual(self.lib.loadCurrent(loader), 0)
+
+    def test_foreign_settings_remain_byte_exact_and_duplicate_owned_sections_collapse(self):
+        foreign = b"\xef\xbb\xbf  ; comment  \n\t[foreign]  \r\n  x = 1\t\n\n"
+        for loader, owned in ((0, b"[creation_pal]"), (1, b"[nintendont]")):
+            with self.subTest(loader=loader):
+                self.lib.selectRegion(b"pal")
+                original = (
+                    foreign + owned + b"\n old=1\n" + owned + b"\r\nold=2\r\n"
+                    b"[creation_jp]\r\n   keep = 5  \r\n"
+                )
+                self.assertEqual(self.lib.attemptRewrite(loader, original), 0)
+                result = self.lib.readOriginal()
+                self.assertTrue(result.startswith(foreign))
+                self.assertIn(b"[creation_jp]\r\n   keep = 5  \r\n", result)
+                self.assertEqual(result.count(owned), 1)
 
     def test_both_writers_use_real_attributes_despite_poisoned_file_object(self):
         original = b"[creation_jp]\r\nkeep = 77\r\n[creation_us]\r\nkeep = 88\r\n"
@@ -384,7 +451,7 @@ API unsigned loadKernel(const char*input){originalLength=strlen(input);memcpy(or
             f"il_episode_{key} = {i % 9}\r\n" for i, key in enumerate(self.keys))
         self.lib.parse(source.encode())
         expected = bytes(self.snapshot())
-        self.assertEqual(list(self.snapshot().episodes), [i % 9 for i in range(21)])
+        self.assertEqual(list(self.snapshot().episodes), [i % 9 for i in range(28)])
         rewritten = self.lib.rewrite(source.encode()).decode()
         self.assertTrue(rewritten.startswith(other))
         self.lib.selectRegion(b"pal")
@@ -409,22 +476,24 @@ API unsigned loadKernel(const char*input){originalLength=strlen(input);memcpy(or
 
     def test_adoption_rejects_bad_headers_and_limits_partial_or_bad_entries(self):
         valid = self.snapshot()
-        valid.episodes[:] = range(21)
-        valid.reserved[:] = [0xa5] * 35
+        valid.episodes[:] = range(28)
+        valid.starts[:] = [0x21] * 17
+        valid.reserved[:] = [0xa5] * 11
         out = Episodes()
         self.lib.adopt(C.byref(valid), C.byref(out))
-        self.assertEqual(list(out.episodes), list(range(9)) + [0] * 12)
-        self.assertEqual(bytes(out.reserved), bytes(35))
+        self.assertEqual(list(out.episodes), list(range(9)) + [0] * 19)
+        self.assertEqual(bytes(out.reserved), bytes(11))
+        self.assertEqual(bytes(out.starts), bytes([0x21] * 17))
         valid.count = 3
         self.lib.adopt(C.byref(valid), C.byref(out))
-        self.assertEqual(list(out.episodes), [0, 1, 2] + [0] * 18)
-        for field, value in (("magic", 0), ("version", 2), ("count", 22)):
+        self.assertEqual(list(out.episodes), [0, 1, 2] + [0] * 25)
+        for field, value in (("magic", 0), ("version", 2), ("count", 29)):
             broken = Episodes.from_buffer_copy(valid)
             setattr(broken, field, value)
             self.lib.adopt(C.byref(broken), C.byref(out))
-            self.assertEqual(bytes(out.episodes), bytes(21))
+            self.assertEqual(bytes(out.episodes), bytes(28))
         self.lib.adopt(None, C.byref(out))
-        self.assertEqual(bytes(out.episodes), bytes(21))
+        self.assertEqual(bytes(out.episodes), bytes(28))
 
     def test_wii_handoff_flush_and_read_are_explicit(self):
         kernel = (ROOT / "launcher/kernel/SusamuneCfg.c").read_text()

@@ -27,7 +27,7 @@ class Tests(unittest.TestCase):
   out=C.create_string_buffer(704);return self.api.query(C.byref(q),region,out,cap),out.value
  def test_region_level_and_cursor_encoding(self):
   q=Query();q.filter=5|(2<<8)|(20<<16);q.cursor=b'a&b/=+';ok,url=self.query(q)
-  self.assertTrue(ok);self.assertIn(b'playable_on=jp&area=4&episode=1&cursor=a%26b%2F%3D%2B',url)
+  self.assertTrue(ok);self.assertIn(b'playable_on=jp&msgt=3&area=4&episode=1&cursor=a%26b%2F%3D%2B',url)
   self.assertIn(b'playable_on=us',self.query(Query(),2)[1]);self.assertIn(b'playable_on=pal',self.query(Query(),3)[1])
  def test_rejects_invalid_or_overlong_queries(self):
   q=Query();q.cursor=b'%'*255;self.assertFalse(self.query(q)[0])
@@ -35,13 +35,34 @@ class Tests(unittest.TestCase):
    q=Query();setattr(q,field,value);self.assertFalse(self.query(q)[0])
   self.assertFalse(self.query(Query(),0)[0]);self.assertFalse(self.query(Query(),4)[0])
   self.assertFalse(self.query(Query(),cap=4)[0])
- def test_catalogue_uses_shared_validation(self):
-  item={'id':'abc','title':'Test','author':{'username':'Runner'},'file':{'sha256':'aa'*32,'byte_length':256,'download_url':'https://cvadewafbthfhvzgdgay.supabase.co/storage/v1/object/public/ghosts/a.smsghost'},'timing':{'result_qf':1000,'duration_qf':1000}}
-  document={'api_version':1,'catalogue_schema':1,'total':1,'items':[item],'next_cursor':None};out=Page()
+ def test_legacy_catalogue_is_flagged_without_exposing_archive_urls(self):
+  entry={'format':{'magic':'SGHF','version':9},
+         'file':{'download_url':'https://archive.example/legacy.smsghost'}}
+  document={'api_version':1,'catalogue_schema':1,'total':1,'items':[entry],'next_cursor':'next'}
+  out=Page()
   raw=json.dumps(document).encode();self.assertTrue(self.api.page(raw,len(raw),C.byref(out)))
-  self.assertEqual(out.count,1);self.assertEqual(out.entries[0].resultQf,1000)
-  for url in ['https://evil.invalid/x','https://cvadewafbthfhvzgdgay.supabase.co.evil.invalid/x','https://cvadewafbthfhvzgdgay.supabase.co/storage/v1/object/public/ghosts/../token','https://cvadewafbthfhvzgdgay.supabase.co/storage/v1/object/public/ghosts/%2e%2e/token','https://cvadewafbthfhvzgdgay.supabase.co/storage/v1/object/public/ghosts/%252e%252e/token','https://cvadewafbthfhvzgdgay.supabase.co/storage/v1/object/public/ghosts/a%2fb']:
-   item['file']['download_url']=url;raw=json.dumps(document).encode();self.assertFalse(self.api.page(raw,len(raw),C.byref(out)))
+  self.assertEqual((out.count,out.reserved,out.next),(0,8,b'next'))
+  self.assertFalse(out.entries[0].path)
+  document['items']=[entry]*5
+  raw=json.dumps(document).encode();self.assertFalse(self.api.page(raw,len(raw),C.byref(out)))
+ def test_modern_catalogue_and_same_origin_file_path(self):
+  uuid='f24695e5-249a-4a87-8f29-ab1e4a72cb3d'
+  item={'id':uuid,'title':'Portable recording','author':{'username':'Runner'},
+        'format':{'magic':'MSTR','version':3},
+        'timing':{'result_qf':None,'duration_qf':1200},
+        'file':{'sha256':'aa'*32,'byte_length':7995392,
+                'raw':f'https://cvadewafbthfhvzgdgay.supabase.co/functions/v1/moonshine-api/v1/ghosts/{uuid}/msgt'}}
+  legacy={'format':{'magic':'SGHF','version':9},
+          'file':{'download_url':'https://archive.example/legacy.smsghost'}}
+  document={'api_version':1,'catalogue_schema':2,'total':2,'items':[legacy,item],'next_cursor':None}
+  out=Page()
+  raw=json.dumps(document).encode()
+  self.assertEqual(self.api.version,4)
+  self.assertTrue(self.api.page(raw,len(raw),C.byref(out)))
+  self.assertEqual((out.count,out.entries[0].bytes),(1,7995392))
+  item['file']['raw']='https://example.invalid/archive.msgt'
+  raw=json.dumps(document).encode()
+  self.assertFalse(self.api.page(raw,len(raw),C.byref(out)))
  def test_shared_canonical_header_admission(self):
   from test_ghost_format import build_ghost
   raw=build_ghost();info=C.create_string_buffer(128)

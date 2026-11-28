@@ -272,6 +272,15 @@ class IniCopyThroughSafetyTests(unittest.TestCase):
         self.assertIn("if (!LoadSafe)", writable)
         self.assertIn("if (!LoadSafe)", save)
 
+    def test_binary_journals_have_independent_readiness_on_unsafe_ini(self) -> None:
+        pending = function_body(self.kernel_source, "bool SusamunePbPending(void)")
+        service = function_body(self.kernel_source, "void SusamunePbService(void)")
+        for body in (pending, service):
+            self.assertNotIn("CfgReady", body)
+            for probe in ("PbSavePending", "HoverlessPending", "ProgressSavePending",
+                          "StagePlaylistSavePending", "StageTargetSavePending", "SplitStatsSavePending"):
+                self.assertIn(probe, body)
+
     def test_exfat_file_sizes_cannot_wrap_past_the_copy_buffer(self) -> None:
         for body in (
             self.kernel,
@@ -313,13 +322,17 @@ class IniCopyThroughSafetyTests(unittest.TestCase):
             self.assertNotIn("mSaveState = SETTINGS_SAVE_TIMEOUT", poll)
             self.assertIn("mSaveWaitFrames <= kSaveTimeoutFrames", poll)
             self.assertIn("mSaveState = SETTINGS_SAVE_OK;", poll)
-            for dirty in (
-                "mDirty", "gBinds.dirty()", "gInputDisplay.dirty()",
-                "gMetadataDisplay.dirty()", "gQftDisplay.dirty()",
-                "gCreationExtras.dirty()",
-            ):
-                self.assertIn(dirty, poll)
-            self.assertIn("save();", poll[poll.index("mSaveState = SETTINGS_SAVE_OK;"):])
+            success = poll[poll.index("mSaveState = SETTINGS_SAVE_OK;"):]
+            self.assertIn("hasPendingChanges()", success)
+            self.assertIn("save();", success)
+        pending = function_body(SETTINGS.read_text(encoding="utf-8"), "bool Settings::hasPendingChanges() const")
+        for dirty in (
+            "mDirty", "gBinds.dirty()", "gInputDisplay.dirty()",
+            "gMetadataDisplay.dirty()", "gQftDisplay.dirty()",
+            "gCreationExtras.dirty()", "MarioColors::dirty()",
+            "FluddColors::dirty()", "FinishBreakdown::dirty()",
+        ):
+            self.assertIn(dirty, pending)
 
     def test_current_achievement_runtime_widths_are_enforced(self) -> None:
         records = RECORDS.read_text(encoding="utf-8")

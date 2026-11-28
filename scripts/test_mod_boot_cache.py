@@ -5,21 +5,25 @@ Existing launcher artifacts are compared when present; the ARM object audit
 requires that build. The entry and PatchGame tests compile current sources.
 """
 import ctypes as C
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 from mod_transport import BASES, CAPS
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / "build/timewarp-launcher"
+BUILD = os.environ.get("MOONSHINE_LAUNCHER_BUILD")
 TOOLS = ROOT / "launcher/nintendont_devkitpro"
 STATUS = 0xD3003420
 MASK = 0xFFFFFFFF
-MENU_CODE = (0x91CF9000, 0x208)  # FakeEntryLoad.S fixed presentation-code span
+MENU_PRESENT, MENU_UPPER, MENU_TRACE, MENU_LOW = 0x80000000, 0x40000000, 0x20000000, 0x10000000
+MENU_SPANS = {0: (0x91CF9000, 0x208), MENU_UPPER: (0x93400000, 0x400),
+              MENU_TRACE: (0x93498000, 0x2C00)}
 
 
 def signed(value, bits):
@@ -34,7 +38,7 @@ def execute(code, address, lines, cold_address, cold_lines):
               STATUS + 12: cold_lines, STATUS + 16: cold_address}
     entry, polls, pc, ctr, lr, equal, less = 0x80003154, 0, 0, 0, 0, False, False
     reads, stores, cache, barriers = [], [], [], []
-    for _ in range(16 * (lines + (cold_lines & 0x7FFFFFFF) + MENU_CODE[1] + 256) + 128):
+    for _ in range(16 * (lines + (cold_lines & 0x0FFFFFFF) + MENU_SPANS[MENU_TRACE][1] + MENU_SPANS[0][1] + 256) + 128):
         assert 0 <= pc < len(code) and pc % 4 == 0
         instruction, next_pc = words[pc // 4], pc + 4
         op = instruction >> 26
@@ -45,6 +49,12 @@ def execute(code, address, lines, cold_address, cold_lines):
                              (immediate << 16 if op == 15 else immediate)) & MASK
         elif op == 24:
             registers[ra] = registers[rt] | (instruction & 65535)
+        elif op == 29:
+            registers[ra] = registers[rt] & ((instruction & 65535) << 16)
+            equal, less = registers[ra] == 0, signed(registers[ra], 32) < 0
+        elif op == 18:
+            assert not instruction & 3
+            next_pc = pc + signed(instruction & 0x3FFFFFC, 26)
         elif op in (32, 36):
             target = ((registers[ra] if ra else 0) + immediate) & MASK
             if op == 36:
@@ -106,7 +116,7 @@ def execute(code, address, lines, cold_address, cold_lines):
             barriers.append(("isync", len(cache)))
         elif instruction == 0x4E800020:
             assert lr == entry and barriers == [("sync", len(cache)), ("isync", len(cache))]
-            assert all(registers[i] == original[i] for i in range(32) if i not in (0, 3, 4, 5))
+            assert all(registers[i] == original[i] for i in range(32) if i not in (0, 3, 4, 5, 6))
             return reads, stores, cache
         else:
             raise AssertionError(f"unknown instruction 0x{instruction:08x}")
@@ -128,21 +138,28 @@ def function(source, name):
 class BootCacheTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        assembler = TOOLS / "devkitPPC/bin/powerpc-eabi-as.exe"
-        if not assembler.is_file():
-            raise unittest.SkipTest("Launcher PPC toolchain required")
         cls.temp = tempfile.TemporaryDirectory(prefix="mod-boot-cache-")
         cls.addClassCleanup(cls.temp.cleanup)
         temp = Path(cls.temp.name)
+        tools = Path(os.environ.get("DEVKITPPC", TOOLS / "devkitPPC")) / "bin"
+        if not (tools / "powerpc-eabi-as.exe").is_file():
+            # Host CI does not need to configure the launcher just to assemble its stub.
+            tools = temp
+            bundle = ROOT / "launcher/nintendont_devkitpro_win32.zip"
+            with zipfile.ZipFile(bundle) as archive:
+                for name in ("powerpc-eabi-as.exe", "powerpc-eabi-strip.exe", "libwinpthread-1.dll"):
+                    member = "nintendont_devkitpro/devkitPPC/bin/" + name
+                    (tools / name).write_bytes(archive.read(member))
+        assembler = tools / "powerpc-eabi-as.exe"
         obj = temp / "entry.elf"
         subprocess.run([str(assembler),
                         str(ROOT / "launcher/kernel/asm/FakeEntryLoad.S"), "-o", str(obj)], check=True)
-        subprocess.run([str(TOOLS / "devkitPPC/bin/powerpc-eabi-strip.exe"), str(obj),
+        subprocess.run([str(tools / "powerpc-eabi-strip.exe"), str(obj),
                         "-O", "binary", "-S", "-s", "-o", str(temp / "entry.bin")], check=True)
         cls.code = (temp / "entry.bin").read_bytes()
-        generated = BUILD / "group-ppc/asm/FakeEntryLoad.bin"
-        if generated.is_file():
-            assert cls.code == generated.read_bytes(), "generated launcher stub is stale"
+        if BUILD:
+            generated = Path(BUILD) / "group-ppc/asm/FakeEntryLoad.bin"
+            assert cls.code == generated.read_bytes(), "selected launcher stub is stale"
         source = r'''
 #include "susamune/mod_boot.h"
 typedef unsigned int u32;
@@ -221,11 +238,14 @@ __declspec(dllexport) u32 info(u32 index) {
         cls.lib.trace_info.restype = C.c_uint
         cls.addClassCleanup(lambda: C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
 
-    def check_trace(self, address, lines, cold_address, cold_lines, menu=False):
-        word = cold_lines | (0x80000000 if menu else 0)
+    def check_trace(self, address, lines, cold_address, cold_lines, menu=None):
+        word = cold_lines if menu is None else cold_lines | MENU_PRESENT | menu
         reads, stores, actual = execute(self.code, address, lines, cold_address, word)
         ranges = ((address, lines), (0x80001000, 256), (cold_address, cold_lines))
-        ranges += (MENU_CODE,) if menu and cold_lines else ()
+        if menu is not None and cold_lines:
+            ranges += (MENU_SPANS[menu & ~MENU_LOW],)
+            if menu & MENU_LOW:
+                ranges += (MENU_SPANS[0],)
         expected = [a for start, count in ranges
                     for a in range(start, start + count * 32, 32)]
         self.assertEqual(actual, [(kind, a) for a in expected for kind in ("dcbi", "icbi")])
@@ -272,8 +292,10 @@ __declspec(dllexport) u32 info(u32 index) {
     def test_generated_cold_range_exact_one_line_and_real_payload(self):
         self.check_trace(0x80003100, 5, 0x91E3F0A0, 1)
         self.check_trace(0x80003100, 5, 0x91E3F0A0, 56928 // 32)
-        self.check_trace(0x80003100, 5, 0x91E3F0A0, 56928 // 32, menu=True)
-        self.check_trace(0x80003100, 5, 0xFFFFFFFF, 0, menu=True)
+        for menu in (*MENU_SPANS, MENU_TRACE | MENU_LOW):
+            with self.subTest(menu=menu):
+                self.check_trace(0x80003100, 5, 0x91E3F0A0, 56928 // 32, menu=menu)
+                self.check_trace(0x80003100, 5, 0xFFFFFFFF, 0, menu=menu)
 
     def test_actual_patchgame_reset_clears_stale_cold_and_only_extends_cache_range(self):
         for vma in BASES.values():
@@ -291,10 +313,11 @@ __declspec(dllexport) u32 info(u32 index) {
                              [(high - low + 31) // 32, 0, 0, 1])
 
     def test_actual_arm_install_path_has_only_word_stores(self):
-        obj = BUILD / "group-arm/kernel/CMakeFiles/kernel.dir/Patch.c.obj"
-        if not obj.is_file():
-            self.skipTest("Compiled launcher ARM Patch object required")
-        dump = subprocess.check_output([str(TOOLS / "devkitARM/bin/arm-none-eabi-objdump.exe"), "-d",
+        if not BUILD:
+            self.skipTest("Set MOONSHINE_LAUNCHER_BUILD to audit the current ARM object")
+        obj = Path(BUILD) / "group-arm/kernel/CMakeFiles/kernel.dir/Patch.c.obj"
+        tools = Path(os.environ.get("DEVKITARM", TOOLS / "devkitARM")) / "bin"
+        dump = subprocess.check_output([str(tools / "arm-none-eabi-objdump.exe"), "-d",
             str(obj)], text=True)
         sections = re.split(r"Disassembly of section ", dump)
         selected = [s for s in sections if s.startswith(".text.PatchSusamune:") or s.startswith(".text.SusamuneMod")]

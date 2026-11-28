@@ -65,6 +65,13 @@ typedef struct GameInfo
 // Disc format colors.
 extern const u32 DiscFormatColors[8];
 
+enum LauncherPowerRequest {
+	LAUNCHER_POWER_NONE,
+	LAUNCHER_POWER_REMOTE,
+	LAUNCHER_POWER_SYSTEM
+};
+
+extern volatile enum LauncherPowerRequest Shutdown;
 void SetShutdown(void);
 void HandleSTMEvent(u32 event);
 void HandleWiiMoteEvent(s32 chan);

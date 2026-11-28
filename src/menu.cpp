@@ -1,3 +1,4 @@
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/replay_camera.hxx"
 #include "susamune/ghost_recording.hxx"
 #include "susamune/ghost_world_runtime.hxx"
@@ -26,6 +27,7 @@
 #include "susamune/kana_text.h"
 #include <Dolphin/mem.h>
 #include "susamune/practice_session.hxx"
+#include "susamune/noclip.hxx"
 #include "susamune/tas_project.hxx"
 #include "susamune/tas_scrub.hxx"
 #include "susamune/mem2_map.h"
@@ -45,6 +47,7 @@
 #include "susamune/ghost_scrub.hxx"
 #include "susamune/finish_breakdown.hxx"
 #include "susamune/ghost_storage.hxx"
+#include "susamune/ghost_trace_share.hxx"
 #include "susamune/qft_display.hxx"
 #include "susamune/raw_prompt_input.hxx"
 #include "susamune/gameplay_speed_editor.hxx"
@@ -408,7 +411,8 @@ public:
     }
     bool grabsInput() const override {
         return mChoosingEpisode || mConfirmDelete || mEditingName || mShowingStats ||
-               gCreationExtras.editing();
+               gCreationExtras.editing() || (!isOption() &&
+                JUTGamePad::mPadStatus[0].mButton == JUTGamePad::START && plazaPickers(selectedEntry()));
     }
     bool suppressesBinds() const override {
         if (grabsInput()) return true;
@@ -417,7 +421,9 @@ public:
             if (mPbPage && mSel >= 2 && mSel <= 6) consumed |= JUTGamePad::X;
         } else {
             consumed |= JUTGamePad::Y;
-            if (ILing::canChooseEpisode(selectedEntry())) consumed |= JUTGamePad::Z;
+            const int entry = selectedEntry();
+            if (canChooseStart(entry)) consumed |= JUTGamePad::Z;
+            if (plazaPickers(entry)) consumed |= JUTGamePad::START;
             if (ILing::pbQf(selectedEntry()) >= 0) consumed |= JUTGamePad::X;
         }
         const u16 held = JUTGamePad::mPadStatus[0].mButton;
@@ -439,15 +445,29 @@ public:
         if (mChoosingEpisode) {
             const u16 pressed = mPromptInput.update();
             const u32 navigation = menu->navigationInput(pad);
+            const int entry = selectedEntry();
+            const bool location = (mEpisodeChoice & START_LOCATION) != 0;
+            const bool plaza = plazaPickers(entry);
+            const bool plazaButton = plaza && (pressed & (JUTGamePad::START | JUTGamePad::Z));
+            if (plazaButton || (!plaza && (pressed & JUTGamePad::X) &&
+                                hasEpisodePicker(entry) && ILing::startChoiceCount(entry))) {
+                const bool next = plazaButton ? (pressed & JUTGamePad::START) != 0 : !location;
+                if (next != location) mEpisodeChoice = pickerValue(entry, next);
+                return;
+            }
+            const int count = location ? ILing::startChoiceCount(entry) : 8;
+            int choice = mEpisodeChoice & ~START_LOCATION;
             if (navigation & TMarioGamePad::CSTICK_UP)
-                mEpisodeChoice = (u8)wrap(mEpisodeChoice - 1, 8);
+                choice = wrap(choice - 1, count);
             else if (navigation & TMarioGamePad::CSTICK_DOWN)
-                mEpisodeChoice = (u8)wrap(mEpisodeChoice + 1, 8);
+                choice = wrap(choice + 1, count);
+            mEpisodeChoice = (location ? START_LOCATION : 0) | choice;
             if (pressed & JUTGamePad::A) {
-                ILing::setEpisode(selectedEntry(), mEpisodeChoice);
+                if (location) ILing::setStartChoice(entry, choice);
+                else ILing::setEpisode(entry, choice);
                 mChoosingEpisode = false;
                 mPromptInput.clear();
-            } else if (pressed & (JUTGamePad::B | JUTGamePad::Z)) {
+            } else if ((pressed & JUTGamePad::B) || (!plaza && (pressed & JUTGamePad::Z))) {
                 mChoosingEpisode = false;
                 mPromptInput.clear();
             }
@@ -589,11 +609,18 @@ public:
                    ILing::pbQf(selectedEntry()) >= 0) {
             mConfirmDelete = true;
             mPromptInput.begin(JUTGamePad::A | JUTGamePad::B);
-        } else if (!isOption() && (rapid & TMarioGamePad::Z) &&
-                   ILing::canChooseEpisode(selectedEntry())) {
-            mEpisodeChoice = (u8)ILing::selectedEpisode(selectedEntry());
+        } else if (!isOption() &&
+                   (((rapid & TMarioGamePad::START) && plazaPickers(selectedEntry())) ||
+                    ((rapid & TMarioGamePad::Z) && canChooseStart(selectedEntry())))) {
+            if (StageLoader::active()) {
+                menu->toast("End the Stageloader session first");
+                return;
+            }
+            const int entry = selectedEntry();
+            mEpisodeChoice = pickerValue(entry, plazaPickers(entry)
+                ? (rapid & TMarioGamePad::START) != 0 : ILing::startChoiceCount(entry) != 0);
             mChoosingEpisode = true;
-            mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::Z);
+            mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::X | JUTGamePad::Z | JUTGamePad::START);
         } else if (!isOption() && (rapid & TMarioGamePad::Y)) {
             if (SplitStats::supportsEntry(selectedEntry())) {
                 mStatsEntry = selectedEntry();
@@ -679,7 +706,7 @@ public:
                 const char *value = "Incomplete";
                 s32 qf;
                 if (ILing::anyPercentTheoryQf(&qf)) {
-                    const s32 millis = (qf * 1001) / 120;
+                    const s32 millis = (qf / 120) * 1001 + ((qf % 120) * 1001) / 120;
                     snprintf(theory, sizeof(theory), "%d:%02d:%02d.%03d",
                              (int)(millis / 3600000),
                              (int)((millis / 60000) % 60),
@@ -726,13 +753,18 @@ public:
                                   "(PB: %d:%02d.%03d)");
                 value = pb;
             }
-            if (ILing::canChooseEpisode(entry)) {
+            const int location = ILing::startChoice(entry);
+            if (location || hasEpisodePicker(entry)) {
+                JapaneseUi::TextBuffer translation;
                 char time[24];
                 if (qf >= 0) ILing::formatTime(qf, time, sizeof(time));
                 else snprintf(time, sizeof(time), "--");
-                if (ILing::choosesPlazaState(entry))
+                if (location)
                     snprintf(pb, sizeof(pb), "%s  (PB: %s)",
-                             JapaneseUi::text(ILing::plazaStateName(ILing::selectedEpisode(entry))), time);
+                             JapaneseUi::text(ILing::startChoiceName(entry, location), translation), time);
+                else if (ILing::choosesPlazaState(entry))
+                    snprintf(pb, sizeof(pb), "%s  (PB: %s)",
+                             JapaneseUi::text(ILing::plazaStateName(ILing::selectedEpisode(entry)), translation), time);
                 else
                     snprintf(pb, sizeof(pb), "E%d  (PB: %s)",
                              ILing::selectedEpisode(entry) + 1, time);
@@ -745,46 +777,71 @@ public:
         }
 
         drawScrollHints(menu, x, y, w, listH, start, end, rows);
-        const bool plazaChoice = !isOption() && ILing::choosesPlazaState(selectedEntry());
+        const int entry = isOption() ? -1 : selectedEntry();
+        const int locations = ILing::startChoiceCount(entry);
+        const bool plazaChoice = ILing::choosesPlazaState(entry);
         const char *hint = mChoosingEpisode
-            ? (plazaChoice
-                ? SUSAMUNE_GLYPH_A " Keep  " SUSAMUNE_GLYPH_B " Back  " SUSAMUNE_GLYPH_C " Select Plaza state"
-                : SUSAMUNE_GLYPH_A " Keep  " SUSAMUNE_GLYPH_B " Back  " SUSAMUNE_GLYPH_C " Select episode")
+            ? (locations && !plazaChoice && hasEpisodePicker(entry)
+                ? SUSAMUNE_GLYPH_A " Keep  " SUSAMUNE_GLYPH_B " Back  " SUSAMUNE_GLYPH_X " Switch picker"
+                : SUSAMUNE_GLYPH_A " Keep  " SUSAMUNE_GLYPH_B " Back  " SUSAMUNE_GLYPH_C " Select")
             : isOption()
             ? SUSAMUNE_GLYPH_A " Toggle" SUSAMUNE_GLYPH_SLASH "Edit  "
               SUSAMUNE_GLYPH_X " Shine  " SUSAMUNE_GLYPH_C
               " U" SUSAMUNE_GLYPH_SLASH "D Select L"
               SUSAMUNE_GLYPH_SLASH "R Section"
             : plazaChoice
-            ? SUSAMUNE_GLYPH_A " Start  " SUSAMUNE_GLYPH_Z " Plaza state  "
+            ? SUSAMUNE_GLYPH_A " Start  START Pos.  " SUSAMUNE_GLYPH_Z " State  "
               SUSAMUNE_GLYPH_Y " Stats  " SUSAMUNE_GLYPH_X " Delete"
-            : ILing::canChooseEpisode(selectedEntry())
+            : locations
+            ? SUSAMUNE_GLYPH_A " Start  " SUSAMUNE_GLYPH_Z " Start location  "
+              SUSAMUNE_GLYPH_Y " Stats  " SUSAMUNE_GLYPH_X " Delete"
+            : ILing::canChooseEpisode(entry)
             ? SUSAMUNE_GLYPH_A " Start  " SUSAMUNE_GLYPH_Z " Episode  "
               SUSAMUNE_GLYPH_Y " Stats  " SUSAMUNE_GLYPH_X " Delete"
             : SUSAMUNE_GLYPH_A " Start  " SUSAMUNE_GLYPH_X " Delete  "
               SUSAMUNE_GLYPH_Y " Stats  " SUSAMUNE_GLYPH_C " Move";
         drawFooterText(menu, hint, x + 4, y + h - FOOT_SZ);
         if (mChoosingEpisode) {
-            const bool plaza = ILing::choosesPlazaState(selectedEntry());
-            const int width = plaza ? 232 : 172;
+            const bool location = (mEpisodeChoice & START_LOCATION) != 0;
+            const int count = location ? locations : 8;
+            const int selected = mEpisodeChoice & ~START_LOCATION;
+            const int visible = count < 8 ? count : 8;
+            const int first = listScrollStart(selected, count, visible);
+            const int width = plazaChoice ? 232 : 172;
             const int dx = x + w - width - 4;
             const int dy = y + 8;
-            menu->fillMenuBox(dx, dy, width, 10 * ROW_H, cPanel());
+            menu->fillMenuBox(dx, dy, width, (visible + 2) * ROW_H, cPanel());
             menu->fillMenuBox(dx, dy, width, 3, cAccent());
-            menu->drawMenuText(plaza ? "PLAZA STATE" : "START EPISODE", dx + 12, dy + 9,
-                           FOOT_SZ, FOOT_SZ, cTitle());
-            for (int i = 0; i < 8; ++i) {
+            menu->drawMenuText(location ? "Start location" : plazaChoice ? "PLAZA STATE" : "START EPISODE",
+                               dx + 12, dy + 9, FOOT_SZ, FOOT_SZ, cTitle());
+            for (int i = first; i < first + visible; ++i) {
                 char name[32];
-                if (!plaza) snprintf(name, sizeof(name), "Episode %d", i + 1);
-                drawValueRow(menu, dx + 4, dy + (i + 1) * ROW_H,
-                             width - 8, plaza ? ILing::plazaStateName(i) : name,
-                             "", mEpisodeChoice == i, false, true);
+                const char *label = name;
+                if (location) label = ILing::startChoiceName(entry, i);
+                else if (plazaChoice) label = ILing::plazaStateName(i);
+                else snprintf(name, sizeof(name), "Episode %d", i + 1);
+                drawValueRow(menu, dx + 4, dy + (i - first + 1) * ROW_H,
+                             width - 8, label, "", selected == i, false, true);
             }
+            drawScrollHints(menu, dx, dy + ROW_H, width, visible * ROW_H,
+                            first, first + visible, count);
         }
     }
 
 private:
-    enum { OPTION_COUNT = 8 };
+    enum { OPTION_COUNT = 8, START_LOCATION = 0x80 };
+
+    static bool hasEpisodePicker(int entry) {
+        return ILing::canChooseEpisode(entry) || ILing::choosesPlazaState(entry);
+    }
+    // Every Plaza state in the IL catalog also has a spawn selector.
+    static bool plazaPickers(int entry) { return ILing::choosesPlazaState(entry); }
+    static int pickerValue(int entry, bool location) {
+        return location ? START_LOCATION | ILing::startChoice(entry) : ILing::selectedEpisode(entry);
+    }
+    static bool canChooseStart(int entry) {
+        return ILing::startChoiceCount(entry) || hasEpisodePicker(entry);
+    }
 
     bool isOption() const { return mSel < OPTION_COUNT; }
     int selectedPosition() const { return mSel - OPTION_COUNT; }
@@ -1167,6 +1224,15 @@ public:
     }
 
     void update(Menu *menu, TMarioGamePad *pad) override {
+        if (mChoice == CHOICE_COMPARE) {
+            if (mPromptInput.update() & JUTGamePad::B) GhostStorage::cancelComparison();
+            if (!GhostStorage::comparisonPending()) {
+                mChoice = CHOICE_NONE;
+                mPromptInput.clear();
+                if (GhostComparisonNative::displaying()) menu->hide();
+            }
+            return;
+        }
         if (mChoice == CHOICE_WEB_WORLDS || mChoice == CHOICE_WEB_LEVELS) {
             const u16 pressed=mPromptInput.update();
             const u32 nav=menu->navigationInput(pad);
@@ -1208,11 +1274,14 @@ public:
             const u16 pressed=mPromptInput.update();
             const auto *account=GhostStorage::accountInfo();
             if(pressed&JUTGamePad::B){
-                if(GhostStorage::busy())GhostStorage::closeOnline();
                 if(mChoice==CHOICE_WEB_UPLOAD) {
+                    if(!GhostStorage::closeUpload())return;
                     mChoice=CHOICE_EXPORT; mSel=mPrimaryRef.selection;
                     mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::Y | JUTGamePad::Z);
-                } else {mChoice=mAccountBack;mSel=0;}
+                } else {
+                    if(GhostStorage::busy())GhostStorage::closeOnline();
+                    mChoice=mAccountBack;mSel=0;
+                }
                 return;
             }
             if(GhostStorage::busy())return;
@@ -1269,41 +1338,6 @@ public:
                 } else if ((pressed & JUTGamePad::R) && page && page->next[0]) {
                     GhostStorage::browseOnline(true); mSel = 0;
                 }
-            }
-            return;
-        }
-        if (mChoice == CHOICE_WATCH_CONTROLS) {
-            const u16 pressed = mPromptInput.update();
-            const u32 nav = menu->navigationInput(pad);
-            if (nav & TMarioGamePad::CSTICK_UP) mSel = wrap(mSel - 1, 3);
-            if (nav & TMarioGamePad::CSTICK_DOWN) mSel = wrap(mSel + 1, 3);
-            if ((pressed & JUTGamePad::B) || !Ghost::observerActive()) {
-                mChoice = CHOICE_NONE; mSel = TARGET_ROW; mPromptInput.clear();
-            } else if (pressed & JUTGamePad::A) {
-                if (mSel == 0) {
-                    if (GhostScrub::begin()) {
-                        mChoice = CHOICE_TIMELINE;
-                        mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::X |
-                            JUTGamePad::Y | JUTGamePad::L | JUTGamePad::R | JUTGamePad::Z | JUTGamePad::START);
-                    } else menu->toast("Watch is still loading");
-                } else if (mSel == 1) {
-                    if (Ghost::takeOverObserver()) {
-                        mChoice = CHOICE_NONE; mSel = TARGET_ROW; mPromptInput.clear();
-                        menu->hide(); menu->toast("Takeover paused - Step or Resume gameplay in Practice");
-                    } else menu->toast("Watch one ghost in a loaded level before taking over");
-                } else {
-                    Ghost::stopObserver();
-                    mChoice = CHOICE_NONE; mSel = TARGET_ROW; mPromptInput.clear();
-                }
-            }
-            return;
-        }
-        if (mChoice == CHOICE_TIMELINE) {
-            if (GhostScrub::update(menu, menu->navigationInput(pad), mPromptInput.update())) {
-                GhostScrub::end();
-                mChoice = CHOICE_NONE;
-                mSel = TARGET_ROW;
-                mPromptInput.clear();
             }
             return;
         }
@@ -1434,9 +1468,6 @@ public:
                     Ghost::stopObserver(); menu->toast("Replay stopped");
                 } else if (GhostStorage::busy()) {
                     menu->toast(storageStatus());
-                } else if (Ghost::observerActive()) {
-                    Ghost::stopObserver();
-                    menu->toast("Ghost watch ended");
                 } else {
                     beginPBAction(menu, PB_ACTION_CLEAR_TARGET);
                 }
@@ -1478,6 +1509,7 @@ public:
                 char name[48];if(!copyRefName(mPrimaryRef,name,sizeof(name)))strcpy(name,"Saved ghost");
                 drawValueRow(menu,x,y+ROW_H,w,"Saved ghost",name,false,false,true);
                 drawValueRow(menu,x,y+2*ROW_H,w,"Account",account->linked?account->user:"Not linked",false,false,true);
+                if (drawUploadProgress(menu, x, y + 4 * ROW_H, w)) return;
                 drawValueRow(menu,x,y+4*ROW_H,w,account->linked?"Publish this ghost":"Link account first","",mSel==0,false,true);
                 drawValueRow(menu,x,y+5*ROW_H,w,"Add description",GhostStorage::uploadDraft().length?"Edit":"Optional",mSel==1,false,true);
                 menu->drawMenuText("Published ghosts are visible to everyone.",x+8,y+3*ROW_H,12,14,cRowDim());
@@ -1508,19 +1540,6 @@ public:
             drawHelpLine(menu,x,y,w,h,"Choose where the ghost starts. Other objectives from that scene may appear too.");
             return;
         }
-        if (mChoice == CHOICE_WATCH_CONTROLS) {
-            drawValueRow(menu, x, y, w, "Watch timeline", "Open", mSel == 0, false, true);
-            drawValueRow(menu, x, y + ROW_H, w, "Take over here", "Play as Mario", mSel == 1, false, true);
-            drawValueRow(menu, x, y + 2 * ROW_H, w, "Stop watching", "Stop", mSel == 2, false, true);
-            drawHelpLine(menu, x, y, w, h, mSel == 1 ?
-                "Moves Mario to one ghost and pauses. Resume in Practice. World state is unchanged; PBs disabled." :
-                "Open the timeline to choose a moment, or take over at the current position.");
-            return;
-        }
-        if (mChoice == CHOICE_TIMELINE) {
-            GhostScrub::draw(menu, x, y, w, h);
-            return;
-        }
         if (mChoice == CHOICE_GET_GHOSTS) {
             drawSectionHeader(menu, x, y, w, "GET GHOSTS");
             drawValueRow(menu, x, y + ROW_H, w, "Delfino Ghosts", "Browse", mSel == 0, false, true);
@@ -1528,7 +1547,7 @@ public:
             drawValueRow(menu,x,y+3*ROW_H,w,"Your account","Link / unlink",mSel==2,false,true);
             drawHelpLine(menu, x, y, w, h, mSel == 0 ?
                 "Download compatible ghosts directly from the community. No account needed." :
-                mSel==1?"Find .smsghost files copied into your SD import folder.":"Link once to publish your saved ghosts from this Wii.");
+                mSel==1?"Find MSGT files in your SD import folder.":"Link once to publish your saved ghosts from this Wii.");
             return;
         }
         if (mChoice == CHOICE_ONLINE_GHOSTS) {
@@ -1553,8 +1572,11 @@ public:
                 menu->drawMenuText(author, x + 16, rowY + ROW_H - 2, 12, 14, cRowDim());
             }
             drawHelpLine(menu, x, y, w, h - 18, GhostStorage::statusText());
-            menu->drawMenuText(SUSAMUNE_GLYPH_A " Download  " SUSAMUNE_GLYPH_R " Next  "
-                SUSAMUNE_GLYPH_L " First  " SUSAMUNE_GLYPH_Y " Level  " SUSAMUNE_GLYPH_B " Back", x + 8, y + h - 12, 12, 14, cRowDim());
+            const char *footer = page ? SUSAMUNE_GLYPH_A " Download  " SUSAMUNE_GLYPH_R " Next  "
+                SUSAMUNE_GLYPH_L " First  " SUSAMUNE_GLYPH_Y " Level  " SUSAMUNE_GLYPH_B " Back" :
+                GhostStorage::busy() ? SUSAMUNE_GLYPH_B " Back" :
+                SUSAMUNE_GLYPH_L " Retry  " SUSAMUNE_GLYPH_Y " Level  " SUSAMUNE_GLYPH_B " Back";
+            menu->drawMenuText(footer, x + 8, y + h - 12, 12, 14, cRowDim());
             return;
         }
         if (mChoice == CHOICE_VISUALS) {
@@ -1683,16 +1705,14 @@ public:
         drawScrollHints(menu, x, y, w, listH, start, end,
                         displayCount);
         const char *help = selectionHelp();
-        drawHelpLine(menu, x, y, w, h - ROW_H,
+        drawHelpLine(menu, x, y, w, h - ROW_H, GhostTraceShare::busy() ? storageStatus() :
                      mSel == DISPLAY_ROW ? GhostVisualMenu::entryHelp(help) : help);
         const bool settingRow = mSel == DISPLAY_ROW || mSel == OPACITY_ROW ||
                                 mSel == APPEARANCE_ROW ||
                                 mSel == AUTO_TARGET_ROW ||
                                 mSel == PB_SAVE_ROW || mSel == INPUTS_ROW;
         const char *footer = mSel == TARGET_ROW && GhostWorldRuntime::active()
-            ? SUSAMUNE_GLYPH_A " Stop replay    " SUSAMUNE_GLYPH_X " Stop replay"
-            : mSel == TARGET_ROW && Ghost::observerActive()
-            ? SUSAMUNE_GLYPH_A " Watch / Take over    " SUSAMUNE_GLYPH_X " Stop Watch"
+            ? SUSAMUNE_GLYPH_A " Take over    " SUSAMUNE_GLYPH_X " Stop replay"
             : mChoice == CHOICE_SECOND
             ? SUSAMUNE_GLYPH_A " Choose ghost 2  " SUSAMUNE_GLYPH_C
               " L" SUSAMUNE_GLYPH_SLASH "R Section  "
@@ -1712,7 +1732,7 @@ private:
         if (onPageRow()) return "C-stick left/right changes pages. A opens the next page.";
         if (mSel == SAVE_NEW_SELECTION) return "Save your latest recording as a new personal ghost.";
         if (mSel == INPUTS_ROW)
-            return "Show recorded inputs; Both ghosts compares both tracks in Watch2.";
+            return "Show recorded controller inputs while watching.";
         if (mSel == DISPLAY_ROW)
             return "Shows or hides the selected ghost while racing or watching.";
         if (mSel == OPACITY_ROW)
@@ -1722,28 +1742,28 @@ private:
         if (mSel == AUTO_TARGET_ROW)
             return "Chooses whether a restart races the last attempt or success.";
         if (mSel == PB_SAVE_ROW)
-            return "Chooses when a newly accepted PB ghost is saved to the SD.";
+            return "Chooses when to save a newly accepted PB ghost.";
         if (mSel == PROFILE_ROW)
             return "Selects which IL profile supplies PBs and ghost names.";
         if (mSel == TARGET_ROW && GhostWorldRuntime::active())
-            return "Full-world replay. A or X stops it; B + Start also stops during gameplay.";
+            return "Take control at this frame. Starts paused.";
         if (mSel == TARGET_ROW)
-            return Ghost::observerActive()
-                ? "Pause, scrub and compare Watch. X stops watching."
-                : "Shows the pinned race ghost; press A or X to clear it.";
+            return "Shows the pinned race ghost; press A or X to clear it.";
         if (mSel == IMPORT_SCAN_SELECTION)
-            return "Browse Delfino Ghosts online, or scan .smsghost files copied onto your SD.";
+            return STORAGE_TEXT("Browse Delfino Ghosts or scan your SD import folder.",
+                "Browse Delfino Ghosts or use manage_data.py to import a replay.");
         if (isPersonalSlot())
-            return "A saved ghost. Select to Race or Watch; use Personal page to browse more.";
+            return "Select a saved replay for its available actions.";
         if (isImportedSlot())
-            return "An imported file. Select to Race or Watch; use Imported page to browse more.";
-        return "Saved and imported ghosts available for racing or watching.";
+            return "Select an imported replay for its available actions.";
+        return "Browse saved and imported replays.";
     }
 
     enum Choice : u8 {
         CHOICE_NONE,
         CHOICE_ACTION,
         CHOICE_SECOND,
+        CHOICE_COMPARE,
         CHOICE_VISUALS,
         CHOICE_TIMELINE,
         CHOICE_WATCH_CONTROLS,
@@ -1752,10 +1772,23 @@ private:
         CHOICE_WEB_ACCOUNT, CHOICE_WEB_UPLOAD, CHOICE_WEB_DESCRIPTION, CHOICE_EXPORT,
     };
 
+    bool canComparePrimary() const {
+        return canWatchPrimary() && mPrimaryRef.identity.profile != SUSAMUNE_GHOST_IMPORTED_PROFILE;
+    }
+
+    bool canWatchPrimary() const {
+        return (mPrimaryRef.identity.flags & SUSAMUNE_GHOST_SLOT_STREAMED) && GhostRecording::enabled();
+    }
+
+    bool canRacePrimary() const {
+        return mPrimaryRef.raceAllowed && GhostStorage::identityValid(mPrimaryRef.identity);
+    }
+
     void beginActionChoice() {
         mChoice = CHOICE_ACTION;
-        mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::X |
-                           JUTGamePad::Y | JUTGamePad::Z);
+        const u16 watch = (canWatchPrimary() ? JUTGamePad::Y : 0) | (canComparePrimary() ? JUTGamePad::X : 0);
+        const u16 race = canRacePrimary() ? JUTGamePad::A : 0;
+        mPromptInput.begin(JUTGamePad::B | JUTGamePad::Z | watch | race);
     }
 
     static int webGroupStart(int group) {
@@ -1783,6 +1816,7 @@ private:
 
     struct GhostRef {
         s16 selection;
+        bool raceAllowed = false;
         GhostStorage::Identity identity;
     };
 
@@ -1832,7 +1866,7 @@ private:
 
     static const char *rowName(int selection) {
         if (selection == DISPLAY_ROW) return GhostVisualMenu::entryLabel("Ghost display");
-        if (selection == TARGET_ROW) return GhostWorldRuntime::active() ? "Stop replay" : Ghost::observerActive() ? "Watch / Take over" : "Race target";
+        if (selection == TARGET_ROW) return GhostWorldRuntime::active() ? "Take over here" : "Race target";
         if (selection == SAVE_NEW_SELECTION) return "Save latest ghost";
         if (selection == IMPORT_SCAN_SELECTION) return "Get ghosts";
         if (selection == PERSONAL_PAGE_SELECTION) return "Personal page";
@@ -2015,10 +2049,12 @@ private:
     }
 
     static bool captureRef(int selection, GhostRef *out) {
-        if (!out || !selectionInfo(selection) ||
+        const auto *info = selectionInfo(selection);
+        if (!out || !info ||
             !GhostStorage::copyIdentity(selectionImported(selection), selectionSlot(selection), &out->identity) ||
             (out->identity.flags & SUSAMUNE_GHOST_SLOT_UNSAFE)) return false;
         out->selection = static_cast<s16>(selection);
+        out->raceAllowed = GhostStorage::canRace(*info);
         return true;
     }
 
@@ -2182,15 +2218,18 @@ private:
             const char *reason = count == 2 ? "Ghost routes cannot be watched together" : "Replay could not start";
 #if MOONSHINE_GHOST_TRACE
             if (count == 1 && GhostWorldRuntime::startError() == 6)
-                reason = "Remove the GameCube memory card for this replay test";
+                reason = STORAGE_TEXT("Remove the GameCube memory card to watch",
+                    "Set Dolphin Slot A to None to watch");
 #endif
             cancelLaunch(menu, reason);
             return false;
         }
         mLaunch = LAUNCH_IDLE;
         mPromptInput.clear();
+        const bool worldReplay = GhostWorldRuntime::active();
+        if (worldReplay) mSel = TARGET_ROW;
         menu->hide();
-        menu->toast(GhostWorldRuntime::active() ? "Loading replay - B + Start stops"
+        menu->toast(worldReplay ? "Loading replay - B + Start stops"
             : count == 2 ? "Warping to 2-ghost watch - B/Start exits"
             : "Warping to ghost watch - B/Start exits");
         return true;
@@ -2244,7 +2283,8 @@ private:
             menu->toast("Select a personal ghost to export"); return;
         }
         mChoice = CHOICE_EXPORT;
-        mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::Y | JUTGamePad::Z);
+        const u16 upload = GhostStorage::canUpload(mPrimaryRef.identity) ? JUTGamePad::Y : 0;
+        mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::Z | upload);
     }
 
     void updateExportChoice(Menu *menu) {
@@ -2261,8 +2301,8 @@ private:
         if (pressed & JUTGamePad::A) {
             const bool started = GhostStorage::exportShare(mPrimaryRef.identity);
             mChoice = CHOICE_NONE; mSel = mPrimaryRef.selection; mPromptInput.clear();
-            menu->toast(started ? "Exporting .smsghost..." : storageStatus());
-        } else if (GhostStorage::beginUploadDraft()) {
+            menu->toast(started ? "Exporting ghost..." : storageStatus());
+        } else if (GhostStorage::canUpload(mPrimaryRef.identity) && GhostStorage::beginUploadDraft()) {
             mChoice = CHOICE_WEB_UPLOAD; mSel = 0;
             mPromptInput.begin(JUTGamePad::A | JUTGamePad::B | JUTGamePad::Y);
             GhostStorage::accountAction(GHOST_ACCOUNT_STATUS);
@@ -2278,15 +2318,13 @@ private:
                 mPromptInput.clear();
             } else if(pressed&JUTGamePad::Z) {
                 beginExportChoice(menu);
-            } else if (pressed & JUTGamePad::A) {
-                beginPBAction(menu, PB_ACTION_RACE);
-            } else if (pressed & JUTGamePad::Y) {
-                beginPBAction(menu, PB_ACTION_WATCH_ONE);
-            } else if (pressed & JUTGamePad::X) {
+            } else if ((pressed & JUTGamePad::X) && canComparePrimary()) {
                 mChoice = CHOICE_SECOND;
-                mPromptInput.begin(JUTGamePad::A | JUTGamePad::B |
-                                   JUTGamePad::X | JUTGamePad::Y);
-                menu->toast("Choose a different ghost for marker 2");
+                mPromptInput.begin(JUTGamePad::A | JUTGamePad::B);
+            } else if ((pressed & JUTGamePad::Y) && canWatchPrimary()) {
+                beginPBAction(menu, PB_ACTION_WATCH_ONE);
+            } else if ((pressed & JUTGamePad::A) && canRacePrimary()) {
+                beginPBAction(menu, PB_ACTION_RACE);
             }
             return;
         }
@@ -2314,7 +2352,14 @@ private:
             } else if (sameRef(mSecondaryRef, mPrimaryRef)) {
                 menu->toast("Choose a different second ghost");
             } else {
-                beginPBAction(menu, PB_ACTION_WATCH_TWO);
+                if (mSecondaryRef.identity.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE) {
+                    menu->toast("Choose a saved personal ghost");
+                } else if (GhostStorage::beginComparison(mPrimaryRef.identity, mSecondaryRef.identity)) {
+                    mChoice = CHOICE_COMPARE;
+                    mPromptInput.begin(JUTGamePad::B);
+                } else {
+                    menu->toast(Ghost::hasUnsavedPB() ? "Save the PB ghost before comparing" : "Could not compare these ghosts");
+                }
             }
         }
     }
@@ -2342,7 +2387,11 @@ private:
 
     void activate(Menu *menu) {
         if (mSel == TARGET_ROW && GhostWorldRuntime::active()) {
-            Ghost::stopObserver(); menu->toast("Replay stopped"); return;
+            if (GhostWorldRuntime::takeOver()) {
+                menu->hide();
+                menu->toast("Takeover paused - Step or Resume gameplay in Practice");
+            } else menu->toast("Watch one ghost in a loaded level before taking over");
+            return;
         }
         if (onPageRow()) { changePage(menu, 1); return; }
         if (mSel == SAVE_NEW_SELECTION || isEmptySaveRow()) {
@@ -2385,12 +2434,7 @@ private:
             return;
         }
         if (mSel == TARGET_ROW) {
-            if (Ghost::observerActive()) {
-                mChoice = CHOICE_WATCH_CONTROLS;
-                mSel = 0;
-                Ghost::observerPause(true);
-                mPromptInput.begin(JUTGamePad::A | JUTGamePad::B);
-            } else if (Ghost::playbackPinned()) {
+            if (Ghost::playbackPinned()) {
                 Ghost::unpinPlayback();
                 menu->toast("Library ghost unpinned");
             } else {
@@ -2484,14 +2528,6 @@ private:
         Ghost::PlaybackInfo info;
         if (GhostWorldRuntime::active()) {
             snprintf(out, size, "Full-world replay");
-        } else if (Ghost::observerActive()) {
-            const int count = Ghost::observerGhostCount();
-            if (Ghost::observerLoading()) {
-                snprintf(out, size, "Watch %d loading", count);
-            } else {
-                snprintf(out, size, "Watching %d (%d/%d)", count,
-                         Ghost::observerVisibleCount(), count);
-            }
         } else if (Ghost::playbackPinned()) {
             strncpy(out, GhostStorage::loadedImported() ? "Imported (pinned)" : "Saved ghost (pinned)", size);
         } else if (Ghost::playbackInfo(&info)) {
@@ -2500,8 +2536,7 @@ private:
             strncpy(out, "None", size);
         }
         if (size) out[size - 1] = '\0';
-        if (size && (Ghost::playbackIsTas() ||
-                     (Ghost::observerGhostCount() == 2 && Ghost::playbackIsTas(true)))) {
+        if (size && Ghost::playbackIsTas()) {
             const u32 used = strlen(out);
             if (used + 4 < size) strcpy(out + used, " TAS");
         }
@@ -2628,8 +2663,15 @@ private:
         const char *title = exporting ? "Export ghost" : "What should this ghost do?";
         const char *actions = exporting
             ? SUSAMUNE_GLYPH_A STORAGE_TEXT(" Save to SD", " PC export help")
-            : SUSAMUNE_GLYPH_A " Race   " SUSAMUNE_GLYPH_Y " Watch   " SUSAMUNE_GLYPH_X " Watch 2";
-        const char *note = exporting ? SUSAMUNE_GLYPH_Y " Upload to Delfino Ghosts" : SUSAMUNE_GLYPH_Z " Export";
+            : canRacePrimary() ? SUSAMUNE_GLYPH_A " Race    " SUSAMUNE_GLYPH_Y " Watch"
+            : canWatchPrimary() ? SUSAMUNE_GLYPH_Y " Watch" : "Playback unavailable";
+        if (!exporting && canComparePrimary())
+            actions = canRacePrimary()
+                ? SUSAMUNE_GLYPH_A " Race    " SUSAMUNE_GLYPH_Y " Watch    " SUSAMUNE_GLYPH_X " Watch 2"
+                : SUSAMUNE_GLYPH_Y " Watch    " SUSAMUNE_GLYPH_X " Watch 2";
+        const char *note = exporting
+            ? (GhostStorage::canUpload(mPrimaryRef.identity) ? SUSAMUNE_GLYPH_Y " Upload to Delfino Ghosts" : "Share the exported MSGT file")
+            : mPrimaryRef.identity.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE ? "Imported file" : SUSAMUNE_GLYPH_Z " Export";
         const char *cancel = SUSAMUNE_GLYPH_B " Cancel";
         menu->fillMenuBox(x, y + 24, w, 150,
                       JUtility::TColor(18, 32, 46, 245));
@@ -2642,6 +2684,21 @@ private:
         else
             drawDimFooterText(menu, note, x + (w - Menu::textWidth(note, FOOT_SZ)) / 2, y + 128);
         drawFooterText(menu, cancel, x + (w - Menu::textWidth(cancel, FOOT_SZ)) / 2, y + 150);
+    }
+
+    __attribute__((noinline)) static bool drawUploadProgress(Menu *menu, int x, int y, int w) {
+        const int percent = GhostStorage::uploadProgress();
+        if (percent < -1) return false;
+        char value[8]{};
+        if (percent >= 0) snprintf(value, sizeof(value), "%d%%", percent);
+        drawValueRow(menu, x, y, w, storageStatus(), value, false, false, false);
+        if (percent >= 0) {
+            const int width = w - 16;
+            menu->fillMenuBox(x + 8, y + ROW_H + 4, width, 5, cRowDim());
+            const int filled = width * percent / 100;
+            if (filled) menu->fillMenuBox(x + 8, y + ROW_H + 4, filled, 5, cValue());
+        }
+        return true;
     }
 
     void drawPBConfirmation(Menu *menu, int x, int y, int w) const {
@@ -3030,16 +3087,12 @@ private:
     }
 
     static const char *storageStatus() {
-#if IS_EMULATOR
-        return "Session only (Dolphin alpha)";
-#else
         if (!RecordsPersistence::persistent()) return "Progress unavailable";
         if (!RecordsPersistence::writable()) return "Progress is read-only";
         if (RecordsPersistence::lastError() != 0) return "Progress save error";
         if (RecordsPersistence::pending()) return "Saving progress...";
         if (RecordsPersistence::dirty()) return "Progress not checkpointed";
         return "Progress saved";
-#endif
     }
 
     void drawRoot(Menu *menu, int x, int y, int w, int h) const {
@@ -3630,8 +3683,10 @@ const SettingPage kGameplayPages[] = {
 const u8 kTimerDisplaySettings[] = {
     SETTING_TIMER_SUNSHINE_VISIBILITY,
     SETTING_TIMER_QFT_VISIBILITY,
+    SETTING_TIMER_DECIMALS,
     SETTING_LEVEL_SPLITS,
     SETTING_SPLIT_COMPARISON,
+    SETTING_STAGE_DELTA,
     SETTING_FINISH_BREAKDOWN,
     SETTING_TIMER_SECTIONS,
 };
@@ -3698,7 +3753,7 @@ const SettingPage kRngPages[] = {
      kRngBossSettings, sizeof(kRngBossSettings)},
     {"Ricco Harbor", "Control Ricco's crane and casino fruit machine.",
      kRngRiccoSettings, sizeof(kRngRiccoSettings)},
-    {"Birds and fish (testing)", "Experimental repeatable course patterns.",
+    {"Birds and fish", "Choose repeatable bird and fish patterns.",
      kRngCourseSettings, sizeof(kRngCourseSettings)},
 };
 
@@ -3709,6 +3764,7 @@ const u8 kDisplayMovementSettings[] = {
     SETTING_BUTTSLIDE_DISPLAY,
     SETTING_ROLLOUT_DISPLAY,
     SETTING_DUST_DISPLAY,
+    SETTING_SWIM_DISPLAY,
 };
 const u8 kDisplayPracticeSettings[] = {
     SETTING_PINNA_HIDDEN_ITEMS,
@@ -3718,6 +3774,7 @@ const u8 kDisplayPracticeSettings[] = {
     SETTING_RICCO_RACE_CHECKPOINTS,
     SETTING_COLLISION_VIEWER,
     SETTING_COLLISION_LEGEND,
+    SETTING_LOAD_ZONE_VIEWER,
 };
 const u8 kDisplayNativeSettings[] = {
     SETTING_TIMER_SUNSHINE_VISIBILITY,
@@ -3778,12 +3835,6 @@ const char kGameplaySpeedHelp[] = "Practice at 1-100 pct speed. Slowed attempts 
 const char kSlowdownPresetHelp[] = "Speed used by Slowdown: toggle preset in Binds. Press it again for 100 pct.";
 const char kCollisionViewerHelp[] = "Floor or coloured World collision; Wireframe adds game mesh edges underneath. Marks the attempt assisted.";
 const char kCollisionLegendHelp[] = "Show the collision colours and surface types.";
-const char kFastRamLoadHelp[] = "Skip payload checks for this boot's RAM states. Off restores full checks.";
-const char kFastRamLoadLabel[] = "Fast RAM loads (test)";
-__attribute__((noinline, section(".text.experimental_state_help")))
-const char *experimentalStateHelp(bool experimental, const char *standard) {
-    return experimental ? kFastRamLoadHelp : standard;
-}
 // The UI alias moves as settings append; keep the pinned help table's ordinal stable.
 const SettingId kLegacyButtslideHelpId = static_cast<SettingId>(SETTING_FAVORITES_EXTRA_9 + 1);
 
@@ -3794,7 +3845,7 @@ __attribute__((noinline, section(".text.additional_setting_help"))) const char *
     if (id == SETTING_FINISH_BREAKDOWN) return "End-only stage segments and actual load times. Edit rows and appearance below.";
     if (id == SETTING_COLLISION_VIEWER) return kCollisionViewerHelp;
     if (id == SETTING_COLLISION_LEGEND) return kCollisionLegendHelp;
-    if (id == SETTING_EXPERIMENTAL_RAM_LOAD) return kFastRamLoadHelp;
+    if (id == SETTING_LOAD_ZONE_VIEWER) return "Show stage and cutscene trigger boundaries.";
     return nullptr;
 }
 
@@ -3816,7 +3867,7 @@ const char *settingHelp(SettingId id) {
     case SETTING_INFINITE_JUICE: return "Prevents Yoshi's juice meter from draining.";
     case SETTING_FREE_PAUSE: return "Allows pausing during normally locked moments.";
     case SETTING_EXIT_AREA_EVERYWHERE: return "Allows Exit Area wherever pausing is available.";
-    case SETTING_FMV_SKIPS: return "Skip supported FMVs, with optional secret-entry FLUDD theft. Secret FLUDD rules stay the same.";
+    case SETTING_FMV_SKIPS: return "The last option also skips the one-time FLUDD theft movie. Secret FLUDD is separate.";
     case SETTING_INTRO_SKIP: return "Skips the boot logos on the next launch.";
     case SETTING_UNLOCK_YOSHI: return "Makes Yoshi available without story progression.";
     case SETTING_UNLOCK_NOZZLES: return "Makes Rocket and Turbo boxes available.";
@@ -3854,6 +3905,7 @@ const char *settingHelp(SettingId id) {
     case SETTING_SHINE_SHIRT_APPEARANCE: return "Controls when Mario's Shine shirt is visible.";
     case SETTING_TIMER_SUNSHINE_VISIBILITY: return "Chooses when the main Sunshine timer is shown.";
     case SETTING_TIMER_QFT_VISIBILITY: return "Chooses when the bottom-left QFT is shown.";
+    case SETTING_TIMER_DECIMALS: return "Both timers drop the last digit in two-decimal mode.";
     case SETTING_TIMER_FREEZE_DURATION: return "Sets how long event-triggered QFT freezes remain.";
     case SETTING_TIMER_SECTIONS: return "Shows the recent QFT section history.";
     case SETTING_GHOST_INPUTS: return "Shows the selected ghost input, or two controllers for comparison.";
@@ -3861,6 +3913,7 @@ const char *settingHelp(SettingId id) {
     case SETTING_NATIVE_TIMER_X: return "Horizontal offset from the original timer position.";
     case SETTING_NATIVE_TIMER_Y: return "Vertical offset from the original timer position.";
     case SETTING_NATIVE_TIMER_SCALE: return "Scales the original timer artwork without changing its timing.";
+    case SETTING_STAGE_DELTA: return "Compare cumulative shine times with the playlist PB.";
     case SETTING_LEVEL_SPLITS: return "Shows route splits during supported ILs.";
     case SETTING_PATTERN_SELECTOR: return "Enables repeatable patterns for supported practice.";
     case SETTING_ILING_FANFARE: return "Plays a fanfare when an IL personal best is accepted.";
@@ -3953,7 +4006,7 @@ namespace {
 const int kDisplayFavoriteFirst = SETTING_COUNT + 1;
 const int kMenuSettingCount = kDisplayFavoriteFirst + DisplayFavorites::COUNT;
 static_assert(kMenuSettingCount <= 256, "menu setting ids no longer fit in a byte");
-static_assert(kMenuSettingCount <= SETTING_SIRENA_PINEAPPLE, "live world control overlaps display favourites");
+static_assert(kMenuSettingCount <= SETTING_STAGE_DELTA, "manual settings overlap display favourites");
 bool displayFavoriteId(int id) { return id >= kDisplayFavoriteFirst && id < kMenuSettingCount; }
 bool menuFavoriteable(int id) { return displayFavoriteId(id) || Settings::favoriteable((SettingId)id); }
 bool menuFavorite(int id) {
@@ -4293,7 +4346,7 @@ private:
     bool hasFactoryReset() const { return mCat == SETTING_CAT_MISC; }
     int extraRows() const {
         if (isTimer() && mMode == 2) return 2;
-        return (hasFactoryReset() || hasMarioColorsEditor() || hasTimerEditors()) ? 2 : hasMovementEditors() ? 6
+        return (hasFactoryReset() || hasMarioColorsEditor() || hasTimerEditors()) ? 2 : hasMovementEditors() ? 7
              : (hasBreakdownEditor() || hasFeedbackEditor() || hasNativeTimerEditor()) ? 1 : 0;
     }
 
@@ -4337,7 +4390,7 @@ private:
         if (isRng()) {
             if (page == 0) return "PRACTICE CODES";
             if (page == 1) return "ASSISTED RNG";
-            return page == 2 ? "COURSE RNG" : "TESTING";
+            return "COURSE RNG";
         }
         if (isGameplay()) {
             if (page == 0) return "CORE";
@@ -4412,11 +4465,15 @@ private:
         for (int i = 0; i < count; i++) {
             const SettingId id = (SettingId)i;
             const bool include = isStarred()
-                    ? menuFavoriteable(id) && menuFavorite(id)
+                    ? menuFavorite(i)
                     : Settings::category(id) == (SettingCategory)mCat;
             if (include) {
                 out[n++] = (u8)i;
             }
+        }
+        if (isStarred()) {
+            for (unsigned i = SETTING_LOAD_ZONE_VIEWER; i <= SETTING_SIRENA_PINEAPPLE; ++i)
+                if (menuFavorite(i)) out[n++] = (u8)i;
         }
         return n;
     }
@@ -4600,7 +4657,7 @@ public:
     }
 
     bool grabsInput() const override {
-        return FinishBreakdown::editing() || gQftDisplay.editing() || gInputDisplay.editing() ||
+        return mPage == ORDER_PAGE || FinishBreakdown::editing() || gQftDisplay.editing() || gInputDisplay.editing() ||
                gMetadataDisplay.editing() || gCreationExtras.editing();
     }
     bool suppressesBinds() const override {
@@ -4608,12 +4665,12 @@ public:
         return (JUTGamePad::mPadStatus[0].mButton & (JUTGamePad::A | JUTGamePad::X)) != 0;
     }
     bool favoriteHint() const override { return mPage && mPage <= PAGE_COUNT && rowFavorite(mSel) >= 0; }
-    bool fullScreen() const override { return grabsInput(); }
+    bool fullScreen() const override { return mPage != ORDER_PAGE && grabsInput(); }
 
     void focus() override { mInput.begin(JUTGamePad::A | JUTGamePad::X); }
     bool back() override {
         if (!mPage) return false;
-        if (mPage >= 19 && mPage <= PAGE_COUNT) {
+        if (mPage >= 19 && mPage <= 24) {
             mSel=ROW_METADATA_FIRST+2+mPage-19; mPage=4;
         } else if (mPage > PAGE_COUNT) {
             mSel = mPage - PAGE_COUNT - 1;
@@ -4629,6 +4686,25 @@ public:
     }
 
     void update(Menu *menu, TMarioGamePad *pad) override {
+        if (mPage == ORDER_PAGE) {
+            const u32 input = menu->navigationInput(pad);
+            if (mInput.update() & JUTGamePad::B) {
+                mPage = 24;
+                mSel = ROW_METADATA_ORDER;
+                focus();
+                return;
+            }
+            const int count = MetadataDisplay::FIELD_COUNT;
+            if (input & TMarioGamePad::CSTICK_UP) mSel = wrap(mSel - 1, count);
+            else if (input & TMarioGamePad::CSTICK_DOWN) mSel = wrap(mSel + 1, count);
+            const int next = mSel + ((input & TMarioGamePad::CSTICK_RIGHT) != 0)
+                                  - ((input & TMarioGamePad::CSTICK_LEFT) != 0);
+            if (next != mSel && next >= 0 && next < count) {
+                gMetadataDisplay.moveField(mSel, next);
+                mSel = next;
+            }
+            return;
+        }
         if (FinishBreakdown::editing()) { FinishBreakdown::updateEditor(menu, pad); return; }
         if (gQftDisplay.editing()) {
             gQftDisplay.updateEditor(pad);
@@ -4673,6 +4749,19 @@ public:
     }
 
     void draw(Menu *menu, int x, int y, int w, int h) override {
+        if (mPage == ORDER_PAGE) {
+            drawSectionHeader(menu, x, y, w, MetadataDisplay::menuRowName(29));
+            const int count = MetadataDisplay::FIELD_COUNT;
+            const int visible = (h - HELP_H) / ROW_H - 1;
+            const int first = listScrollStart(mSel, count, visible);
+            const int end = clampi(first + visible, 0, count);
+            for (int row = first; row < end; ++row)
+                drawValueRow(menu, x, y + (row - first + 1) * ROW_H, w,
+                    gMetadataDisplay.orderedFieldName(row), nullptr, row == mSel, false, true);
+            drawScrollHints(menu, x, y, w, h - HELP_H, first, end, count);
+            drawHelpLine(menu, x, y, w, h, "C-stick left or right moves the selected field.");
+            return;
+        }
         if (FinishBreakdown::editing()) { FinishBreakdown::drawEditor(menu); return; }
         if (gQftDisplay.editing()) {
             gQftDisplay.drawEditor(menu);
@@ -4756,7 +4845,9 @@ private:
         ROW_GHOST_INPUTS = ROW_INPUT_END,
         ROW_METADATA_HEADER,
         ROW_METADATA_FIRST,
-        ROW_METADATA_END = ROW_METADATA_FIRST + 35,
+        ROW_METADATA_ORDER = ROW_METADATA_FIRST + 35,
+        ROW_METADATA_PRECISION,
+        ROW_METADATA_END,
         ROW_EXTRAS_FIRST = ROW_METADATA_END,
         ROW_HEALTH_EDITOR = ROW_EXTRAS_FIRST + 8,
         ROW_AIR_EDITOR,
@@ -4782,8 +4873,11 @@ private:
         ROW_SAVESTATE_EDITOR,
         ROW_RECENT_IL_VISIBLE,
         ROW_RECENT_IL_EDITOR,
+        ROW_SWIM_VISIBLE, ROW_SWIM_EDITOR,
+        ROW_STAGE_DELTA_VISIBLE, ROW_STAGE_DELTA_EDITOR,
         ROW_COUNT,
-        PAGE_COUNT = 24,
+        PAGE_COUNT = 26,
+        ORDER_PAGE = 255,
         GROUP_COUNT = 4,
     };
 
@@ -4798,13 +4892,14 @@ private:
             "Write and style your three custom text displays.";
         return PackedText::at(help, group);
     }
-    static int groupCount(int group) { return group == 1 ? 8 : group == 2 ? 4 : 3; }
+    static int groupCount(int group) { return group == 1 ? 9 : group == 3 ? 3 : 4; }
     static int groupPage(int group, int item) {
-        static const u8 first[] = {0, 3, 11, 15};
-        static const u8 pages[] = {0, 1, 17, 2, 3, 8, 9, 10, 11, 12, 13, 4, 14, 15, 16, 5, 6, 7};
+        static const u8 first[] = {0, 4, 13, 17};
+        static const u8 pages[] = {0, 1, 17, 25, 2, 3, 8, 9, 10, 11, 12, 13, 24, 4, 14, 15, 16, 5, 6, 7};
         return pages[first[group] + item];
     }
     static int pageGroup(int page) {
+        if (page == 25) return 0;
         if(page>=18)return 1;
         if (page < 2 || page == 17) return 0;
         if (page == 2 || page == 3 || (page >= 8 && page <= 13)) return 1;
@@ -4814,10 +4909,11 @@ private:
         static const char names[] = "QFT timer\0Sunshine timer\0Input display\0Movement metadata\0"
             "Health and HUD colours\0Custom text 1\0Custom text 2\0Custom text 3\0"
             "Wallkick display\0GB timing\0Jump display\0Buttslide display\0Rollout display\0"
-            "Dust display\0Savestate messages\0Recent ILs\0Menu and notifications\0Finish breakdown\0Movement\0Position / camera\0Ground\0FLUDD\0Other metadata\0Layout / colours";
+            "Dust display\0Savestate messages\0Recent ILs\0Menu and notifications\0Finish breakdown\0Movement\0Position / camera\0Ground\0FLUDD\0Other metadata\0Layout / colours\0Swim jump display\0Stageloader delta";
         return PackedText::at(names, page);
     }
     int pageFirst() const {
+        if (mPage >= 25) return ROW_SWIM_VISIBLE + (mPage - 25) * 2;
         if(mPage>=19 && mPage<=24) {
             static const u8 first[]={8,14,19,22,24,27};
             return ROW_METADATA_FIRST+first[mPage-19];
@@ -4833,9 +4929,10 @@ private:
         return first[mPage - 1];
     }
     int pageEnd() const {
+        if (mPage >= 25) return pageFirst() + 2;
         if(mPage==4)return ROW_METADATA_FIRST+8;
         if(mPage>=19 && mPage<=24) {
-            static const u8 counts[]={6,5,3,2,3,8};
+            static const u8 counts[]={6,5,3,2,3,10};
             return pageFirst()+counts[mPage-19];
         }
         if (mPage >= 8) {
@@ -4852,6 +4949,12 @@ private:
     }
 
     void activate(int dir) {
+        if (mSel == ROW_METADATA_ORDER) {
+            mPage = ORDER_PAGE;
+            mSel = 0;
+            mInput.begin(JUTGamePad::B);
+            return;
+        }
         if(mPage==4 && mSel>=ROW_METADATA_FIRST+2 && mSel<ROW_METADATA_FIRST+8) {
             mPage=19+mSel-ROW_METADATA_FIRST-2;mSel=pageFirst();return;
         }
@@ -4888,6 +4991,9 @@ private:
             gCreationExtras.beginWallkickEditor();
         } else if (mSel >= ROW_GB_TIMING_EDITOR && mSel <= ROW_BUTTSLIDE_EDITOR) {
             gCreationExtras.beginPracticeDisplayEditor((mSel - ROW_GB_TIMING_EDITOR) / 2);
+        } else if (mSel == ROW_SWIM_EDITOR || mSel == ROW_STAGE_DELTA_EDITOR) {
+            gCreationExtras.beginPracticeDisplayEditor(SUSAMUNE_PRACTICE_DISPLAY_COUNT +
+                (mSel == ROW_STAGE_DELTA_EDITOR ? 1 : 0));
         } else if (mSel == ROW_ROLLOUT_EDITOR) {
             gCreationExtras.beginRolloutEditor();
         } else if (mSel == ROW_DUST_EDITOR) {
@@ -4914,6 +5020,7 @@ private:
         if (row == ROW_WALLKICK_EDITOR) return "Wallkick display";
         if (row >= ROW_GB_TIMING_EDITOR && row <= ROW_BUTTSLIDE_EDITOR)
             return practiceDisplayName((row - ROW_GB_TIMING_EDITOR) / 2);
+        if (row == ROW_SWIM_EDITOR || row == ROW_STAGE_DELTA_EDITOR) return "Edit appearance";
         if (row == ROW_ROLLOUT_EDITOR) return "Rollout display";
         if (row == ROW_DUST_EDITOR) return "Dust display";
         if (row == ROW_SAVESTATE_EDITOR) return "Savestate feedback";
@@ -4960,6 +5067,9 @@ private:
         if(row>=ROW_METADATA_FIRST+2 && row<ROW_METADATA_FIRST+8)return "Choose the values to show, or adjust the shared layout.";
         if (row == ROW_SUNSHINE_TIMER_SEPARATOR)
             return "Colon or dot before fractions. Minutes stay colon; native race timers keep their format.";
+        if (row == ROW_STAGE_DELTA_VISIBLE) return "Compare cumulative shine times with the playlist PB.";
+        if (row == ROW_METADATA_PRECISION)
+            return "Choose decimal places for numeric metadata. Default uses each field's original precision.";
         if (rowSetting(row) >= 0) return "Change visibility here; edit this display on the same page. X adds it to Shined.";
         if (row == ROW_FINISH_BREAKDOWN_EDITOR) return "Choose rows, duration, position, size and colours.";
         if (row == ROW_QFT_EDITOR)
@@ -4969,7 +5079,7 @@ private:
         if (row == ROW_HEALTH_EDITOR || row == ROW_AIR_EDITOR)
             return "Recolours this meter independently; reset restores its retail colours.";
         if (row == ROW_GHOST_INPUTS)
-            return "Show recorded inputs; Both ghosts compares both tracks in Watch2.";
+            return "Show recorded controller inputs while watching.";
         if (row >= ROW_WALLKICK_EDITOR)
             return "Moves, resizes and recolours this practice overlay.";
         if (row == ROW_QFT_LEADING_ZERO)
@@ -5052,6 +5162,8 @@ private:
         case ROW_BUTTSLIDE_VISIBLE: return SETTING_BUTTSLIDE_DISPLAY;
         case ROW_ROLLOUT_VISIBLE: return SETTING_ROLLOUT_DISPLAY;
         case ROW_DUST_VISIBLE: return SETTING_DUST_DISPLAY;
+        case ROW_SWIM_VISIBLE: return SETTING_SWIM_DISPLAY;
+        case ROW_STAGE_DELTA_VISIBLE: return SETTING_STAGE_DELTA;
         case ROW_SAVESTATE_VISIBLE: return SETTING_SAVESTATE_FEEDBACK;
         case ROW_RECENT_IL_VISIBLE: return SETTING_ILING_RECENT;
         case ROW_SYSTEM_VISIBLE: return SETTING_SYSTEM_MESSAGES;
@@ -5100,7 +5212,7 @@ private:
             23,25,26,
             27,28,
             8,10,11,
-            13,20,16,19,17,18,1,15
+            13,20,16,19,17,18,1,15,29,30
         };
         return order[local];
     }
@@ -5208,7 +5320,7 @@ public:
         return grabsInput() || (JUTGamePad::mPadStatus[0].mButton &
             (JUTGamePad::A | JUTGamePad::X)) != 0;
     }
-    bool favoriteHint() const override { return !mSD && (mSel == ROW_RNG || mSel == ROW_FEEDBACK || mSel == ROW_ERRORS || mSel == ROW_FAST); }
+    bool favoriteHint() const override { return !mSD && (mSel == ROW_RNG || mSel == ROW_FEEDBACK || mSel == ROW_ERRORS); }
     void update(Menu *menu, TMarioGamePad *pad) override {
         if (gCreationExtras.editing()) {
             gCreationExtras.updateEditor(pad);
@@ -5239,7 +5351,7 @@ public:
             return;
         }
         if ((pressed & JUTGamePad::X) && favoriteHint()) {
-            const SettingId setting = mSel == ROW_FAST ? SETTING_EXPERIMENTAL_RAM_LOAD : mSel == ROW_RNG ? SETTING_SAVE_RNG_STATE : mSel == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK;
+            const SettingId setting = mSel == ROW_RNG ? SETTING_SAVE_RNG_STATE : mSel == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK;
             gSettings.toggleFavorite(setting);
             menu->toast(gSettings.favorite(setting) ? "Added to Shined" : "Removed from Shined");
             return;
@@ -5272,7 +5384,7 @@ public:
                 !gSavestateMgr->sdCatalogReady() && !SavestateManager::diskBusy())
                 gSavestateMgr->refreshSD();
         } else {
-            gSettings.cycle(mSel == ROW_FAST ? SETTING_EXPERIMENTAL_RAM_LOAD : mSel == ROW_RNG ? SETTING_SAVE_RNG_STATE : mSel == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK, 1);
+            gSettings.cycle(mSel == ROW_RNG ? SETTING_SAVE_RNG_STATE : mSel == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK, 1);
         }
     }
     void draw(Menu *menu, int x, int y, int w, int h) override {
@@ -5298,14 +5410,14 @@ public:
         const int start = listScrollStart(mSel, ROW_COUNT, listH / ROW_H);
         const int end = clampi(start + listH / ROW_H, 0, ROW_COUNT);
         for (int row = start; row < end; ++row) {
-            const bool starred = (row == ROW_RNG || row == ROW_FEEDBACK || row == ROW_ERRORS || row == ROW_FAST) &&
-                gSettings.favorite(row == ROW_FAST ? SETTING_EXPERIMENTAL_RAM_LOAD : row == ROW_RNG ? SETTING_SAVE_RNG_STATE : row == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK);
+            const bool starred = (row == ROW_RNG || row == ROW_FEEDBACK || row == ROW_ERRORS) &&
+                gSettings.favorite(row == ROW_RNG ? SETTING_SAVE_RNG_STATE : row == ROW_ERRORS ? SETTING_SAVESTATE_ERRORS : SETTING_SAVESTATE_FEEDBACK);
 #if SUSAMUNE_SAVE_PROBE
             if(row==ROW_PROBE){drawValueRow(menu,x,y+(row-start)*ROW_H,w,"Save timing probe",StateSaveProbe::label(),row==mSel,false,false);continue;}
 #endif
             drawValueRow(menu, x, y + (row - start) * ROW_H, w,
-                row == ROW_FAST ? kFastRamLoadLabel : labels[row],
-                row == ROW_FAST ? gSettings.valueLabel(SETTING_EXPERIMENTAL_RAM_LOAD) : values[row], row == mSel, starred, false);
+                labels[row],
+                values[row], row == mSel, starred, false);
         }
         drawScrollHints(menu, x, y, w, listH, start, end, ROW_COUNT);
         const int statusY = y + listH + 4;
@@ -5328,10 +5440,10 @@ public:
         char probeText[128];
         if(mSel==ROW_PROBE){StateSaveProbe::summary(probeText,sizeof(probeText));help=probeText;}
 #endif
-        drawHelpLine(menu, x, y, w, h, experimentalStateHelp(mSel == ROW_FAST, help));
+        drawHelpLine(menu, x, y, w, h, help);
     }
 private:
-    enum { ROW_SAVE, ROW_LOAD, ROW_CLEAR, ROW_RNG, ROW_FEEDBACK, ROW_ERRORS, ROW_EDITOR, ROW_SD, ROW_FAST,
+    enum { ROW_SAVE, ROW_LOAD, ROW_CLEAR, ROW_RNG, ROW_FEEDBACK, ROW_ERRORS, ROW_EDITOR, ROW_SD,
 #if SUSAMUNE_SAVE_PROBE
         ROW_PROBE,
 #endif
@@ -5351,7 +5463,7 @@ private:
 #if SUSAMUNE_SAVE_PROBE
         if(!sd && row==ROW_PROBE)return "Save timing probe";
 #endif
-        return sd ? PackedText::at(disk, row) : row == ROW_FAST ? kFastRamLoadLabel : main[row];
+        return sd ? PackedText::at(disk, row) : main[row];
     }
     u32 sdCount() const {
         if (!gSavestateMgr || !gSavestateMgr->sdCatalogReady()) return 0;
@@ -5750,6 +5862,12 @@ public:
         const SettingId setting = optionSetting(selectedOption());
         if ((rapid & TMarioGamePad::X) && setting != SETTING_COUNT)
             gSettings.toggleFavorite(setting);
+        if ((rapid & TMarioGamePad::X) &&
+            (selectedOption() == OPTION_LOAD || selectedOption() == OPTION_SAVE) &&
+            StageLoader::customPlaylistEntryCount(mCustomSlot) > 0) {
+            beginTextEditor(EDIT_PLAYLIST_NAME);
+            return;
+        }
         if (!(rapid & TMarioGamePad::A)) return;
 
         if (isOption()) {
@@ -5803,7 +5921,8 @@ public:
         if (mEditor != EDIT_NONE) {
             drawCreationKeyboard(
                 menu,
-                "Set streak target time", mText[0] ? mText : "(blank = any finish)",
+                mEditor == EDIT_PLAYLIST_NAME ? "Rename playlist" : "Set streak target time",
+                mText[0] ? mText : mEditor == EDIT_PLAYLIST_NAME ? "" : "(blank = any finish)",
                 mTextPage, mTextUpper, mTextCursor);
             return;
         }
@@ -5858,8 +5977,9 @@ public:
                 if (!StageLoader::customPlaylistsAvailable()) {
                     strcpy(custom, "Unavailable");
                 } else if (saved > 0) {
-                    snprintf(custom, sizeof(custom), "Custom %u (%d)",
-                             (unsigned)mCustomSlot + 1, saved);
+                    StageLoader::customPlaylistName(mCustomSlot, custom, sizeof(custom));
+                    const u32 used = strlen(custom);
+                    snprintf(custom + used, sizeof(custom) - used, " (%d)", saved);
                 } else {
                     snprintf(custom, sizeof(custom), "Custom %u (empty)",
                              (unsigned)mCustomSlot + 1);
@@ -5943,7 +6063,7 @@ public:
         const bool displayOption = optionSetting(selected) != SETTING_COUNT;
         const char *hint = customOption
             ? SUSAMUNE_GLYPH_A " Select   " SUSAMUNE_GLYPH_C
-              " L" SUSAMUNE_GLYPH_SLASH "R Slot"
+              " L" SUSAMUNE_GLYPH_SLASH "R Slot   " SUSAMUNE_GLYPH_X " Rename"
             : builtinOption
             ? SUSAMUNE_GLYPH_A " Load   " SUSAMUNE_GLYPH_C
               " L" SUSAMUNE_GLYPH_SLASH "R Preset"
@@ -5973,6 +6093,7 @@ private:
         OPTION_BUILTIN,
         OPTION_LOAD,
         OPTION_SAVE,
+        OPTION_STAGE_DELTA,
         OPTION_AUTO_RESET,
         OPTION_FAILURE, OPTION_FAILURE_STYLE, OPTION_FAILURE_DURATION,
         OPTION_COUNT_MAX,
@@ -5982,9 +6103,11 @@ private:
         EDIT_NONE,
         EDIT_FINISHES,
         EDIT_TARGET,
+        EDIT_PLAYLIST_NAME,
     };
 
     static SettingId optionSetting(Option option) {
+        if (option == OPTION_STAGE_DELTA) return SETTING_STAGE_DELTA;
         if (option == OPTION_DISPLAY) return SETTING_STAGE_SESSION_DISPLAY;
         if (option == OPTION_AUTO_RESET) return SETTING_STREAK_AUTO_RESET;
         return option == OPTION_FAILURE ? SETTING_STREAK_FAILURE_BANNER :
@@ -6121,10 +6244,9 @@ private:
         } else if (option == OPTION_SAVE) {
             if (StageLoader::customPlaylistSavePending()) {
                 menu->toast("Playlist save already pending");
-            } else if (!StageLoader::queueCount()) {
-                menu->toast("Playlist is empty");
             } else if (StageLoader::saveCustomPlaylist(mCustomSlot)) {
-                menu->toast("Playlist save queued");
+                menu->toast(StageLoader::customPlaylistSavePending()
+                                ? "Playlist save queued" : "Playlist saved");
             } else {
                 menu->toast("Playlist storage unavailable");
             }
@@ -6188,12 +6310,13 @@ private:
             return;
         }
         mText[0] = '\0';
-        if (mTargetQf >= 0) {
+        if (editor == EDIT_PLAYLIST_NAME)
+            StageLoader::customPlaylistName(mCustomSlot, mText, sizeof(mText));
+        else if (mTargetQf >= 0)
             ILing::formatTime(mTargetQf, mText, sizeof(mText));
-        }
         mTextLength = (u8)strlen(mText);
         mTextCursor = 0;
-        mTextPage = 0x81;
+        mTextPage = editor == EDIT_PLAYLIST_NAME ? 0 : 0x81;
         mTextUpper = false;
         mTextInput.begin(keyboardMask());
         mEditor = editor;
@@ -6215,9 +6338,15 @@ private:
                 mEditor = EDIT_NONE;
                 return;
             }
+            if (mEditor == EDIT_PLAYLIST_NAME) {
+                const bool queued = StageLoader::renameCustomPlaylist(mCustomSlot, mText);
+                menu->toast(queued ? "Playlist save queued" : "Playlist storage unavailable");
+                if (queued) mEditor = EDIT_NONE;
+                return;
+            }
             s32 parsed;
             if (!parseTarget(mText, &parsed)) {
-                menu->toast("Use M:SS.mmm, or leave blank");
+                menu->toast("Use M:SS.mmm or blank (max 99:59.994)");
                 return;
             }
             mTargetQf = parsed;
@@ -6310,12 +6439,8 @@ private:
         if (minutes > 999 || (!hasColon && seconds > 59999)) return false;
 
         const u32 millis = (minutes * 60 + seconds) * 1000 + fraction;
-        // Divide first so the exact display-to-QF conversion fits in u32.
-        const u32 qf = (millis / 1001) * 120 +
-                       ((millis % 1001 + 1) * 120 - 1) / 1001;
-        // ILing::formatTime currently multiplies qf by 1001 in signed s32.
-        if (qf > 0x7FFFFFFFu / 1001u) return false;
-        *out = (s32)qf;
+        if (millis > SUSAMUNE_ILING_PB_MAX_QF * 1001u / 120u) return false;
+        *out = (s32)(((millis + 1) * 120 - 1) / 1001);
         return true;
     }
 
@@ -6681,6 +6806,12 @@ public:
             gSettings.cycle(cameraSetting(mSel), 1);
             return;
         }
+        if (mSel == 9) {
+            if (Noclip::enter()) menu->hide();
+            return;
+        }
+        const bool replayCamera = mSel == 0 &&
+            (GhostWorldRuntime::active() || GhostComparisonNative::displaying());
         bool close = false;
         switch (mSel) {
         case 0: close = ReplayCamera::toggle(); break;
@@ -6688,8 +6819,12 @@ public:
         case 7: PracticeSession::cameraPathAction(9); PracticeSession::recenterCamera(); break;
         case 8: mPath = true; mSel = 0; focus(); return;
         }
-        if (close) menu->hide();
-        menu->toast(PracticeSession::status());
+        if (close) {
+            // Watch skipped the world draw while this page owned the pad.
+            if (replayCamera) menu->hideReplayCameraAfterDraw();
+            else menu->hide();
+        }
+        if (!replayCamera) menu->toast(PracticeSession::status());
     }
     void draw(Menu *menu, int x, int y, int w, int h) override {
         const char *cameraValues[] = {(PracticeSession::freeCamera() || ReplayCamera::active()) ? "On" : "Off", "",
@@ -6707,15 +6842,16 @@ public:
         menu->drawMenuText(mPath ? "CAMERA PATH" : status, x + 4, y, 14, 14, cValue());
         const int listY = y + ROW_H;
         const int listH = h - HELP_H - 2 * ROW_H;
-        const int start = listScrollStart(mSel, rowCount(), listH / ROW_H);
-        const int end = clampi(start + listH / ROW_H, 0, rowCount());
+        const int count = mPath ? 9 : rowCount();
+        const int start = listScrollStart(mSel, count, listH / ROW_H);
+        const int end = clampi(start + listH / ROW_H, 0, count);
         for (int i = start; i < end; ++i) {
             char pathValue[24];
             if (mPath) PracticeSession::cameraPathValue(i, pathValue, sizeof(pathValue));
-            drawValueRow(menu, x, listY + (i - start) * ROW_H, w, mPath ? pathRowName(i) : rowName(i), mPath ? pathValue : values[i], i == mSel,
+            drawValueRow(menu, x, listY + (i - start) * ROW_H, w, mPath ? pathRowName(i) : rowName(i), mPath ? pathValue : i == 9 ? "Start" : values[i], i == mSel,
                 !mPath && i >= 2 && i <= 6 && gSettings.favorite(cameraSetting(i)), true);
         }
-        drawScrollHints(menu, x, listY, w, listH, start, end, rowCount());
+        drawScrollHints(menu, x, listY, w, listH, start, end, count);
         const BindId bind = selectedBind();
         if (bind != BIND_COUNT) {
             char combo[kBindTextMax], line[kBindTextMax + 48];
@@ -6724,7 +6860,9 @@ public:
             menu->drawMenuText(line, x + 4, listY + listH, 13, 13, cValue());
         }
         drawHelpLine(menu, x, y, w, h, gBinds.recording() ?
-            "Hold your new buttons, then release to save. C-stick cancels." : mPath ? pathHelp(mSel) : mSel == 8 ? "Save camera views and play a timed path between them." : help());
+            "Hold your new buttons, then release to save. C-stick cancels." : mPath ? pathHelp(mSel) :
+            mSel == 8 ? "Save camera views and play a timed path between them." :
+            mSel == 9 ? "Move Mario while paused. L/R changes height, X boosts. A resumes, B cancels." : help());
     }
 private:
     static const char *pathRowName(int row) {
@@ -6732,6 +6870,7 @@ private:
         return PackedText::at(labels, row);
     }
     static const char *rowName(int row) {
+        if (row == 9) return "Noclip";
         if (row == 8) return "Camera path";
         if (row == 1) return PracticeSession::pausePending() ? "Cancel armed pause" :
             (PracticeSession::manualPaused() || (PracticeSession::freeCamera() && PracticeSession::nativePaused())) ? "Resume gameplay" : "Pause gameplay";
@@ -6744,9 +6883,9 @@ private:
             SETTING_FREE_CAMERA_HIDE_HUD, SETTING_FREE_CAMERA_SMOOTHING};
         return ids[row - 2];
     }
-    int rowCount() const { return 9; }
+    int rowCount() const { return 10; }
     BindId selectedBind() const {
-        if (mPath || mSel == 8) return BIND_COUNT;
+        if (mPath || mSel >= 8) return BIND_COUNT;
         static const BindId camera[] = {BIND_FREE_CAMERA, BIND_PRACTICE_PAUSE, BIND_COUNT,
             BIND_COUNT, BIND_COUNT, BIND_COUNT, BIND_COUNT, BIND_COUNT};
         return camera[mSel];
@@ -6785,7 +6924,7 @@ static_assert(sizeof(PracticeControlsTab) <= 64, "practice menu storage");
 #include "tas_menu.inc"
 #pragma clang section text=".foxtrot.text" rodata=".foxtrot.rodata" data=".foxtrot.data" bss=".foxtrot.bss"
 
-#if MOONSHINE_GHOST_TRACE
+#if MOONSHINE_GHOST_TRACE && MOONSHINE_GHOST_TRACE_CONTROL
 class ReplayTestTab final : public MenuTab {
 public:
     ReplayTestTab():mSel(0){}
@@ -6862,12 +7001,12 @@ private:
             {"TAS PRACTICE", "The timer stops while frame advance is paused.",
              "Each Step advances the game and timer together.", "Move the stick yourself for each frame of a spin.",
              "Release and press A again for a fresh jump.", "Assisted ghosts are marked TAS; pauses are cut.",
-             "TAS ghosts cannot earn ordinary PB credit.", "Ghosts: Ghost inputs: Both ghosts for Watch2."},
+             "TAS ghosts cannot earn ordinary PB credit.", "Use Pause and Step during Watch."},
             {"DISPLAYS AND STYLES", "Display: Displays and styles, then choose a group.",
              "Timers includes the full Sunshine timer editor.", "Native HUD colours includes health and air.",
              "Metadata: field gap, row gap, columns, width.", "Practice feedback: wallkick, rollout and dust.",
              "Hold Y while adjusting HSL for steps of 1.", "A: keep. B: discard. Z: reset selected option."},
-            {"FRAME BY FRAME", "Moonshine V2.3.3 Frame By Frame", "Find Timer and splits in Runs or Display.",
+            {"FRAME BY FRAME", "Moonshine 3.0.0 Timewarp", "Find Timer and splits in Runs or Display.",
              "Split comparison: Off, PB, SOB or Ghost.", "Report any missing or incorrect checkpoints.",
              "Full English and Japanese guides are in the ZIP.", "Keep crash reports when reporting a problem.", "Settings and records survive updates."},
         };
@@ -7006,10 +7145,6 @@ void drawAchievementBanner(Menu *menu) {
 // does not run).
 namespace {
 struct __attribute__((aligned(8))) MenuRuntime {
-#if ENABLE_DEBUG_WARPS
-    u8 presets[sizeof(WarpPresetsTab)] __attribute__((aligned(8)));
-    u8 stages[sizeof(WarpStagesTab)] __attribute__((aligned(8)));
-#endif
     u8 pbSafety[sizeof(PBSafetyTab)] __attribute__((aligned(8)));
     u8 starred[sizeof(CategorySettingsTab)] __attribute__((aligned(8)));
     u8 qol[sizeof(CategorySettingsTab)] __attribute__((aligned(8)));
@@ -7040,7 +7175,7 @@ struct __attribute__((aligned(8))) MenuRuntime {
 #endif
     u8 soundDisplay[16] __attribute__((aligned(8)));
     MenuSearch::State search;
-#if MOONSHINE_GHOST_TRACE
+#if MOONSHINE_GHOST_TRACE && MOONSHINE_GHOST_TRACE_CONTROL
     u8 replayTest[sizeof(ReplayTestTab)] __attribute__((aligned(8)));
 #endif
 };
@@ -7051,8 +7186,20 @@ static_assert(sizeof(MenuRuntime) <= SUSAMUNE_FOXTROT_MENU_RUNTIME_SIZE,
               "menu state exceeds its MEM2 runtime window");
 
 #if ENABLE_DEBUG_WARPS
-#define sPresetsBuf sMenuRuntime.presets
-#define sStagesBuf sMenuRuntime.stages
+// Keep debug tabs inside the former menu reservation.
+struct DebugWarpTabs {
+    alignas(8) u8 presets[sizeof(WarpPresetsTab)];
+    alignas(8) u8 stages[sizeof(WarpStagesTab)];
+};
+static_assert(sizeof(DebugWarpTabs) <= SUSAMUNE_HUD_PREVIEW_MENU_OFFSET, "debug warp tabs overlap HUD preview geometry");
+#if IS_EMULATOR
+constexpr u32 kDebugWarpTabs = SUSAMUNE_DOLPHIN_MENU_PPC_BASE;
+#else
+constexpr u32 kDebugWarpTabs = SUSAMUNE_CONSOLE_MENU_PPC_BASE;
+#endif
+DebugWarpTabs &sDebugWarpTabs = *reinterpret_cast<DebugWarpTabs *>(kDebugWarpTabs);
+#define sPresetsBuf sDebugWarpTabs.presets
+#define sStagesBuf sDebugWarpTabs.stages
 #endif
 #define sPbSafetyBuf sMenuRuntime.pbSafety
 #define sStarredBuf sMenuRuntime.starred
@@ -7089,6 +7236,7 @@ Menu::Menu() : mText(gpSystemFont->mFont, " ") {
     mToastFrames = 0;
     mSaveWatch   = false;
     mCRepeatFrames = 0;
+    mSaveDeferred = false;
 
     // Cache font metrics. J2DTextBox::draw(x, y) places the text *baseline* at
     // y (glyphs render upward from it: top = y - ascent*size/height). drawText
@@ -7163,8 +7311,8 @@ Menu::Menu() : mText(gpSystemFont->mFont, " ") {
         "Practice", practiceChildren, 6);
     mTabs[mNumTabs++] = new (sILsHubBuf) NestedMenuTab(
         "Runs", runChildren, 5);
-    mTabs[mNumTabs++] = records;
     mTabs[mNumTabs++] = ghosts;
+    mTabs[mNumTabs++] = records;
     mTabs[mNumTabs++] = new (sMenuRuntime.displayHub) NestedMenuTab(
         "Display", displayChildren, 5);
     mTabs[mNumTabs++] = new (sMenuRuntime.systemHub) NestedMenuTab(
@@ -7175,7 +7323,9 @@ void Menu::openTasProject() {
     auto *tab = reinterpret_cast<TasProjectTab *>(sMenuRuntime.tasProject);
     tab->showCheckpointPrompt();
     reinterpret_cast<NestedMenuTab *>(sSettingsHubBuf)->openChild(tab);
-    mCurTab = 1; mTabFirst = mCRepeatFrames = 0; mShown = true;
+    mCurTab = 1 + (ENABLE_DEBUG_WARPS ? 2 : 0);
+    mTabFirst = mCRepeatFrames = 0;
+    mShown = true;
 }
 
 bool Menu::openGhostPBSave(u32 token) {
@@ -7275,7 +7425,8 @@ void Menu::drawTextBaseline(const char *s, int x, int y, int sizeX, int sizeY,
                             Color color) {
 
 #if defined(SUSAMUNE_VERSION_JP)
-    s = JapaneseUi::text(s);
+    JapaneseUi::TextBuffer translation;
+    s = JapaneseUi::text(s, translation);
     if (JapaneseUi::draw(s, x, y - mFontAscent * sizeY / mFontHeight,
                          sizeX, sizeY, color, mOrtho)) return;
 #endif
@@ -7371,7 +7522,8 @@ u32 Menu::navigationInput(TMarioGamePad *pad) {
 
 void Menu::toast(const char *msg) {
     if (!gSettings.getBool(SETTING_SYSTEM_MESSAGES)) { mToastFrames = 0; return; }
-    strncpy(mToastBuf, msg, sizeof(mToastBuf));
+    strncpy(mToastBuf, msg, sizeof(mToastBuf) - 1);
+    mToastBuf[sizeof(mToastBuf) - 1] = '\0';
     mToastFrames = kToastFrames;
 }
 
@@ -7383,6 +7535,11 @@ void Menu::drawToast() {
 }
 
 void Menu::requestSettingsSave() {
+    if (GhostWorldRuntime::temporarySettings()) {
+        mSaveDeferred = true;
+        return;
+    }
+    mSaveDeferred = false;
     // The console kernel reads this mailbox asynchronously. Keep its staged
     // payload immutable; dirty edits are queued after the current ack.
     if (gSettings.saveState() == SETTINGS_SAVE_PENDING) {
@@ -7469,7 +7626,8 @@ __attribute__((noinline)) static void drawHelpLine(
     menu->fillMenuBox(x + 4, top, w - 8, 1, cRowDim());
     char first[256], second[256];
 #if defined(SUSAMUNE_VERSION_JP)
-    const char *translated = JapaneseUi::text(text);
+    JapaneseUi::TextBuffer translation;
+    const char *translated = JapaneseUi::text(text, translation);
     if (JapaneseUi::width(translated, 14) >= 0) {
         const char *tail = JapaneseUi::fitLine(translated, first, sizeof(first), w - 12, 14);
         const char *end = JapaneseUi::fitLine(tail, second, sizeof(second), w - 12, 14);
@@ -7497,6 +7655,10 @@ __attribute__((noinline)) static void drawHelpLine(
 }
 
 void Menu::factoryReset() {
+    if (GhostWorldRuntime::temporarySettings()) {
+        toast("Stop watching");
+        return;
+    }
     if (gSettings.saveState() == SETTINGS_SAVE_PENDING) {
         mSaveWatch = true;
         toast("Wait for settings save");
@@ -7511,9 +7673,8 @@ void Menu::scheduleSettingsSave() { requestSettingsSave(); }
 
 void Menu::hide() {
     mShown = false;
-    if (gSettings.dirty() || gBinds.dirty() || gInputDisplay.dirty() ||
-        gMetadataDisplay.dirty() || gQftDisplay.dirty() ||
-        gCreationExtras.dirty() || MarioColors::dirty() || FluddColors::dirty() || FinishBreakdown::dirty()) {
+    mHideAfterDraw = false;
+    if (gSettings.hasPendingChanges()) {
         requestSettingsSave();
     }
 }
@@ -7522,6 +7683,7 @@ void Menu::pollSettingsSave() {
     // Polling can restage an acknowledged save or retry. Keep editor previews
     // out of that snapshot until Keep or Cancel releases input.
     if (mShown && mTabs[mCurTab]->grabsInput()) return;
+    if (mSaveDeferred && !GhostWorldRuntime::temporarySettings()) requestSettingsSave();
 
     SettingsSaveState st = gSettings.pollSave();
     if (!mSaveWatch) {
@@ -7540,9 +7702,7 @@ void Menu::pollSettingsSave() {
         // A guarded IL start can be cancelled while its first settings write
         // is in flight. Persist the restored value instead of acknowledging a
         // stale snapshot and leaving the dirty correction only in RAM.
-        if (gSettings.dirty() || gBinds.dirty() ||
-            gInputDisplay.dirty() || gMetadataDisplay.dirty() ||
-            gQftDisplay.dirty() || gCreationExtras.dirty() || MarioColors::dirty() || FluddColors::dirty() || FinishBreakdown::dirty()) {
+        if (gSettings.hasPendingChanges()) {
             requestSettingsSave();
         } else {
             toast("Settings saved");
@@ -7573,7 +7733,7 @@ bool Menu::suppressesBinds() const {
     if (!mShown) return false;
     if (searchActive()) return true;
     const u16 held = JUTGamePad::mPadStatus[0].mButton;
-    if (searchAvailable() && (held & JUTGamePad::Y)) return true;
+    if (searchAvailable() && (held & gBinds.get(BIND_MENU_SEARCH))) return true;
     return (held & (JUTGamePad::L | JUTGamePad::R)) != 0 ||
            mTabs[mCurTab]->suppressesBinds();
 }
@@ -7616,9 +7776,7 @@ void Menu::update(TMarioGamePad *pad) {
         if (mShown) mTabs[mCurTab]->focus();
         // Closing with edits pending writes them back to the SD card. Gated on
         // dirty() so merely opening and closing the menu never touches storage.
-        if (!mShown && (gSettings.dirty() || gBinds.dirty() ||
-                        gInputDisplay.dirty() || gMetadataDisplay.dirty() ||
-                        gQftDisplay.dirty() || gCreationExtras.dirty() || MarioColors::dirty() || FluddColors::dirty() || FinishBreakdown::dirty())) {
+        if (!mShown && (gSettings.hasPendingChanges())) {
             requestSettingsSave();
         }
         return;
@@ -7678,9 +7836,10 @@ Menu *gMenu = nullptr;
 #endif
 void menuInit() {
     gMenu = new (sMenuBuf) Menu();
+    gMenu->mHideAfterDraw = false;
     // Not in the constructor: its frozen input precedes timer-facing helpers.
     sMenuRuntime.search = {};
-#if MOONSHINE_GHOST_TRACE
+#if MOONSHINE_GHOST_TRACE && MOONSHINE_GHOST_TRACE_CONTROL
     reinterpret_cast<NestedMenuTab*>(sMenuRuntime.systemHub)->appendChild(new (sMenuRuntime.replayTest) ReplayTestTab());
 #endif
 #if TIMEWARP_LIVE_RACING
@@ -7696,6 +7855,16 @@ void menuInit() {
 #include "menu_sounds.inc"
 #include "menu_search.inc"
 #include "menu_theme.inc"
+
+void Menu::drawMovieToast() {
+    J2DOrthoGraph ortho(0, 0, 640, 480);
+    ortho.setup2D();
+    J2DOrthoGraph *previous = mOrtho;
+    mOrtho = &ortho;
+    drawToast();
+    mOrtho = previous;
+    --mToastFrames;
+}
 
 void Menu::drawReplayMarker(J2DOrthoGraph *ortho,bool sourceTas) {
     J2DOrthoGraph *previous=mOrtho;mOrtho=ortho;

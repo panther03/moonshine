@@ -112,7 +112,8 @@ static inline int SusamuneModHeaderValid(const struct SusamuneModHeader *h,
         unsigned int code = SusamuneModQuickWord(p + 16);
         unsigned int count = SusamuneModQuickWord(p + 20);
         unsigned int memory = SusamuneModQuickWord(p + 28);
-        unsigned int ceiling = SUSAMUNE_MOD_STAGED_FILE_MAX_SIZE;
+        // Environment flags are in the next cache line. Full validation checks its ceiling.
+        unsigned int ceiling = SUSAMUNE_MOD_COMPACT_STAGED_FILE_MAX_SIZE;
         if (!SUSAMUNE_MOD_BASE_FOR_GAME_ID(gameId) ||
             SusamuneModQuickWord(p + 8) != gameId ||
             SusamuneModQuickWord(p + 12) != SUSAMUNE_MOD_BASE_FOR_GAME_ID(gameId) ||
@@ -258,7 +259,7 @@ static inline unsigned int SusamuneModColdSize(const struct SusamuneModHeader *h
 static inline unsigned int SusamuneModMenuCodeAddress(const struct SusamuneModHeader *h)
 {
     const unsigned char *p=(const unsigned char*)h;
-    return SusamuneModFileVersion(h)==SUSAMUNE_MOD_VERSION_V4 && SusamuneModQuickWord(p+32)==4u
+    return SusamuneModFileVersion(h)==SUSAMUNE_MOD_VERSION_V4 && SusamuneModQuickWord(p+32)>=4u
         ? SusamuneModQuickWord(p+SUSAMUNE_MOD_V4_HEADER+3u*SUSAMUNE_MOD_V4_DESCRIPTOR) : 0;
 }
 
@@ -266,9 +267,18 @@ static inline unsigned int SusamuneModMenuCodeSize(const struct SusamuneModHeade
 {
     const unsigned char *p = (const unsigned char *)h;
     if (SusamuneModFileVersion(h) != SUSAMUNE_MOD_VERSION_V4 ||
-        SusamuneModQuickWord(p + 32) != 4u) return 0;
+        SusamuneModQuickWord(p + 32) < 4u) return 0;
     return SusamuneModQuickWord(p + SUSAMUNE_MOD_V4_HEADER +
         3u * SUSAMUNE_MOD_V4_DESCRIPTOR + 8u);
+}
+
+static inline unsigned int SusamuneModLowerMenuCodeSize(const struct SusamuneModHeader *h)
+{
+    const unsigned char *p = (const unsigned char *)h;
+    return SusamuneModFileVersion(h) == SUSAMUNE_MOD_VERSION_V4 &&
+        SusamuneModQuickWord(p + 32) == 5u
+        ? SusamuneModQuickWord(p + SUSAMUNE_MOD_V4_HEADER + 4u*SUSAMUNE_MOD_V4_DESCRIPTOR + 8u)
+        : 0;
 }
 
 // The file name for a given disc id, spelled the same way by the build

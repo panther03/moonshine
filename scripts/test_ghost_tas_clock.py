@@ -68,7 +68,9 @@ struct Track {
 SusamuneGhostInputSample inputs[4096];
 SusamuneGhostClock sRecordClock;
 bool sFrameFrozen, sFrameAssisted, sRecording;
-u32 sAttemptSerial;
+u32 sAttemptSerial, sRecordToken;
+bool sStreamPastPoseLimit;
+namespace GhostRecording { void split(u32, const SusamuneGhostSplitSample&) {} }
 enum { OBSERVER_OFF, OBSERVER_PREPARING_ONE, OBSERVER_PREPARING_TWO,
  OBSERVER_WARPING_ONE, OBSERVER_WARPING_TWO, OBSERVER_ACTIVE_ONE, OBSERVER_ACTIVE_TWO };
 int sObserverPhase;
@@ -77,6 +79,7 @@ bool sObserverClockReady,sObserverScrubClock,sObserverPaused;
 s32 sObserverRawQf;struct Director {int unk5C;};Director*gpMarDirector;
 bool observerRunning() { return sObserverPhase==5 || sObserverPhase==6; }
 bool observerStatsSuppressed() { return observerRunning(); }
+namespace ReplaySession { bool blocksResults(){return observerRunning();} }
 '''
         body = "\n".join(function(source, signature) for signature in (
             "SusamuneGhostInputSample &inputAt(", "u32 inputQf(", "s32 recordQf(", "void frameControl(", "void captureInput(",

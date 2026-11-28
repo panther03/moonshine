@@ -17,12 +17,19 @@ static u32 Phase, Ack, Request[8], ScanSlot, Copy, BestCopy, BestGeneration;
 static u32 ExpectedChecksum, ExpectedGeneration, ScanError;
 static FIL File;
 static struct MoonshineLayoutFile Buffer;
-static char Directory[64], Path[88];
+static char Directory[sizeof("1:" MOONSHINE_DATA_ROOT MOONSHINE_LAYOUT_DIRECTORY)];
+static char Path[sizeof(Directory) + sizeof("/layout_pal_5_a.bin") - 1];
 static char BestName[MOONSHINE_LAYOUT_NAME_SIZE];
 static const char *Region;
 
 typedef char layout_path_fits[
     sizeof("1:/Moonshine data/layouts/layout_pal_5_a.bin") <= sizeof(Path) ? 1 : -1];
+
+static bool StoredLayoutSize(FSIZE_t size)
+{
+    return size == MOONSHINE_LAYOUT_V1_FILE_SIZE || size == MOONSHINE_LAYOUT_V2_FILE_SIZE ||
+           size == sizeof(Buffer);
+}
 
 static void MakePath(u32 slot, u32 copy)
 {
@@ -128,7 +135,7 @@ void MoonshineLayoutService(void)
         else { Opened = true; Phase = SCAN_READ; }
         return;
     case SCAN_READ:
-        if (f_size(&File) != sizeof(Buffer) && f_size(&File) != MOONSHINE_LAYOUT_V1_FILE_SIZE) InvalidCopy = true;
+        if (!StoredLayoutSize(f_size(&File))) InvalidCopy = true;
         else {
             result = f_read(&File, &Buffer, f_size(&File), &done);
             if (result != FR_OK || done != f_size(&File)) ScanError = result ? result : FR_DISK_ERR;
@@ -206,7 +213,7 @@ void MoonshineLayoutService(void)
         return;
     case LOAD_READ:
     case VERIFY_READ:
-        if (f_size(&File) != sizeof(Buffer) && f_size(&File) != MOONSHINE_LAYOUT_V1_FILE_SIZE) { Finish(MOONSHINE_LAYOUT_ERROR_INVALID); return; }
+        if (!StoredLayoutSize(f_size(&File))) { Finish(MOONSHINE_LAYOUT_ERROR_INVALID); return; }
         result = f_read(&File, &Buffer, f_size(&File), &done);
         if (result != FR_OK || done != f_size(&File)) { Finish(result ? result : FR_DISK_ERR); return; }
         status = Buffer.bytes == done && MoonshineLayoutValid(&Buffer) ? 0u : MOONSHINE_LAYOUT_ERROR_INVALID;

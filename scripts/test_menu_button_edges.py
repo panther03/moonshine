@@ -30,24 +30,39 @@ struct MenuSoundsDisplayTab:MenuTab{u16 mPreviousButtons;MenuSoundsDisplayTab(Ne
 struct{char soundDisplay[32],displayHub[32];}sMenuRuntime;
 static MenuButtonEdges sMenuButtons;
 enum{BIND_MENU_SEARCH,SETTING_MENU_SOUNDS};
-static bool chord,available;
-struct{bool recording(){return false;}unsigned get(int){return 64|2048;}bool wasPressedRaw(int){return chord;}}gBinds;
-struct{bool getBool(int){return false;}}gSettings;
-namespace MenuSounds{struct Transition{bool a,b,c,d,e,f;u16 g;};int choose(Transition){return 0;}void play(int){}}
-static unsigned actions,searches,changes,lastAction;
+static bool chord,available,recording,sounds,toggleSounds;
+struct{bool recording(){return ::recording;}unsigned get(int){return 64|2048;}bool wasPressedRaw(int){return chord;}}gBinds;
+struct{bool getBool(int){return sounds;}}gSettings;
+static unsigned actions,searches,changes,lastAction,soundChecks,changedSounds;
+namespace MenuSounds{
+struct Transition{bool a,b,changed,d,e,f;u16 g;};
+int choose(Transition t){return t.changed;}
+void play(int cue){changedSounds+=cue;}
+}
 struct Menu {
  bool mShown=true;int mNumTabs=1,mCurTab=0;MenuTab*mTabs[1]={&tab};
  bool searchActive(){return false;}bool searchAvailable(){return available;}
- u32 soundState(){return mCurTab;}void switchTab(int d){mCurTab+=d;++changes;}
+ u32 soundState(){++soundChecks;return mCurTab|sounds*256u;}
+ void switchTab(int d){mCurTab+=d;++changes;}
  void openSearch(){++searches;}
  bool searchShortcut(TMarioGamePad*);void updateWithSounds(TMarioGamePad*);
- void update(TMarioGamePad*p){if(searchShortcut(p))return;lastAction=p->mButtons.mRapidInput;if(lastAction&512)++actions;}
+ void update(TMarioGamePad*p){
+  if(searchShortcut(p))return;
+  lastAction=p->mButtons.mRapidInput;
+  if(lastAction&512)++actions;
+  if(lastAction&256&&toggleSounds)sounds=!sounds;
+ }
 };
 ''' + function((ROOT / 'src/menu_sounds.inc').read_text(), 'void Menu::updateWithSounds(') + '\n' + function(
             (ROOT / 'src/menu_search.inc').read_text(), 'bool Menu::searchShortcut(') + r'''
 static Menu menu;
 #define API extern "C" __declspec(dllexport)
-API void reset(){sMenuButtons={};menu.mCurTab=0;actions=searches=changes=lastAction=0;}
+API void reset(){
+ sMenuButtons={};menu.mCurTab=0;actions=searches=changes=lastAction=0;
+ sounds=toggleSounds=recording=false;soundChecks=changedSounds=0;
+}
+API void audio(unsigned enabled,unsigned editing,unsigned toggle){sounds=enabled;recording=editing;toggleSounds=toggle;}
+API unsigned audioValue(unsigned i){return i?soundChecks:changedSounds;}
 API unsigned frame(unsigned held,unsigned repeat,unsigned release,unsigned canSearch,unsigned open){
  JUTGamePad::mPadStatus[0].mButton=held;available=canSearch;chord=open;
  TMarioGamePad p={};p.mButtons.mRapidInput=repeat;p.mButtons.mFrameInput=repeat;p.mButtons._8=release;
@@ -108,6 +123,34 @@ API unsigned value(unsigned i){return i==0?actions:i==1?changes:i==2?searches:la
         self.assertEqual(self.lib.value(0), 0)
         self.frame(512, 512)
         self.assertEqual(self.lib.value(0), 0)
+
+
+    def test_menu_audio_skips_snapshots_until_an_audible_action(self):
+        self.frame(512)
+        self.frame(0)
+        self.assertEqual(self.lib.audioValue(1), 0)
+
+        self.lib.audio(1, 0, 0)
+        self.frame(0)
+        self.assertEqual(self.lib.audioValue(1), 0)
+        self.frame(65536, 65536)
+        self.assertEqual(self.lib.audioValue(1), 0)
+        self.frame(0)
+        self.frame(32, 32)
+        self.assertEqual((self.lib.audioValue(1), self.lib.audioValue(0)), (2, 1))
+
+        self.lib.audio(1, 1, 0)
+        self.frame(0)
+        self.frame(512)
+        self.assertEqual((self.lib.audioValue(1), self.lib.audioValue(0)), (2, 1))
+
+        self.lib.audio(0, 0, 1)
+        self.frame(0)
+        self.frame(256)
+        self.assertEqual((self.lib.audioValue(1), self.lib.audioValue(0)), (2, 2))
+        self.frame(0)
+        self.frame(256)
+        self.assertEqual((self.lib.audioValue(1), self.lib.audioValue(0)), (3, 2))
 
 
 if __name__ == '__main__': unittest.main()

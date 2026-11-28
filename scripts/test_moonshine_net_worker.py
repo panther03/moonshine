@@ -127,6 +127,16 @@ API int send(unsigned epoch,const u8*endpoint,const void*p,unsigned n,unsigned p
  struct MoonshineNetEndpoint e;memcpy(&e,endpoint,sizeof(e));
  return pose?MoonshineNetPublishPose(epoch,&e,p,n):MoonshineNetSendTo(epoch,&e,p,n);}
 API int receive(unsigned epoch,void*p){return MoonshineNetReceive(epoch,p);}
+API unsigned movementPacket(u8 *packet,unsigned capacity,unsigned sequence){
+ MSRHeader header={0};MSRPose pose={0};
+ header.sequence=sequence;header.sessionHigh=1;header.sessionLow=2;
+ header.payloadBytes=MSR_POSE_BASE_BYTES;header.kind=MSR_POSE;
+ header.timing=MSR_TIMING_60HZ;header.participant=1;
+ if(capacity<MSR_HEADER_BYTES+MSR_POSE_BYTES||
+    !MSREncodeHeader(packet,capacity,&header)||
+    !MSREncodePose(packet+MSR_HEADER_BYTES,capacity-MSR_HEADER_BYTES,&pose))return 0;
+ return MSR_HEADER_BYTES+header.payloadBytes;
+}
 '''
 
 
@@ -158,6 +168,8 @@ class MoonshineNetWorkerTests(unittest.TestCase):
         cls.lib.finishLane.argtypes = [C.c_uint, C.c_int, C.c_char_p, C.c_uint, C.c_char_p]
         cls.lib.send.argtypes = [C.c_uint, C.c_char_p, C.c_char_p, C.c_uint, C.c_uint]
         cls.lib.receive.argtypes = [C.c_uint, C.c_void_p]
+        cls.lib.movementPacket.argtypes = [C.c_void_p, C.c_uint, C.c_uint]
+        cls.lib.movementPacket.restype = C.c_uint
 
     def setUp(self):
         self.lib.reset()
@@ -206,11 +218,11 @@ class MoonshineNetWorkerTests(unittest.TestCase):
     def send(self, data, *, pose=0, epoch=17):
         return self.lib.send(epoch, self.endpoint(), data, len(data), pose)
 
-    @staticmethod
-    def movement(sequence):
-        import struct
-        return struct.pack('>IHBBHHIIII4B', 0x4d535231, 7, 3, 0, 48, 0,
-                           sequence, 1, 2, 0, 0, 1, 1, 0) + bytes(48)
+    def movement(self, sequence):
+        buffer = C.create_string_buffer(256)
+        size = self.lib.movementPacket(buffer, len(buffer), sequence)
+        self.assertGreater(size, 0)
+        return buffer.raw[:size]
 
     def test_stalled_consumer_gets_latest_of_each_peer_and_preserves_controls(self):
         self.ready()

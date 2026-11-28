@@ -1,4 +1,5 @@
 #include "susamune/hud_editor_preview.hxx"
+#include "susamune/mem2_map.h"
 #include "susamune/susamune_cfg.h"
 #include "Dolphin/mem.h"
 #include "SMS/GC2D/GCConsole2.hxx"
@@ -27,15 +28,26 @@ const Counter kCounters[] = {
 };
 struct PaneState {
     J2DPane *pane;
-    u8 geometry[kGeometrySize];
     u8 alpha, alphaCopy;
     bool visible;
 };
+using Geometry = u8[kGeometrySize];
+constexpr unsigned kLocalGeometry = 6;
 struct DrawState {
     PaneState panes[kMaxPanes];
+    Geometry geometry[kLocalGeometry];
     unsigned count;
     bool active;
 } sDraw;
+
+static_assert((kMaxPanes - kLocalGeometry) * sizeof(Geometry) <=
+              SUSAMUNE_MENU_RUNTIME_SIZE - SUSAMUNE_HUD_PREVIEW_MENU_OFFSET,
+              "HUD preview exceeds the reserved menu window");
+Geometry &geometryAt(unsigned index) {
+    if (index < kLocalGeometry) return sDraw.geometry[index];
+    auto *upper = reinterpret_cast<Geometry *>(SUSAMUNE_HUD_PREVIEW_GEOMETRY_PPC_BASE);
+    return upper[index - kLocalGeometry];
+}
 
 static_assert(__builtin_offsetof(J2DPane, mRect) == 0x14 &&
               __builtin_offsetof(J2DPane, _B4) == 0xB4,
@@ -103,7 +115,7 @@ bool beginDraw(TGCConsole2 *console, unsigned color) {
     if (!collect(screen, screen->search(counter.tag))) return false;
     for (unsigned i = 0; i < sDraw.count; ++i) {
         PaneState &saved = sDraw.panes[i];
-        memcpy(saved.geometry, &saved.pane->mRect, sizeof(saved.geometry));
+        memcpy(geometryAt(i), &saved.pane->mRect, sizeof(Geometry));
         saved.alpha = saved.pane->mAlpha;
         saved.alphaCopy = saved.pane->mAlphaCopy;
         saved.visible = saved.pane->mIsVisible;
@@ -130,7 +142,7 @@ void endDraw() {
     if (!sDraw.active) return;
     for (unsigned i = 0; i < sDraw.count; ++i) {
         PaneState &saved = sDraw.panes[i];
-        memcpy(&saved.pane->mRect, saved.geometry, sizeof(saved.geometry));
+        memcpy(&saved.pane->mRect, geometryAt(i), sizeof(Geometry));
         saved.pane->mAlpha = saved.alpha;
         saved.pane->mAlphaCopy = saved.alphaCopy;
         saved.pane->mIsVisible = saved.visible;

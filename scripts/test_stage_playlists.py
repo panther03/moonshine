@@ -29,7 +29,7 @@ BUILTINS = 3
 TOTAL = BUILTINS + SLOTS
 REGIONS = 3
 CAPACITY = 120
-ROUTES = 132
+ROUTES = 134
 ACTION_BYTES = CAPACITY // 8
 ACTION_SCHEMA = 1
 ACTION_ROUTES = frozenset((0, 25, 82))
@@ -561,7 +561,7 @@ class PlaylistFormatTests(unittest.TestCase):
         self.assertIn("sRuntime.state = STATE_RETRY_SAVEBOX;", success)
         failure = stage_loader[
             stage_loader.index("void queueFailure"):
-            stage_loader.index("void finishPlaylistBest")
+            stage_loader.index("void finishPlaylistBest() {")
         ]
         self.assertIn("outcome == OUTCOME_TARGET_MISS", failure)
         self.assertIn("gpMarioOriginal->mState == kMarioWinDemoState", failure)
@@ -592,10 +592,10 @@ class PlaylistFormatTests(unittest.TestCase):
         )
         self.assertIn("if (holdPostSave) return 0;", on_directed)
         self.assertIn('if (option == OPTION_AUTO_RESET) return SETTING_STREAK_AUTO_RESET;', menu)
-        self.assertIn('name = Settings::name(setting);', menu)
+        self.assertIn('return Settings::name(setting);', menu)
         self.assertIn("gSettings.cycle(setting, 1);", menu)
         self.assertIn(
-            "return mStreaking ? 8 : OPTION_AUTO_RESET;",
+            "return mStreaking ? 6 : OPTION_AUTO_RESET;",
             menu,
         )
         self.assertRegex(
@@ -769,8 +769,8 @@ class PlaylistFormatTests(unittest.TestCase):
         reset_path = reset_path[:reset_path.index("if (sCarryRestorePending")]
         self.assertRegex(
             reset_path,
-            r"validEntry\(sSelectedEntry\) && StageLoader::active\(\) &&\s*"
-            r"isInternalScene\(sAttemptStart, scene\)",
+            r"validEntry\(sSelectedEntry\) && \(?StageLoader::active\(\)"
+            r"(?:[\s\S]*?\))?\s*&&\s*isInternalScene\(sAttemptStart, scene\)",
         )
         self.assertRegex(
             reset_path,
@@ -1034,10 +1034,7 @@ class PlaylistFormatTests(unittest.TestCase):
         )
         for offset in (1216, 896, 1184, 911, 1016, 1044, 1084, 879, 984, 1012, 1052):
             self.assertIn(f"== {offset}", header)
-        self.assertIn("moonshine_stage_playlists_v2_a.bin", kernel)
-        self.assertIn("moonshine_stage_playlists_v2_b.bin", kernel)
-        self.assertIn("moonshine_stage_playlists_v1_a.bin", kernel)
-        self.assertIn("moonshine_stage_playlists_v1_b.bin", kernel)
+        self.assertIn("moonshine_stage_playlists_v%u_%c.bin", kernel)
         self.assertIn("ReadStagePlaylistV1File", kernel)
         self.assertIn("playlists->saveSeq = 1", kernel)
         self.assertIn("f_sync(&f)", kernel)

@@ -8,9 +8,15 @@ struct GhostAccount;
 int GhostServiceAction(void *stage, unsigned stageSize, unsigned unixTime,
     unsigned action, unsigned uploadBytes, struct GhostAccount *, void *session,
     const struct GhostServiceUpload *upload);
+int GhostServiceCheckTraceUpload(void *stage, unsigned stageSize, unsigned unixTime, void *session);
+int GhostServiceUploadTrace(void *stage, unsigned stageSize, unsigned unixTime, unsigned bytes,
+    struct GhostAccount *, void *session, const struct GhostServiceUpload *, const unsigned char hash[32]);
+unsigned GhostServiceWriteBuffer(void **data);
+void GhostServiceWriteAck(unsigned bytes);
 /* Session storage outlives the transfer lease. Forget only after Release. */
 void GhostServiceForget(void);
 unsigned GhostServiceProgress(void);
+unsigned GhostServiceUploadBytes(unsigned *finished);
 unsigned GhostServiceMainDelay(void);
 const struct GhostServiceTrace *GhostServiceTrace(unsigned index);
 void GhostServiceCancel(void);

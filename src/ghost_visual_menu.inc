@@ -10,8 +10,8 @@ const char kNoCamera[] __attribute__((section(".rodata.ghost_visual_no_camera"))
 const char kFooter[] __attribute__((section(".rodata.ghost_visual_footer"))) =
     SUSAMUNE_GLYPH_A " Change  " SUSAMUNE_GLYPH_C " Select  " SUSAMUNE_GLYPH_B " Back";
 const SettingId kSettings[] __attribute__((section(".rodata.ghost_visual_settings"))) = {
-    SETTING_GHOST_DISPLAY, SETTING_GHOST_OPACITY, SETTING_GHOST_APPEARANCE,
-    SETTING_GHOST_INPUTS, SETTING_GHOST_PATH, SETTING_GHOST_CAMERA, SETTING_COUNT,
+    SETTING_GHOST_DISPLAY, SETTING_COUNT, SETTING_GHOST_OPACITY, SETTING_GHOST_APPEARANCE,
+    SETTING_GHOST_INPUTS, SETTING_GHOST_PATH, SETTING_GHOST_CAMERA,
 };
 const int kCount = sizeof(kSettings) / sizeof(kSettings[0]);
 const char *sDisplayLabel __attribute__((section(".bss.ghost_visual_display_label")));
@@ -53,10 +53,15 @@ bool update(Menu *menu, TMarioGamePad *pad, int &selected, u16 pressed) {
     const int direction = rapid & TMarioGamePad::CSTICK_LEFT ? -1 :
         ((rapid & TMarioGamePad::CSTICK_RIGHT) || (pressed & JUTGamePad::A)) ? 1 : 0;
     if (direction) {
-        if (selected == kCount - 1) GhostContext::toggleDetails();
+        if (kSettings[selected] == SETTING_COUNT) gSettings.toggleGhostRecording();
         else gSettings.cycle(kSettings[selected], direction);
     }
     return false;
+}
+
+const char *rowLabel(int row) {
+    if (kSettings[row] == SETTING_COUNT) return "Ghost recording";
+    return row == 0 && sDisplayLabel ? sDisplayLabel : Settings::name(kSettings[row]);
 }
 
 __attribute__((noinline, section(".text.ghost_visual_draw")))
@@ -67,8 +72,8 @@ void draw(Menu *menu, int x, int y, int w, int h, int selected) {
     const int end = clampi(start + visible, 0, kCount);
     for (int row = start; row < end; ++row)
         drawValueRow(menu, x, y + (row - start + 1) * ROW_H, w,
-            row == kCount - 1 ? "Extra replay data" : row == 0 && sDisplayLabel ? sDisplayLabel : Settings::name(kSettings[row]),
-            row == kCount - 1 ? (GhostContext::detailsEnabled() ? "On" : "Off") : gSettings.valueLabel(kSettings[row]),
+            rowLabel(row),
+            kSettings[row] == SETTING_COUNT ? (gSettings.ghostRecordingEnabled() ? "On" : "Off") : gSettings.valueLabel(kSettings[row]),
             row == selected, false, true);
     char page[12]; snprintf(page, sizeof(page), "%d / %d", selected + 1, kCount);
     menu->drawMenuText(page, x + w - 52, y, 12, 12, cValue());
@@ -82,8 +87,8 @@ void draw(Menu *menu, int x, int y, int w, int h, int selected) {
         help = "Show the recorded route while watching. Cosmetic only; no effect when racing.";
     if (selected == 0 && sDisplayHelp) help = sDisplayHelp;
     if (kSettings[selected] == SETTING_GHOST_CAMERA && !Ghost::recordedCameraAvailable()) help = kNoCamera;
-    if (selected == kCount - 1)
-        help = "Session only, for new ghosts. Keep Off for website uploads until support is added.";
+    if (kSettings[selected] == SETTING_COUNT)
+        help = "Record new attempts. Turning this off stops the current recording.";
     drawHelpLine(menu, x, y, w, h - ROW_H, help);
     drawFooterText(menu, kFooter, x + 4, y + h - FOOT_SZ);
 }

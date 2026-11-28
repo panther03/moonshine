@@ -206,11 +206,17 @@ def installer_checks(out, mods):
     folder.mkdir()
     source = folder / 'install.c'
     source.write_text('''#include "susamune/mod_bin.h"
+__declspec(dllexport) unsigned menuCapacity(unsigned address) {
+    return SusamuneModV4MenuCapacity(0,address);
+}
 __declspec(dllexport) int install(const struct SusamuneModHeader *p,
-    unsigned g, unsigned n, void *d, unsigned cap, unsigned base, void *menu) {
-    if (SusamuneModFileVersion(p) == SUSAMUNE_MOD_VERSION_V4)
-        return SusamuneModV4InstallMapped(p,n,g,0,SUSAMUNE_MEM2_MODBIN_PPC_BASE,
-            d,cap,base,menu,SUSAMUNE_MENU_CODE_SIZE,SUSAMUNE_MENU_CODE_CONSOLE_PPC_BASE);
+    unsigned g, unsigned n, void *d, unsigned cap, unsigned base, void *menu, void *lower) {
+    if (SusamuneModFileVersion(p) == SUSAMUNE_MOD_VERSION_V4) {
+        unsigned address = SusamuneModMenuCodeAddress(p);
+        return SusamuneModV4InstallMappedSpans(p,n,g,0,SUSAMUNE_MEM2_MODBIN_PPC_BASE,
+            d,cap,base,menu,SusamuneModV4MenuCapacity(0,address),address,
+            lower,SUSAMUNE_MENU_CODE_SIZE,SUSAMUNE_MENU_CODE_CONSOLE_PPC_BASE);
+    }
     return SusamuneModInstall(p,g,n,d,cap,base);
 }
 ''', encoding='ascii')
@@ -222,7 +228,9 @@ __declspec(dllexport) int install(const struct SusamuneModHeader *p,
     subprocess.run(command, check=True, env=dict(os.environ, TEMP=str(folder), TMP=str(folder)))
     library = C.CDLL(str(dll))
     try:
-        library.install.argtypes = [C.c_void_p, C.c_uint, C.c_uint, C.c_void_p, C.c_uint, C.c_uint, C.c_void_p]
+        library.menuCapacity.argtypes = [C.c_uint]
+        library.menuCapacity.restype = C.c_uint
+        library.install.argtypes = [C.c_void_p, C.c_uint, C.c_uint, C.c_void_p, C.c_uint, C.c_uint, C.c_void_p, C.c_void_p]
         for region, (packed, manifest) in mods.items():
             payload = C.create_string_buffer(packed)
             expected = bytearray([0xa7]) * (0xc0000 + 128)
@@ -233,18 +241,27 @@ __declspec(dllexport) int install(const struct SusamuneModHeader *p,
                     raise ValueError('Invalid installer segment bounds')
                 expected[64 + offset:64 + offset + size] = raw + bytes(size - len(raw))
             memory = C.create_string_buffer(bytes([0xa7]) * len(expected))
-            menu = C.create_string_buffer(bytes([0xa7]) * (0x4100 + 128))
-            menu_address = (C.addressof(menu) + 63) & ~31
-            menu_offset = menu_address - C.addressof(menu)
-            expected_menu = bytearray(menu.raw)
-            if manifest.get('menu_code'):
-                raw_menu = verified_artifact(manifest['menu_code'], ROOT, 'menu code')
-                expected_menu[menu_offset:menu_offset + len(raw_menu)] = raw_menu
+            menus = []
+            for key in ("menu_code", "menu_code_low"):
+                info = manifest.get(key)
+                if not info:
+                    menus.append((0, None, None))
+                    continue
+                limit = library.menuCapacity(info["vma"])
+                raw = verified_artifact(info, ROOT, key)
+                if not 0 < len(raw) <= limit:
+                    raise ValueError("Invalid installer " + key + " bounds")
+                window = C.create_string_buffer(bytes([0xa7]) * (limit + 128))
+                address = (C.addressof(window) + 63) & ~31
+                offset = address - C.addressof(window)
+                result = bytearray(window.raw)
+                result[offset:offset + len(raw)] = raw
+                menus.append((address, window, result))
             for _ in range(2):
                 status = library.install(payload, manifest['game_id'], len(packed),
-                    C.addressof(memory) + 64, 0xc0000, manifest['base_addr'], menu_address)
+                    C.addressof(memory) + 64, 0xc0000, manifest['base_addr'], *(a for a,_,_ in menus))
                 if (status or memory.raw[:-1] != expected or payload.raw[:-1] != packed or
-                        menu.raw != expected_menu):
+                        any(window is not None and window.raw != result for _, window, result in menus)):
                     raise ValueError('Production installer/reset/canaries differ: ' + region)
     finally:
         C.windll.kernel32.FreeLibrary(C.c_void_p(library._handle))

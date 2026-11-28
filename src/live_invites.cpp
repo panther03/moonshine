@@ -39,6 +39,7 @@ int find(const State &s, const TWLiveEndpoint &endpoint) {
 }
 void clear(State &s, unsigned slot) {
     if (slot >= s.count) return;
+    s.incompatibleMask &= ~(1u << slot);
     s.slots[slot] = {};
     LiveP2P::reset(s.slots[slot].punch, s.pin, LiveP2P::HOST);
 }
@@ -53,14 +54,36 @@ bool set(State &s, unsigned slot, const LiveP2P::Code &code) {
     LiveP2P::reset(invite.punch, s.pin, LiveP2P::HOST);
     if (LiveP2P::add(invite.punch, code.endpoint, LiveP2P::JOINER) < 0) return false;
     invite.code = code;
+    s.incompatibleMask &= ~(1u << slot);
     return true;
 }
 int connected(State &s, const TWLiveEndpoint &endpoint) {
     const int slot = destination(s, endpoint);
     if (slot < 0) return slot;
     auto &p = s.slots[slot].punch.peers[0];
+    s.incompatibleMask &= ~(1u << slot);
     p.endpoint = endpoint; p.participant = LiveP2P::JOINER; p.state = LiveP2P::OPEN;
     return slot;
+}
+void noteIncompatibleHello(State &s, const TWLiveEndpoint &from, const void *data, unsigned bytes) {
+    // Protocol 7 has the same HELLO layout. Never send a response or admit it.
+    constexpr unsigned legacyProtocol = 7;
+    const auto *p = static_cast<const unsigned char *>(data);
+    if (!p || bytes != MSR_HEADER_BYTES + 28 || MSRRead32(p) != 0x4d535231u ||
+        MSRRead16(p + 4) != legacyProtocol || legacyProtocol == MSR_PROTOCOL ||
+        p[6] != MSR_HELLO || p[7] || MSRRead16(p + 8) != 28 || MSRRead16(p + 10) ||
+        MSRRead32(p + 12) || MSRRead32(p + 16) || MSRRead32(p + 20) || MSRRead32(p + 24) ||
+        p[28] >= 3 || p[29] != MSR_TIMING_60HZ || p[30] != 1 || p[31]) return;
+    const auto *body = p + MSR_HEADER_BYTES;
+    if (!s.pin || MSRRead32(body) != s.pin || !(MSRRead32(body + 4) | MSRRead32(body + 8)) ||
+        !body[12] || from.reserved) return;
+    bool ended = false;
+    for (unsigned i = 12; i < 28; ++i) {
+        if (!body[i]) ended = true;
+        else if (ended || body[i] < 32 || body[i] > 126) return;
+    }
+    const int slot = find(s, from);
+    if (slot >= 0 && same(s.slots[slot].code.endpoint, from)) s.incompatibleMask |= 1u << slot;
 }
 bool receive(State &s, const TWLiveEndpoint &from, const void *data, unsigned bytes, unsigned now) {
     const auto *p = static_cast<const unsigned char *>(data);

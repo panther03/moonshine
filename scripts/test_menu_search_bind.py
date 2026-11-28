@@ -40,6 +40,10 @@ class MenuSearchBindTests(unittest.TestCase):
         self.assertIn("if (searchShortcut(pad)) return;", update)
         self.assertNotIn("TMarioGamePad::Y", update)
         self.assertNotIn("switchTab", update)
+        suppress = self.menu[self.menu.index("bool Menu::suppressesBinds() const {"):]
+        suppress = suppress[:suppress.index("\n}\n")]
+        self.assertIn("searchAvailable() && (held & gBinds.get(BIND_MENU_SEARCH))", suppress)
+        self.assertNotIn("JUTGamePad::Y", suppress)
         shortcut = self.search[self.search.index("bool Menu::searchShortcut("):]
         shortcut = shortcut[:shortcut.index("\n}\n")]
         self.assertIn("searchAvailable() ? gBinds.get(BIND_MENU_SEARCH) : 0", shortcut)
@@ -52,7 +56,7 @@ class MenuSearchBindTests(unittest.TestCase):
 
     def test_shoulder_in_the_combo_switches_tabs_on_release_only(self):
         self.assertIn("(search & (search - 1)) ? search & (TMarioGamePad::L | TMarioGamePad::R) : 0", self.search)
-        self.assertIn("(pad->mButtons.mRapidInput & ~shoulder) | (pad->mButtons._8 & shoulder)", self.search)
+        self.assertIn("sMenuButtons.tabs(TMarioGamePad::L | TMarioGamePad::R, shoulder)", self.search)
         self.assertEqual(tab_buttons(L | Y, L, 0), 0)          # holding L for L+Y
         self.assertEqual(tab_buttons(L | Y, 0, L), L)          # a plain L tap still changes tab
         self.assertEqual(tab_buttons(L | Y, R, 0), R)          # R is untouched

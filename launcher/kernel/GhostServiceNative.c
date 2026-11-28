@@ -9,8 +9,12 @@
 #include "GhostServiceAccount.h"
 #include <string.h>
 
+#ifndef MOONSHINE_GHOST_TRACE
+#define MOONSHINE_GHOST_TRACE 0
+#endif
+
 #define WEB_BARRIER() __asm__ volatile("" ::: "memory")
-#define WEB_RING_SIZE 65536u
+#define WEB_RING_SIZE GHOST_SERVICE_UPLOAD_RING_SIZE
 #define WEB_JOB ((struct ipcmessage *)1)
 #define WEB_CLOSE ((struct ipcmessage *)2)
 #define WEB_RETIRE ((struct ipcmessage *)3)
@@ -30,7 +34,8 @@ struct WebWork {
     unsigned traceCount, sortRoute, filter;
     struct GhostAccountWork accountWork;
     struct GhostAccount *account;
-    unsigned action, uploadBytes;
+    unsigned action, uploadBytes, checkMsgt, uploadMsgt;
+    unsigned char uploadHash[32];
 };
 typedef char WebWorkFits[sizeof(struct WebWork)<=GHOST_SERVICE_WORK_SIZE?1:-1];
 typedef char WebSessionFits[sizeof(struct GhostTls)<=GHOST_SERVICE_SESSION_SIZE?1:-1];
@@ -38,7 +43,7 @@ static struct WebWork *sWork;
 static struct GhostTls *sTls;
 static void *sStage;
 static unsigned sTime, sStarted, sBytes, sJobAt;
-static volatile unsigned sBusy, sCancel, sDone, sWrite, sRead;
+static volatile unsigned sBusy, sCancel, sDone, sWrite, sRead, sUploadFinished;
 static int sResult, sQueue=-1, sThread=-1, sTop=-1, sSocket=-1;
 static u8 sStack[8192] ALIGNED(32);
 static u32 sQueueStorage[8] ALIGNED(32);
@@ -57,7 +62,8 @@ static unsigned word(const unsigned char *p) {return ((unsigned)p[0]<<24)|((unsi
 static void put(unsigned char *p,unsigned v){p[0]=v>>24;p[1]=v>>16;p[2]=v>>8;p[3]=v;}
 static int cancelled(void) {
     if(sCancel)return GHOST_SERVICE_CANCELLED;
-    if((unsigned)(read32(HW_TIMER)-sStarted)>120u*1898437u)
+    if((unsigned)(read32(HW_TIMER)-sStarted)>
+        (sNetworkBudget?20u:sWork->uploadMsgt?600u:120u)*1898437u)
         return sNetworkBudget?GHOST_SERVICE_STARTUP:GHOST_SERVICE_TIMEOUT;
     return 0;
 }
@@ -134,13 +140,35 @@ static int sinkIo(void *context,const void *data,unsigned bytes) {
     }
     return 1;
 }
-static int connectHost(void) {
-    int kd,r;unsigned base,list,ip;
+/* The upload ring lives outside WebWork so account HTTP can still parse JSON. */
+static int sourceIo(void *data,unsigned bytes) {
+    unsigned available=sWrite-sRead,offset=sRead&(WEB_RING_SIZE-1);
+    WEB_BARRIER();
+    if(bytes>available)bytes=available;
+    if(bytes>WEB_RING_SIZE-offset)bytes=WEB_RING_SIZE-offset;
+    if(bytes){
+        memcpy(data,(const unsigned char*)sStage+offset,bytes);
+        WEB_BARRIER();sRead+=bytes;
+    }
+    return (int)bytes;
+}
+static int isHostAddress(int result) {
+    /* IOS carries an IPv4 address in a signed result field. */
+    return (unsigned)result>=0x01000000u && (unsigned)result<0xe0000000u;
+}
+
+static int startNetwork(void) {
+    int kd,r;
     static const char kdPath[] ALIGNED(32)="/dev/net/kd/request";
     static const char topPath[] ALIGNED(32)="/dev/net/ip/top";
-    sPhase=GHOST_WEB_STARTUP;
-    /* A new TLS socket does not need another global network startup. */
-    if(sTop<0) {
+    if(sTop>=0) {
+        r=ioctl(sTop,16,0,0);
+        if(isHostAddress(r))return 0;
+        /* A retained IOS handle can outlive the network it started. */
+        IOS_Close(sTop);
+        sTop=-1;
+    }
+    if((r=cancelled()))return r;
     kd=IOS_Open(kdPath,0);if(kd<0){sIosError=kd;return GHOST_SERVICE_STARTUP;}
     for(;;) {
         if((r=cancelled())){IOS_Close(kd);return r;}
@@ -151,18 +179,22 @@ static int connectHost(void) {
     }
     IOS_Close(kd);
     if(r<0 && r!=-15){sIosError=r;return GHOST_SERVICE_STARTUP;}
-    if(cancelled())return cancelled();
+    if((r=cancelled()))return r;
     sTop=IOS_Open(topPath,0);if(sTop<0){sIosError=sTop;return GHOST_SERVICE_STARTUP;}
     r=ioctl(sTop,31,0,0);if(r<0 && r!=-15){sIosError=r;return GHOST_SERVICE_STARTUP;}
-    }
     for(;;) {
         if((r=cancelled()))return r;
         r=ioctl(sTop,16,0,0);
-        /* IOS carries an IPv4 address in a signed result field. */
-        if((unsigned)r>=0x01000000u && (unsigned)r<0xe0000000u)break;
+        if(isHostAddress(r))return 0;
         if(r){sIosError=r;return GHOST_SERVICE_STARTUP;}
         udelay(100000);
     }
+}
+
+static int connectHost(void) {
+    int r;unsigned base,list,ip;
+    sPhase=GHOST_WEB_STARTUP;
+    if((r=cancelled()) || (r=startNetwork()) || (r=cancelled()))return r;
     sStarted=read32(HW_TIMER);sNetworkBudget=0;sPhase=GHOST_WEB_DNS;
     strcpy((char*)sWork->args,GHOST_SERVICE_HOST);
     r=ioctl(sTop,17,sizeof(GHOST_SERVICE_HOST),0x460);if(r<0){sIosError=r;return GHOST_SERVICE_DNS;}
@@ -215,8 +247,9 @@ static int fetch(const struct GhostTlsIo *io,const char *path,const struct Ghost
             if(GhostServiceRandom(sWork->entropy,sizeof(sWork->entropy))!=0){r=GHOST_SERVICE_RANDOM;goto finished;}
             if((r=closeConnection(0)))goto finished;
             sNetworkBudget=1;sStarted=begin;
-            r=connectHost();if(r)goto finished;
-            trace->startupMs=(sStarted-begin)/1898u;
+            r=connectHost();
+            trace->startupMs=((sNetworkBudget?read32(HW_TIMER):sStarted)-begin)/1898u;
+            if(r)goto finished;
         } else {sNetworkBudget=0;sStarted=begin;}
         connected=read32(HW_TIMER);trace->connectMs=(connected-begin)/1898u;
         sPhase=reused?GHOST_WEB_HTTP:GHOST_WEB_TLS;sTlsAt=connected;
@@ -238,7 +271,10 @@ finished:
             unsigned now=sTime+(read32(HW_TIMER)-sJobAt)/1898437u;
             sBackoffUntil=seconds>0xffffffffu-now?0xffffffffu:now+seconds;
         }
-        if(!r)return 0;
+        if(!r){
+            if(trace->method==2 && trace->httpStatus>=200 && trace->httpStatus<300)sUploadFinished=1;
+            return 0;
+        }
         if(cancelled())return cancelled();
         /* A dropped fresh handshake is retryable too; never replay a partial response. */
         if(req || attempt || sTls->http.responseBytes ||
@@ -265,10 +301,21 @@ static int run(void) {
     unsigned used=0;int r;
     if(sTime<1735689600u || sTime>4102444800u)return GHOST_SERVICE_CLOCK;
     if(sBackoffUntil>sTime)return GHOST_SERVICE_RATE_LIMIT;
+    if(sWork->checkMsgt) {
+        r=get(&io,GHOST_SERVICE_API "/capabilities",sWork->buffer.catalog.body,sizeof(sWork->buffer.catalog.body),&used);
+        if(r)return r;
+        if(sTls->http.status!=200 ||
+            !GhostServiceMsgtUploadSupported(&sWork->buffer.catalog.json,sWork->buffer.catalog.body,used))
+            return GHOST_SERVICE_MSGT_UNSUPPORTED;
+        return 0;
+    }
     if(sWork->account) {
         struct GhostAccountWork *w=&sWork->accountWork;
         w->clientName=NULL;w->json=&sWork->buffer.catalog.json;w->response=sWork->buffer.catalog.body;w->capacity=sizeof(sWork->buffer.catalog.body);
-        r=GhostAccountRun(sWork->account,w,sWork->action,sTime,sStage,sWork->uploadBytes,accountHttp);
+        if(sWork->uploadMsgt)
+            r=GhostAccountRunHashed(sWork->account,w,sWork->action,sTime,NULL,sWork->uploadBytes,
+                GHOST_SERVICE_FORMAT_MSGT,sWork->uploadHash,sourceIo,accountHttp);
+        else r=GhostAccountRun(sWork->account,w,sWork->action,sTime,sStage,sWork->uploadBytes,accountHttp);
         memset(w->body,0,sizeof(w->body));memset(w->response,0,w->capacity);
         if(!r && sWork->action!=GHOST_ACCOUNT_UPLOAD){
             GhostAccountInfo(sWork->account,sTime,sStage);sBytes=sizeof(struct GhostServiceAccountInfo);
@@ -292,15 +339,23 @@ static int run(void) {
     } else {
         r=get(&io,sWork->path,sWork->buffer.catalog.body,sizeof(sWork->buffer.catalog.body),&used);
         if(r)return r;
-        if(!GhostServiceParsePage(&sWork->buffer.catalog.json,sWork->buffer.catalog.body,used,sStage))return GHOST_SERVICE_RESPONSE;
-        ((struct GhostServicePage*)sStage)->reserved=sCapabilities|(sWork->sortRoute?GHOST_SERVICE_SORTED_ROUTE:0)|(sWork->filter<<8);
+        if(!GhostServiceParsePageMode(&sWork->buffer.catalog.json,sWork->buffer.catalog.body,used,sStage,MOONSHINE_GHOST_TRACE))
+            return GHOST_SERVICE_RESPONSE;
+        struct GhostServicePage *page=sStage;
+        if(page->reserved&GHOST_SERVICE_LEGACY_CATALOGUE)return GHOST_SERVICE_MSGT_UNSUPPORTED;
+        sCapabilities=(sCapabilities&GHOST_SERVICE_CAN_SORT_ROUTE)|page->reserved;
+        page->reserved=sCapabilities|(sWork->sortRoute?GHOST_SERVICE_SORTED_ROUTE:0)|(sWork->filter<<8);
         used=sizeof(struct GhostServicePage);
     }
     sPhase=GHOST_WEB_VALIDATE;sBytes=used;return 0;
 }
 static void performJob(void) {
     int result=run();
-    if(result || !sTls->active){sTls->active=0;closeConnection(result==GHOST_SERVICE_STARTUP);}
+    if(result || !sTls->active){
+        sTls->active=0;
+        closeConnection(result==GHOST_SERVICE_STARTUP ||
+                        (result==GHOST_SERVICE_CANCELLED && sPhase==GHOST_WEB_STARTUP));
+    }
     memset(sWork->entropy,0,sizeof(sWork->entropy));
     sResult=result;WEB_BARRIER();sDone=1;
 }
@@ -330,7 +385,8 @@ int GhostServiceStart(void *stage,unsigned stageSize,const char *region,unsigned
     struct GhostServiceQuery query;unsigned i,used;
     static const char digits[]="0123456789ABCDEF";
     if(sBusy || sClosing || !session || stageSize<GHOST_SERVICE_WORK_SIZE+sizeof(struct GhostServicePage) || !initialize())return 0;
-    if(download && !GhostServiceEntryValid(download))return 0;
+    if(download && (!GhostServiceDownloadValid(download) ||
+       (GhostServiceTracePath(download->path) && !(sCapabilities&GHOST_SERVICE_CAN_DOWNLOAD_MSGT))))return 0;
     if(!download){memcpy(&query,stage,sizeof(query));if(!memchr(query.cursor,0,sizeof(query.cursor)) || query.sortRoute>1 ||
         (query.filter>>24) || (query.filter&255)>61 || ((query.filter>>8)&255)>10 ||
         (query.filter && (!(query.filter&255) || !((query.filter>>8)&255))))return 0;}
@@ -349,6 +405,9 @@ int GhostServiceStart(void *stage,unsigned stageSize,const char *region,unsigned
             strcat(sWork->path,"&area=");appendNumber(sWork->path,(query.filter&255)-1);
             strcat(sWork->path,"&episode=");appendNumber(sWork->path,((query.filter>>8)&255)-1);
         }
+#if MOONSHINE_GHOST_TRACE
+        strcat(sWork->path,"&msgt=3");
+#endif
         strcat(sWork->path,"&cursor=");used=strlen(sWork->path);
         for(i=0;query.cursor[i];++i){unsigned c=(unsigned char)query.cursor[i];
             if((c>='A'&&c<='Z')||(c>='a'&&c<='z')||(c>='0'&&c<='9')||strchr("-._~",c)) {
@@ -366,18 +425,43 @@ int GhostServiceStart(void *stage,unsigned stageSize,const char *region,unsigned
     return 1;
 }
 void GhostServiceCancel(void){sCancel=1;}
-int GhostServiceAction(void *stage,unsigned stageSize,unsigned unixTime,unsigned action,
-    unsigned uploadBytes,struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload) {
-    if(sBusy || sClosing || !session || !account || action>GHOST_ACCOUNT_UPLOAD ||
-        stageSize<GHOST_SERVICE_WORK_SIZE+sizeof(struct GhostServiceAccountInfo) ||
-        uploadBytes>stageSize-GHOST_SERVICE_WORK_SIZE || !initialize())return 0;
+static int accountJob(void *stage,unsigned stageSize,unsigned unixTime,unsigned action,unsigned uploadBytes,
+    struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload,const unsigned char hash[32]) {
+    if(sBusy || sClosing || !session || action>GHOST_ACCOUNT_UPLOAD ||
+        stageSize<GHOST_SERVICE_WORK_SIZE+(hash?WEB_RING_SIZE:sizeof(struct GhostServiceAccountInfo)) ||
+        (hash?(!uploadBytes || uploadBytes>GHOST_SERVICE_MSGT_MAX_BYTES):
+            uploadBytes>stageSize-GHOST_SERVICE_WORK_SIZE) || !initialize())return 0;
     sTls=session;sStage=stage;sWork=(struct WebWork*)((unsigned char*)stage+stageSize-GHOST_SERVICE_WORK_SIZE);
     memset(sWork,0,sizeof(*sWork));sWork->account=account;sWork->action=action;sWork->uploadBytes=uploadBytes;
     if(upload)sWork->accountWork.upload=*upload;
-    sTime=unixTime;sJobAt=sStarted=read32(HW_TIMER);sBytes=sWrite=sRead=sDone=sCancel=0;
+    if(hash){sWork->uploadMsgt=1;memcpy(sWork->uploadHash,hash,32);}
+    sWork->checkMsgt=!account;
+    sTime=unixTime;sJobAt=sStarted=read32(HW_TIMER);sBytes=sWrite=sRead=sDone=sCancel=sUploadFinished=0;
     sResult=0;sBusy=1;sNetworkBudget=!(sSocket>=0 && sTls->active);sPhase=GHOST_WEB_STARTUP;
     WEB_BARRIER();if(mqueue_send_now(sQueue,WEB_JOB,1)<0){sBusy=0;return 0;}return 1;
 }
+int GhostServiceAction(void *stage,unsigned stageSize,unsigned unixTime,unsigned action,
+    unsigned uploadBytes,struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload) {
+    return account && accountJob(stage,stageSize,unixTime,action,uploadBytes,account,session,upload,NULL);
+}
+int GhostServiceCheckTraceUpload(void *stage,unsigned stageSize,unsigned unixTime,void *session) {
+    return accountJob(stage,stageSize,unixTime,0,0,NULL,session,NULL,NULL);
+}
+int GhostServiceUploadTrace(void *stage,unsigned stageSize,unsigned unixTime,unsigned bytes,
+    struct GhostAccount *account,void *session,const struct GhostServiceUpload *upload,const unsigned char hash[32]) {
+    return account && upload && hash &&
+        accountJob(stage,stageSize,unixTime,GHOST_ACCOUNT_UPLOAD,bytes,account,session,upload,hash);
+}
+unsigned GhostServiceWriteBuffer(void **data) {
+    unsigned count,offset;
+    if(!sBusy || sDone || !sWork->uploadMsgt)return 0;
+    count=WEB_RING_SIZE-(sWrite-sRead);offset=sWrite&(WEB_RING_SIZE-1);
+    WEB_BARRIER();
+    if(count>WEB_RING_SIZE-offset)count=WEB_RING_SIZE-offset;
+    if(count>16384u)count=16384u;
+    *data=(unsigned char*)sStage+offset;return count;
+}
+void GhostServiceWriteAck(unsigned bytes){WEB_BARRIER();sWrite+=bytes;}
 void GhostServiceForget(void) {
     if(sBusy || sClosing)return;
     sTls=NULL;
@@ -387,6 +471,7 @@ void GhostServiceForget(void) {
     }
 }
 unsigned GhostServiceProgress(void){return sPhase;}
+unsigned GhostServiceUploadBytes(unsigned *finished){*finished=sUploadFinished;return sRead;}
 unsigned GhostServiceMainDelay(void){
     /* TLS runs below main's priority: 20 us can starve a fresh handshake. */
     return sBusy && !sDone && sPhase==GHOST_WEB_TLS?200u:20u;

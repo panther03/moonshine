@@ -1,6 +1,7 @@
 #include "susamune/ghost_recording_native.hxx"
 #include "susamune/ghost_trace_flat.hxx"
 #include "susamune/ghost_recording.hxx"
+#include "susamune/settings.hxx"
 #include "susamune/ghost_world_runtime.hxx"
 #include "susamune/ghost_trace.hxx"
 #include "susamune/ghost.hxx"
@@ -35,8 +36,11 @@ unsigned course(unsigned area){
     const unsigned parent=LevelWarp::parentArea(area);
     return parent==255?area:parent;
 }
-bool sameCourseHop(unsigned from,unsigned to){
-    return (from>>8)!=(to>>8)&&playable(to)&&course(from>>8)==course(to>>8);
+bool sameCourseHop(unsigned from, unsigned to) {
+    // Pinna 1's opening movie reloads the park in its Talk phase.
+    const unsigned park = unsigned(TGameSequence::AREA_PINNAPARCO) << 8;
+    return (from == park && to == (park | 6u)) ||
+           ((from >> 8) != (to >> 8) && playable(to) && course(from >> 8) == course(to >> 8));
 }
 bool evictable(const Draft&d){
     return d.phase==READY&&!d.pbToken&&!d.references&&d.token!=runtime->saveToken&&
@@ -66,8 +70,9 @@ bool install(Runtime&r,unsigned nonce,unsigned capabilities,const Backend&backen
     r={};if(!GhostTrace::installCheckpoints(r.checkpoints))return false;init(r.state,nonce,capabilities);r.backend=backend;runtime=&r;status="Ghost recording ready";return true;
 }
 bool enabled(){return runtime&&GhostRecordingLifecycle::enabled(runtime->state);}
+bool recordingAllowed(){return enabled() && gSettings.ghostRecordingEnabled();}
 bool ownsSession(){return enabled()&&runtime->session;}
-bool capturing(){const Draft*d=runtime?active(runtime->state):nullptr;return d&&d->phase==CAPTURING;}
+bool capturing(){const Draft*d=recordingAllowed()?active(runtime->state):nullptr;return d&&d->phase==CAPTURING;}
 bool activeIdentity(Identity &id,unsigned &owner){
     const Draft*d=runtime?active(runtime->state):nullptr;
     if(!d||d->phase!=CAPTURING)return false;id=d->identity;owner=d->token;return true;
@@ -95,17 +100,32 @@ bool copyProtectedName(char*out,unsigned cap,unsigned*value){
 }
 void warmNextRun(){
     if(runtime->state.reservedRun==GhostTrace::ownedRun())runtime->state.reservedRun=0;
-    if(runtime->warmDisabled||GhostTrace::continuationPending()||!GhostTrace::prepareNextRun(0))return;
-    const unsigned run=reserveRun(runtime->state);if(!run)return;
-    const unsigned phase=GhostTrace::prepareNextRun(run);
-    if(phase==3||phase==4){runtime->state.reservedRun=0;if(phase==3)runtime->warmDisabled=true;}
+    if (runtime->warmRetryFrames) {
+        --runtime->warmRetryFrames;
+        return;
+    }
+    if (GhostTrace::continuationPending() || !GhostTrace::prepareNextRun(0)) return;
+    const unsigned run = reserveRun(runtime->state);
+    if (!run) return;
+    const unsigned phase = GhostTrace::prepareNextRun(run);
+    if (phase == 3 || phase == 4) runtime->state.reservedRun = 0;
+    if (phase == 3) runtime->warmRetryFrames = 120;
 }
 void poll(){
     GhostRecordingNative::poll();
     if(!enabled())return;
-    if(GhostTrace::fastContinuationUntracked()&&!runtime->unrecorded)stopUnrecorded();
+    if(GhostTrace::fastContinuationUntracked()&&!runtime->unrecorded&&!runtime->continuationToken)stopUnrecorded();
     if(runtime->unrecorded&&!GhostTrace::continuationPending()&&(GhostTrace::discarded(GhostTrace::ownedRun())||GhostTrace::retainedFile(GhostTrace::ownedRun())))runtime->unrecorded=false;
-    State&s=runtime->state;Draft*d=GhostTrace::continuationPending()?nullptr:active(s);
+    State&s=runtime->state;
+    if (!gSettings.ghostRecordingEnabled()) {
+        const Draft *live=active(s);
+        if (live && (live->phase==ARMING || live->phase==CAPTURING)) {
+            if (GhostTrace::continuationPending()) stopUnrecorded();
+            else cancelActive();
+            status="Ghost recording off";
+        }
+    }
+    Draft*d=GhostTrace::continuationPending()?nullptr:active(s);
     if(d&&(d->phase==ARMING||d->phase==CAPTURING||d->phase==FINALIZING)&&
        (GhostTrace::ownedRun()!=d->identity.run||GhostTrace::failure(d->identity.run)||GhostTrace::discarded(d->identity.run))){if(GhostTrace::ownedRun()==d->identity.run)GhostTrace::reset();failed(s,d->identity,1);status="Ghost recording failed";d=nullptr;}
     if(d&&d->phase==ARMING&&GhostTrace::ownedRun()==d->identity.run&&
@@ -132,12 +152,12 @@ void poll(){
         }else{const bool begin=(runtime->discardIssued&(1u<<n))==0;const int result=runtime->backend.discardRetained(draft.identity,begin);runtime->discardIssued|=1u<<n;
             if(result>0){discarded(s,draft.identity);runtime->discardIssued&=~(1u<<n);}else if(result<0){failed(s,draft.identity,1);status="Could not discard ghost";}}
     }
-    warmNextRun();
+    if (gSettings.ghostRecordingEnabled()) warmNextRun();
 }
 Gate beforeDeparture(unsigned scene,bool selectedIL){
     GhostTrace::revokePreparation();
     if(GhostTraceFlat::active())return DEPART_WAIT;
-    if(!enabled()||Ghost::observerPreparing()||Ghost::observerStatsSuppressed())return DEPART_READY;
+    if(!recordingAllowed()||Ghost::observerPreparing()||Ghost::observerStatsSuppressed())return DEPART_READY;
     if(GhostWorldRuntime::busy())return GhostWorldRuntime::active()?DEPART_READY:DEPART_WAIT;
     if(runtime->automatic){
         if(!selectedIL)return DEPART_READY;
@@ -176,15 +196,22 @@ Gate beforeDeparture(unsigned scene,bool selectedIL){
     status="Preparing ghost recording";return DEPART_WAIT;
 }
 bool automaticCapture(){return runtime&&runtime->automatic;}
+bool continueOrdinaryStage(unsigned from, unsigned to) {
+    // Keep the explicitly armed origin for subsequent retry requests.
+    return enabled() && !runtime->automatic && capturing() && sameCourseHop(from, to);
+}
 void automaticDeparture(unsigned nextScene){
     if(!automaticCapture()||sameCourseHop(runtime->scene,nextScene))return;
+    // Retail can commit an area with episode 0xff and resolve it on arrival.
+    if ((nextScene & 255u) == 255u && playable(nextScene & ~255u) &&
+        course(runtime->scene >> 8) == course(nextScene >> 8)) return;
     const Draft*d=active(runtime->state);
     if(!d||(d->phase!=ARMING&&d->phase!=CAPTURING))return;
     if(GhostTrace::continuationBackgroundPending())stopUnrecorded();
     else cancelActive();
 }
 void automaticStageSetup(unsigned scene){
-    if(!enabled()||!playable(scene)||GhostWorldRuntime::busy()||
+    if(!recordingAllowed()||!playable(scene)||GhostWorldRuntime::busy()||
        Ghost::observerPreparing()||Ghost::observerStatsSuppressed()||GhostTraceFlat::active())return;
     State&s=runtime->state;
     if(Draft*d=active(s)){
@@ -271,62 +298,117 @@ bool unprotect(unsigned value){Draft*d=runtime?find(runtime->state,value):nullpt
 bool discard(unsigned value){if(!enabled())return false;Draft*d=find(runtime->state,value);if(!d||!beginDiscard(runtime->state,value))return false;if(runtime->saveOwner==value)runtime->saveOwner=0;if(d&&!d->completion.bytes&&GhostTrace::ownedRun()==d->identity.run)GhostTrace::reset();return true;}
 bool loadManifest(const void*p,unsigned n,bool observer,bool secondary){return enabled()&&p&&n==256&&MsRecordingManifestValid(static_cast<const unsigned char*>(p),n,MsRecordingWord(static_cast<const unsigned char*>(p)+32),static_cast<const unsigned char*>(p)[38])&&runtime->backend.load(p,n,observer,secondary);}
 bool checkpoint(Checkpoint&value,bool restore){return enabled()&&runtime->backend.checkpoint(value,restore);}
-bool captureCheckpoint(GhostTrace::CheckpointSnapshot &out, bool stopRecordingIfBankBusy) {
+bool captureCheckpoint(GhostTrace::CheckpointSnapshot &out, bool allowMissingGhostCheckpoint) {
     out = {};
-    if (enabled() && GhostTrace::continuationPending()) {
-        if (GhostTrace::continuationPublicationPending() || GhostTrace::fastContinuationUntracked()) {
-            stopUnrecorded();
-            return true;
-        }
+    if (!recordingAllowed()) return true;
+    if (GhostTrace::continuationPending() &&
+        (!GhostTrace::continuationPublicationPending() || GhostTrace::fastContinuationUntracked())) {
+        if (allowMissingGhostCheckpoint) return true;
         status = "Ghost storage busy - try again";
         return false;
     }
-    if (!enabled() || !capturing()) return true;
-    const auto result = GhostTrace::captureCheckpoint(out);
-    if (result == GhostTrace::CheckpointCapture::BankBusy && stopRecordingIfBankBusy) {
-        stopUnrecorded();
-        return true;
-    }
-    if (result != GhostTrace::CheckpointCapture::Captured) {
+    const Draft *draft = active(runtime->state);
+    if (!draft || draft->phase != CAPTURING) {
+        if (!draft || draft->phase != ARMING || allowMissingGhostCheckpoint) return true;
         status = "Ghost checkpoint busy - try again";
         return false;
     }
-    const Draft *draft = active(runtime->state);
-    out.ownerToken = draft ? draft->token : 0;
+    const auto result = GhostTrace::captureCheckpoint(out);
+    if (result != GhostTrace::CheckpointCapture::Captured) {
+        if (allowMissingGhostCheckpoint) {
+            if (result == GhostTrace::CheckpointCapture::WriterFailed) stopUnrecorded();
+            return true;
+        }
+        status = "Ghost checkpoint busy - try again";
+        return false;
+    }
+    out.ownerToken = draft->token;
     return true;
 }
 void abandonCheckpoint(){GhostTrace::abandonCheckpoint();}
-bool checkpointSaved(unsigned slot,unsigned generation){return GhostTrace::checkpointSaved(slot,generation);}
+bool checkpointSaved(unsigned slot,unsigned generation,bool captured){return GhostTrace::checkpointSaved(slot,generation,captured);}
 void checkpointCleared(unsigned slot,unsigned generation){GhostTrace::checkpointCleared(slot,generation);}
 int prepareFastCheckpointLoad(const GhostTrace::CheckpointSnapshot&saved,unsigned slot,unsigned generation){
-    if(!GhostTrace::checkpointLoadValid(saved,slot,generation))return -1;
-    if(!saved.magic){if(runtime){runtime->fastLoad=true;runtime->fastSlot=slot;runtime->fastGeneration=generation;runtime->lastLoadRecorded=false;}return 1;}
-    if(!enabled())return -1;
-    if(runtime->fastLoad&&(runtime->fastSlot!=slot||runtime->fastGeneration!=generation))return -1;
-    runtime->fastLoad=true;runtime->fastSlot=slot;runtime->fastGeneration=generation;runtime->lastLoadRecorded=false;
-    if(runtime->fastSkip||runtime->unrecorded)return 0;
-    if(runtime->continuationToken){
-        if(runtime->continuationSlot!=slot||runtime->continuationGeneration!=generation)return -1;
-        return GhostTrace::continuationStatus()==1?1:0;
+    if (!GhostTrace::checkpointLoadValid(saved, slot, generation)) return -1;
+    if (GhostTrace::ramContinuationBuffered()) return 0;
+    if (!saved.magic) return 1;
+    if (!enabled()) return -1;
+    if (runtime->continuationToken) {
+        if (!GhostTrace::takeRewindRefusal()) return prepareCheckpointLoad(saved, slot, generation);
+        runtime->continuationToken=0;
     }
-    if(GhostTrace::continuationPending())return 0;
-    Draft*d=active(runtime->state);const bool created=!d;
-    if(d&&d->phase!=CAPTURING&&d->phase!=ARMING)return 0;
-    if(!d)d=arm(runtime->state);if(!d)return 0;
-    unsigned run=d->identity.run;
-    if(!created){if(runtime->state.reservedRun==GhostTrace::ownedRun())runtime->state.reservedRun=0;run=takeRun(runtime->state);}
-    if(!run){if(created)failed(runtime->state,d->identity,MS_TRACE_BUSY);return 0;}
-    const int started=GhostTrace::beginFastContinuation(saved,slot,generation,run);
-    if(started<=0){if(created)failed(runtime->state,d->identity,MS_TRACE_BUSY);return started;}
-    runtime->continuationSlot=slot;runtime->continuationGeneration=generation;runtime->continuationToken=d->token;
-    return GhostTrace::continuationStatus()==1?1:0;
-}
-bool authorizeFastCheckpointLoad(const GhostTrace::CheckpointSnapshot&saved,unsigned slot,unsigned generation){
-    if(!GhostTrace::checkpointLoadValid(saved,slot,generation))return false;
-    if(!runtime)return !saved.magic;
-    runtime->fastLoad=runtime->fastSkip=true;runtime->fastSlot=slot;runtime->fastGeneration=generation;return true;
+    if (runtime->unrecorded) return 0;
+    State &state = runtime->state;
+    Draft *draft = active(state);
+    if (draft && draft->phase == FINALIZING) return 0;
+#if !IS_EMULATOR
+    if (draft && (draft->phase == CAPTURING || draft->phase == ARMING)) {
+        if (state.reservedRun == GhostTrace::ownedRun()) state.reservedRun = 0;
+        const unsigned run = reserveRun(state);
+        const int started = GhostTrace::beginFastContinuation(saved, slot, generation, run);
+        if (started < 0) return -1;
+        if (started == 2) return 0;
+        if (started > 0) {
+            if (started != 3) state.reservedRun = 0;
+            runtime->continuationSlot = slot;
+            runtime->continuationGeneration = generation;
+            runtime->continuationToken = draft->token;
+        }
+    }
+#endif
+    if (!runtime->continuationToken && GhostTrace::continuationPending()) return 0;
+    return prepareCheckpointLoad(saved, slot, generation);
 }
 bool checkpointLoadRecorded(){return runtime&&runtime->lastLoadRecorded;}
+namespace {
+void attachRestoredDraft(Draft &d,unsigned run,unsigned scene) {
+    d.identity.run=run;runtime->continuedRun=run;d.phase=CAPTURING;
+    d.ownerToken=d.pbToken=d.saveSequence=d.error=0;d.completion={};
+    __builtin_memset(d.manifest,0,sizeof(d.manifest));
+    runtime->session=true;runtime->scene=scene;runtime->continuationToken=0;
+    runtime->lastLoadRecorded=true;status="Ghost continuation recording";
+}
+}
+void ramWriterFailed(unsigned run) {
+    if(!runtime)return;
+    Draft *draft=active(runtime->state);
+    if(draft&&draft->identity.run==run)failed(runtime->state,draft->identity,MS_TRACE_IO);
+    runtime->lastLoadRecorded=false;status="Ghost recording stopped; storage busy";
+}
+void beginRamRestore() {
+    if(!runtime)return;
+    runtime->ramAudio=0;
+    Draft *draft=active(runtime->state);
+    // Seal an already-earned result while its original world is still live.
+    if(draft&&draft->phase==FINALIZING)GhostTrace::flushOrdinaryFinish();
+}
+void completeRamLoad(const GhostTrace::CheckpointSnapshot &saved,unsigned slot,unsigned generation,bool replayable) {
+    if (!runtime) return;
+    runtime->lastLoadRecorded=false;
+    const Draft *finishing=active(runtime->state);
+    if(finishing && finishing->phase==FINALIZING)return;
+    if (replayable && saved.magic && recordingAllowed() && !runtime->unrecorded &&
+        GhostTrace::checkpointLoadValid(saved,slot,generation)) {
+        if(GhostTrace::ramContinuationBuffered()){
+            runtime->checkpoints.restoreActions=runtime->ramAudio;
+            if(GhostTrace::bufferRamContinuation(saved)){runtime->lastLoadRecorded=true;return;}
+        }
+        if (!runtime->continuationToken && !GhostTrace::continuationPending())
+            prepareCheckpointLoad(saved,slot,generation);
+        if (runtime->continuationToken && runtime->continuationSlot==slot && runtime->continuationGeneration==generation) {
+            runtime->checkpoints.restoreActions|=runtime->ramAudio;
+            if(checkpointLoadReady(saved,slot,generation) && commitCheckpointLoad())return;
+            Draft *draft=find(runtime->state,runtime->continuationToken);
+            const unsigned run=draft?GhostTrace::bufferRamContinuation(saved):0;
+            if(run){attachRestoredDraft(*draft,run,saved.scene);return;}
+        }
+    }
+    if(GhostTrace::ramContinuationBuffered())GhostTrace::cancelContinuation();
+    cancelCheckpointLoad();
+    Draft *live=active(runtime->state);
+    if((live&&(live->phase==ARMING||live->phase==CAPTURING)) || runtime->unrecorded ||
+        GhostTrace::continuationPending())stopUnrecorded();
+}
 int prepareCheckpointLoad(const GhostTrace::CheckpointSnapshot&saved,unsigned slot,unsigned generation){
     if(!saved.magic)return GhostTrace::checkpointValid(saved)?1:-1;
     if(!enabled()||!GhostTrace::checkpointValid(saved))return -1;
@@ -341,41 +423,46 @@ int prepareCheckpointLoad(const GhostTrace::CheckpointSnapshot&saved,unsigned sl
     if(!d||(d->phase!=CAPTURING&&d->phase!=ARMING)){status="Save or discard a ghost first";return -1;}
     unsigned run=d->identity.run;
     if(!created){if(runtime->state.reservedRun==GhostTrace::ownedRun())runtime->state.reservedRun=0;run=takeRun(runtime->state);if(!run)return -1;}
-    if(!GhostTrace::beginContinuation(saved,slot,generation,run)){
+    bool started=false;
+#if !IS_EMULATOR
+    if (created && slot < GhostCheckpoints::kSlots) {
+        const int fast=GhostTrace::beginFastContinuation(saved,slot,generation,run);
+        started=fast==1 || fast==3;
+    }
+#endif
+    if(!started && !GhostTrace::beginContinuation(saved,slot,generation,run)){
         if(created)failed(runtime->state,d->identity,MS_TRACE_BAD_SOURCE);status="Ghost continuation unavailable";return -1;
     }
     runtime->continuationSlot=slot;runtime->continuationGeneration=generation;runtime->continuationToken=d->token;
     status="Waiting for ghost checkpoint...";return GhostTrace::continuationStatus();
 }
 bool checkpointLoadReady(const GhostTrace::CheckpointSnapshot&saved,unsigned slot,unsigned generation){
-    if(runtime&&runtime->fastSkip)return runtime->fastLoad&&runtime->fastSlot==slot&&runtime->fastGeneration==generation&&GhostTrace::checkpointLoadValid(saved,slot,generation);
     if(!saved.magic)return GhostTrace::checkpointValid(saved);
     return enabled()&&runtime->continuationToken&&runtime->continuationSlot==slot&&runtime->continuationGeneration==generation&&
         MsTracePrefixSame(&runtime->checkpoints.snapshot.prefix,&saved.prefix)&&GhostTrace::continuationStatus()==1;
 }
 bool commitCheckpointLoad(){
-    if(runtime&&runtime->fastLoad){
-        runtime->lastLoadRecorded=false;
-        if(!runtime->continuationToken||GhostTrace::continuationStatus()!=1){
-            stopUnrecorded();runtime->fastLoad=runtime->fastSkip=false;return true;
+    if(!runtime||!runtime->continuationToken){
+        if(runtime)runtime->lastLoadRecorded=false;
+        if(capturing()){
+            // A legacy slot has no boundary to attach to, even during publication.
+            if(GhostTrace::continuationPending())stopUnrecorded();
+            else cancelActive();
         }
+        return true;
     }
-    if(!runtime||!runtime->continuationToken){if(runtime)runtime->lastLoadRecorded=false;if(capturing())cancelActive();return true;}Draft*d=find(runtime->state,runtime->continuationToken);
+    Draft*d=find(runtime->state,runtime->continuationToken);
     const unsigned scene=runtime->checkpoints.snapshot.scene;
-    if(!d||!GhostTrace::commitContinuation()){
-        if(runtime->fastLoad){stopUnrecorded();runtime->fastLoad=runtime->fastSkip=false;return true;}return false;}
-    d->identity.run=GhostTrace::continuationRun();runtime->continuedRun=d->identity.run;d->phase=CAPTURING;d->ownerToken=d->pbToken=d->saveSequence=d->error=0;d->completion={};
-    __builtin_memset(d->manifest,0,sizeof(d->manifest));runtime->session=true;runtime->scene=scene;
-    runtime->continuationToken=0;runtime->lastLoadRecorded=true;runtime->fastLoad=runtime->fastSkip=false;status="Ghost continuation recording";return true;
+    if(!d||!GhostTrace::commitContinuation())return false;
+    attachRestoredDraft(*d,GhostTrace::continuationRun(),scene);return true;
 }
-void noteContinuationAudio(unsigned actions){if(runtime&&runtime->continuationToken)runtime->checkpoints.restoreActions|=actions&7u;}
+void noteContinuationAudio(unsigned actions){if(runtime){runtime->ramAudio|=actions&7u;if(runtime->continuationToken)runtime->checkpoints.restoreActions|=actions&7u;}}
 bool checkpointLoadPending(){return runtime&&runtime->continuationToken!=0;}
 void cancelCheckpointLoad(){
-    if(runtime&&runtime->fastLoad){if(runtime->continuationToken)stopUnrecorded();runtime->fastLoad=runtime->fastSkip=false;return;}
     if(!runtime||!runtime->continuationToken)return;
-    const bool unchanged=runtime->checkpoints.phase==GhostTrace::FORK_FENCE;
     GhostTrace::cancelContinuation();Draft*d=find(runtime->state,runtime->continuationToken);
-    if(d&&!(unchanged&&d->phase==CAPTURING&&d->identity.run==GhostTrace::ownedRun()))
+    if(d&&!(d->phase==CAPTURING&&d->identity.run==GhostTrace::ownedRun()&&
+       (GhostTrace::recording()||runtime->checkpoints.phase==GhostTrace::FORK_QUEUE_IO)))
         failed(runtime->state,d->identity,MS_TRACE_BAD_SOURCE);
     runtime->continuationToken=0;
 }
@@ -388,9 +475,13 @@ bool importCheckpoint(const GhostTrace::CheckpointSnapshot&saved){
     status="Ghost checkpoint is unavailable";return false;
 }
 bool checkpointExport(GhostTrace::CheckpointSnapshot&saved){
-    if(saved.magic){status="Streamed ghost state export unavailable";return false;}
-    if(GhostTrace::checkpointExport(saved))return true;status=GhostTrace::checkpointReady(saved)==0?
-        "Waiting for ghost checkpoint storage":"Streamed ghost state export unavailable";return false;
+    if (!GhostTrace::checkpointValid(saved)) {
+        status = "Invalid ghost checkpoint";
+        return false;
+    }
+    // A portable archive cannot depend on a recording on this volume.
+    saved = {};
+    return true;
 }
 const char*statusText(){return status;}
 }

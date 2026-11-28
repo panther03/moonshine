@@ -5,6 +5,7 @@
 #include "ghost_storage.h"
 #define DOLPHIN_WEB_API_BASE (DOLPHIN_HTTPS_IMAGE_BASE+0xC0u)
 #define DOLPHIN_WEB_API_MAGIC 0x4D574231u
+#define DOLPHIN_WEB_API_VERSION 4u
 #define DOLPHIN_WEB_JSON_BASE (DOLPHIN_HTTPS_WORK_BASE+0x8000u)
 struct DolphinWebApi {
     unsigned magic,version,apiBytes;

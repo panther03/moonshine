@@ -10,6 +10,7 @@ from build_dolphin_https import checked_image
 FILES={"Apply-ISO.cmd":"tools/dolphin_online/Apply-ISO.cmd", "apply_patch.py":"tools/dolphin_online/apply_patch.py",
        "Setup-Dolphin.cmd":"tools/dolphin_online/Setup-Dolphin.cmd", "setup_dolphin_data.py":"scripts/setup_dolphin_data.py",
        "manage_data.py":"tools/dolphin_online/manage_data.py", "validate_ghost.py":"scripts/validate_ghost.py",
+       "msgt_card.py":"tools/dolphin_online/msgt_card.py", "inspect_msgt.py":"tools/ghost_trace/inspect_trace.py",
        "licenses/Moonshine.txt":"LICENSE", "licenses/miniz.txt":"vendor/miniz/LICENSE", "licenses/lz4.txt":"vendor/lz4/LICENSE",
        "licenses/BearSSL.txt":"launcher/third_party/bearssl/LICENSE.txt", "licenses/lwIP.txt":"vendor/lwip/COPYING",
        "licenses/Droid.txt":"data/fonts/Droid-LICENSE.txt", "licenses/NotoSansCJK.txt":"launcher/loader/data/OFL-NotoSansCJK.txt"}
@@ -48,8 +49,12 @@ security seeds and settings. To restore into a working data folder:
 Conflicting existing files are preserved and reported; they are never replaced.
 To import a website ghost (jp, us or pal is your running game's region):
   python manage_data.py import-ghost "Moonshine data" jp "run.smsghost"
-To share a personal ghost as an ordinary website-compatible file:
-  python manage_data.py export-ghost "path/to/ghost.gci" "run.smsghost"
+To share a personal ghost, use its original format. For a saved MSGT:
+  python manage_data.py export-ghost "path/to/ghost.gci" "run.msgt"
+To import a same-region Wii MSGT export into a personal profile:
+  python manage_data.py import-ghost "Moonshine data" jp "run.msgt" --profile 0
+An MSGT must fit in the 7.625 MiB replay buffer and the available card space.
+Use a .smsghost extension when exporting an older website-compatible ghost.
 The in-game Z / Export help button points to this offline export tool.
 No file tool needs to remain running while playing.
 

@@ -24,6 +24,7 @@ class FastAnyRouteTests(unittest.TestCase):
         parents = re.search(r"(?:constexpr|const) u8 kParentAreas\[\].*?\};", wheel, re.S).group(0)
         code = r'''
 #include "susamune/stage_loader.hxx"
+#include "susamune/iling_episodes.h"
 typedef unsigned long long u64;
 namespace Assist {enum {OTHER=1,KING_BOO_FRUIT=2,PETEY_NO_TORNADO=4,PETEY_ROUTE=8};}
 struct TGameSequence {
@@ -46,7 +47,7 @@ bool sPinnaEygRestart,sRunning,sAttemptReady,sAwaitingStageSetup,sTransitionPend
 bool sChildRetryContinuation,sSecretOnly,sRecordsEligible,sNativeIgt;
 bool sBowserNozzleShieldActive,sBowserNozzleShieldPending;
 s32 sSavedBowserNozzleFlag;LevelWarp::Dest sAttemptStart;
-u8 sFinishKind,sAssistReasons,sRejectionCause,sEpisodeChoices[21];int sSelectedEntry;u32 sAttemptSerial;
+u8 sFinishKind,sAssistReasons,sRejectionCause,sAlternateStart,sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT],sStartChoices[SUSAMUNE_IL_START_BYTES];int sSelectedEntry;u32 sAttemptSerial;
 u8 liveReasons;int recordStarts,recordInvalid,pbWrites,recordResults,splitResults,splitInvalid;
 namespace Records {
 enum GhostRaceSource{GHOST_RACE_NONE,GHOST_RACE_PERSONAL,GHOST_RACE_IMPORTED};
@@ -56,6 +57,9 @@ void onILResult(int,u8,s32,s32,bool,GhostRaceSource,s32,s32){++recordResults;}
 }
 namespace SplitStats {void invalidateAttempt(){++splitInvalid;}void onILAttemptStarted(int,bool){}
 void onILAttemptEnded(){}void onILResult(int,s32){++splitResults;}}
+namespace GhostReplayTest {void finished(){}}
+namespace FinishBreakdown {void finish(int,s32){}}
+namespace ReplaySession {bool blocksResults(){return false;}}
 namespace Ghost {enum{RACE_SOURCE_PERSONAL,RACE_SOURCE_IMPORTED};
 struct RaceContext{int ilEntry;u32 attemptSerial;int source;s32 targetQf,startingPbQf;};
 bool raceContext(RaceContext*){return false;}}
@@ -95,8 +99,10 @@ int expectedResultEntry();
                      "onILAttemptStarted", "onILResult", "invalidatePlaylistBest"):
             code += function(loader, name)
         code += "int expectedResultEntry(){return expectedStartEntry();}\n}\n"
-        for name in ("validEntry", "pbSlot", "sameDest", "parentOrSelf", "sameCourse",
-                     "isBonusShine", "selectedStart", "sessionStartChanged", "sceneMatches",
+        for name in ("validEntry", "pbSlot", "sameDest", "parentOrSelf", "sameCourse", "isBonusShine"):
+            code += function(il, name)
+        code += il[il.index("const u8 kPlazaScenarios"):il.index("bool acceptsSkipOrigin")]
+        for name in ("sceneMatches",
                      "entryFinish", "acceptsAnySelectedOrigin", "isPinnaOneRouteScene",
                      "isPinnaEightReturn", "acceptsSelectedOriginScene", "isInternalScene",
                      "entryForStartScene", "acceptsSkipOrigin", "fullRedsBaseShine",

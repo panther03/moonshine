@@ -59,6 +59,47 @@ API unsigned joinScenario(unsigned manual){
  CHECK(s.session.info.connected&&!stops&&s.connected&&s.own.secret==1234);
  return 0;
 }
+API unsigned incompatibleScenario(unsigned mode){
+ LiveInvites::State invites;
+ LiveInvites::reset(invites,1234,2);
+ auto peer=endpoint(2);
+ CHECK(LiveInvites::set(invites,0,{peer,3456}));
+ unsigned char packet[MSR_HEADER_BYTES+28]={};
+ MSRHeader h={};h.kind=MSR_HELLO;h.payloadBytes=28;h.timing=MSR_TIMING_60HZ;h.participant=1;
+ CHECK(MSREncodeHeader(packet,sizeof(packet),&h));
+ MSRWrite16(packet+4,7);MSRWrite32(packet+32,1234);
+ MSRWrite32(packet+40,1);packet[44]='A';
+ MSRHeader decoded;
+ CHECK(!MSRDecodeHeader(packet,sizeof(packet),&decoded));
+ unsigned length=sizeof(packet);
+ switch(mode){
+ case 1:peer=endpoint(3);break;
+ case 2:MSRWrite32(packet+32,1235);break;
+ case 3:MSRWrite16(packet+4,MSR_PROTOCOL);break;
+ case 4:MSRWrite16(packet+4,6);break;
+ case 5:packet[6]=MSR_ACCEPT;break;
+ case 6:packet[31]=1;break;
+ case 7:packet[30]=0;break;
+ case 8:packet[44]=0;break;
+ case 9:--length;break;
+ case 10:++length;break;
+ case 11:++peer.port;break;
+ case 12:invites.slots[0].punch.peers[0].endpoint.port=++peer.port;break;
+ }
+ const auto before=invites;
+ LiveInvites::noteIncompatibleHello(invites,peer,packet,length);
+ CHECK(invites.incompatibleMask==(mode==0?1:0));
+ auto preserved=invites;preserved.incompatibleMask=0;
+ CHECK(!memcmp(&preserved,&before,sizeof(invites)));
+ if(!mode){
+  CHECK(LiveInvites::connected(invites,peer)==0&&!invites.incompatibleMask);
+  LiveInvites::noteIncompatibleHello(invites,peer,packet,length);
+  CHECK(LiveInvites::set(invites,0,{endpoint(4),4567})&&!invites.incompatibleMask);
+  LiveInvites::noteIncompatibleHello(invites,peer,packet,length);
+  CHECK(!invites.incompatibleMask);
+ }
+ return 0;
+}
 API unsigned inviteScenario(unsigned scenario){
  LiveInvites::State invites;LiveInvites::reset(invites,1234,3);
  if(scenario==0){
@@ -138,6 +179,7 @@ class JoinRoutingTests(unittest.TestCase):
         cls.addClassCleanup(lambda: FreeLibrary(cls.lib._handle))
         cls.lib.joinScenario.argtypes = [C.c_uint]
         cls.lib.inviteScenario.argtypes = [C.c_uint]
+        cls.lib.incompatibleScenario.argtypes = [C.c_uint]
 
     def test_uninvited_peer_rejected_then_explicit_invites_keep_slots(self):
         self.assertEqual(self.lib.joinScenario(0), 0, 'failed harness line')
@@ -156,6 +198,11 @@ class JoinRoutingTests(unittest.TestCase):
 
     def test_changed_nat_port_stays_with_its_guest(self):
         self.assertEqual(self.lib.inviteScenario(2), 0)
+
+    def test_only_exact_invited_protocol_seven_hello_with_room_pin_is_diagnosed(self):
+        for mode in range(13):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.lib.incompatibleScenario(mode), 0)
 
     def test_wrong_room_secret_cannot_change_pending_invite(self):
         self.assertEqual(self.lib.inviteScenario(3), 0)

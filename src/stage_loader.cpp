@@ -18,6 +18,11 @@
 #include "susamune/qft_timer.hxx"
 #include "susamune/settings.hxx"
 #include "susamune/susamune_cfg.h"
+#include "susamune/stage_playlist_extra.h"
+#if IS_EMULATOR
+#include "Dolphin/CARD.h"
+#include "susamune/dolphin_files.hxx"
+#endif
 #include "susamune/warp_wheel.hxx"
 #if TIMEWARP_LIVE_RACING
 #include "susamune/live_playlist.hxx"
@@ -66,7 +71,9 @@ enum ModalState {
 enum {
     kRetryDelayFrames = 90,
     kResultDisplayFrames = 240,
-    kModalMask = JUTGamePad::A | JUTGamePad::B | JUTGamePad::START,
+    kModalMask = JUTGamePad::A | JUTGamePad::B | JUTGamePad::START |
+                 JUTGamePad::L | JUTGamePad::R,
+    kSplitPageRows = 10,
     kPlaylistSaveTimeoutFrames = 30 * 15,
     kShinePublishLatchFrames = 30,
     kShineDemoLatchFrames = 60 * 5,
@@ -108,6 +115,7 @@ enum PlaylistSaveKind {
     PLAYLIST_SAVE_MAINTENANCE,
     PLAYLIST_SAVE_CUSTOM,
     PLAYLIST_SAVE_BEST,
+    PLAYLIST_SAVE_READ,
 };
 u8 sPlaylistSaveKind;
 u8 sPlaylistPendingDraftId;
@@ -184,6 +192,20 @@ static_assert(sizeof(StageLoaderRuntime) <= SUSAMUNE_STAGE_LOADER_RUNTIME_SIZE,
               "Stage Loader runtime exceeds its MEM2 window");
 static_assert(sizeof(StageLoaderQueues) == SUSAMUNE_STAGE_LOADER_QUEUE_SIZE,
               "Stage Loader queues must exactly fill their MEM2 window");
+
+struct PlaylistState {
+    SusamunePlaylistExtra mailbox;
+    SusamunePlaylistSplits current, prior;
+    u32 variant, page;
+    bool extras;
+};
+static_assert(sizeof(PlaylistState) <= 0x800u, "playlist scratch exceeds its gap");
+#if IS_EMULATOR
+#define PLAYLIST_PPC_BASE (SUSAMUNE_DOLPHIN_SPLIT_STATS_PPC_BASE + SUSAMUNE_PLAYLIST_EXTRA_OFFSET)
+#else
+#define PLAYLIST_PPC_BASE SUSAMUNE_PLAYLIST_EXTRA_PPC_BASE
+#endif
+#define sPlaylist (*reinterpret_cast<PlaylistState *>(PLAYLIST_PPC_BASE))
 
 bool actionAt(const u8 *bits, int position) {
     return position >= 0 && position < StageLoader::QUEUE_CAPACITY &&
@@ -303,6 +325,9 @@ void resetSession() {
 #if TIMEWARP_LIVE_RACING
     sOnlinePlan = nullptr;
 #endif
+    sPlaylist.page = sPlaylist.variant = 0;
+    sPlaylist.prior.key = 0;
+    memset(&sPlaylist.current, 0, sizeof(sPlaylist.current));
     sRuntime.practiceLoaded = 0;
     sRuntime.totalObservedActiveQf = 0;
     sRuntime.completedQfTotal = 0;
@@ -367,6 +392,23 @@ bool validPlaylistMailbox(
            playlists->actionSchema == SUSAMUNE_STAGE_PLAYLIST_ACTION_SCHEMA;
 }
 
+void acceptPlaylistSplits() {
+    const auto &record = sPlaylist.mailbox.splits;
+    if (!SusamunePlaylistSplitsValid(&record, sPlaylist.current.key, sRuntime.activeCount) ||
+        (!sPlaylist.variant && record.qf[record.count - 1] != sRuntime.priorPlaylistBestQf))
+        return;
+    sPlaylist.prior = record;
+    if (sPlaylist.variant) sRuntime.priorPlaylistBestQf = record.qf[record.count - 1];
+}
+
+bool reconcileBuiltinHashes(volatile SusamuneStagePlaylistsCfg *playlists);
+#if IS_EMULATOR
+#include "stage_playlist_dolphin.inc"
+#define PLAYLIST_CFG_PTR (&sDolphinPlaylists.live.cfg)
+#else
+#define PLAYLIST_CFG_PTR SUSAMUNE_STAGE_PLAYLIST_PPC_PTR
+#endif
+
 void storePlaylistPayload(volatile SusamuneStagePlaylistsCfg *playlists) {
     DCStoreRange((void *)playlists->counts,
                  sizeof(*playlists) -
@@ -374,13 +416,17 @@ void storePlaylistPayload(volatile SusamuneStagePlaylistsCfg *playlists) {
 }
 
 bool publishPlaylistSave(PlaylistSaveKind kind) {
-#if IS_EMULATOR
-    (void)kind;
-    return false;
-#else
     if (!sPlaylistsAvailable || sPlaylistSavePending) return false;
+#if IS_EMULATOR
+    return publishDolphinPlaylist(kind);
+#else
     volatile SusamuneStagePlaylistsCfg *playlists =
         SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
+    if (sPlaylist.extras) {
+        if (kind != PLAYLIST_SAVE_READ && kind != PLAYLIST_SAVE_BEST)
+            sPlaylist.mailbox.operation = SUSAMUNE_PLAYLIST_EXTRA_SAVE;
+        DCStoreRange(&sPlaylist.mailbox, sizeof(sPlaylist.mailbox));
+    }
     storePlaylistPayload(playlists);
     sPlaylistSaveSeq++;
     playlists->saveSeq = sPlaylistSaveSeq;
@@ -417,10 +463,15 @@ void initPlaylistPersistence() {
     sPlaylistLastError = 0;
     sPlaylistsAvailable = false;
     sPlaylistSavePending = false;
+    sPlaylist.extras = false;
+    sPlaylist.page = sPlaylist.variant = 0;
+    sPlaylist.prior.key = sPlaylist.current.key = 0;
     sPlaylistSaveKind = PLAYLIST_SAVE_NONE;
     sPlaylistPendingDraftId = kInvalidPlaylistId;
     sPlaylistPendingDraftHash = 0;
-#if !IS_EMULATOR
+#if IS_EMULATOR
+    memset(&sDolphinPlaylists, 0, sizeof(sDolphinPlaylists));
+#else
     volatile SusamuneCfg *cfg = SUSAMUNE_CFG_PPC_PTR;
     DCInvalidateRange((void *)cfg, 32);
     if (cfg->magic != SUSAMUNE_CFG_MAGIC ||
@@ -438,6 +489,8 @@ void initPlaylistPersistence() {
     }
     sPlaylistSaveSeq = playlists->saveSeq;
     sPlaylistsAvailable = true;
+    sPlaylist.extras = (playlists->flags & SUSAMUNE_PLAYLIST_EXTRA_FLAG) != 0;
+    if (sPlaylist.extras) DCInvalidateRange(&sPlaylist.mailbox, sizeof(sPlaylist.mailbox));
     if (playlists->ackSeq != playlists->saveSeq) {
         // V1 migration already owns the immutable payload until this ACK.
         sPlaylistSavePending = true;
@@ -448,8 +501,12 @@ void initPlaylistPersistence() {
 #endif
 }
 
+void finishPlaylistBest();
+
 void pollPlaylistSave() {
-#if !IS_EMULATOR
+#if IS_EMULATOR
+    pollDolphinPlaylists();
+#else
     if (!sPlaylistSavePending) return;
     volatile SusamuneStagePlaylistsCfg *playlists =
         SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
@@ -460,6 +517,13 @@ void pollPlaylistSave() {
         sPlaylistWaitFrames = 0;
         sPlaylistLastError = playlists->status;
         sPlaylistSaveKind = PLAYLIST_SAVE_NONE;
+        if (kind == PLAYLIST_SAVE_READ) {
+            DCInvalidateRange(&sPlaylist.mailbox, sizeof(sPlaylist.mailbox));
+            if (!sPlaylistLastError) acceptPlaylistSplits();
+            if (sRuntime.finalPlaylistQf != SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET)
+                finishPlaylistBest();
+            return;
+        }
         if (sPlaylistLastError != 0) {
             // The staged payload is no longer an acknowledged view of disk.
             // Reboot can safely recover the last valid V2 generation.
@@ -605,28 +669,8 @@ bool requestCurrent() {
 }
 
 bool requestCurrentPostSave() {
-    const int entry = expectedStartEntry();
-    if (entry < 0 || entry >= ILing::count()) return false;
-
-    sRuntime.state = STATE_REQUESTING;
-    const bool requested =
-#if TIMEWARP_LIVE_RACING
-        sOnlinePlan ? WarpWheel::requestOnlineILStart(entry, sOnlinePlan->items[sRuntime.activeIndex].episode & 7u) :
-#endif
-        WarpWheel::requestILStart(entry);
-    if (!requested) {
-        sRuntime.state = STATE_BLOCKED;
-        sRuntime.outcome = OUTCOME_WARPS_DISABLED;
-        sRuntime.lastEntry = (u8)entry;
-        sRuntime.lastQf = -1;
-        sRuntime.displayFrames = kResultDisplayFrames;
-        sRuntime.holdingDeparture = 0;
-        return false;
-    }
-    if (sRuntime.state == STATE_REQUESTING) {
-        sRuntime.state = STATE_WAITING_POST_SAVE;
-    }
-    sRuntime.holdingDeparture = 0;
+    if (!requestCurrent()) return false;
+    if (sRuntime.state == STATE_WAITING) sRuntime.state = STATE_WAITING_POST_SAVE;
     return true;
 }
 
@@ -692,16 +736,27 @@ void finishPlaylistBest() {
         return;
     }
 
-#if !IS_EMULATOR
-    volatile SusamuneStagePlaylistsCfg *playlists =
-        SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
+    volatile SusamuneStagePlaylistsCfg *playlists = PLAYLIST_CFG_PTR;
     const u8 id = sRuntime.activePlaylistId;
     // Identity changes are committed separately with all regional bests
     // cleared. Never combine that migration with a newly earned best.
     if (playlists->contentHashes[id] != sRuntime.activePlaylistHash) return;
-    playlists->bestQf[kPlaylistRegion][id] = sRuntime.finalPlaylistQf;
+    auto &extra = sPlaylist.mailbox;
+    if (sPlaylist.extras) {
+        auto &split = sPlaylist.current;
+        split.count = sRuntime.activeCount;
+        split.checksum = SusamunePlaylistSplitChecksum(&split);
+        if (!SusamunePlaylistSplitsValid(&split, split.key, split.count)) return;
+        extra.operation = SUSAMUNE_PLAYLIST_EXTRA_BEST;
+        extra.key = split.key;
+        extra.count = split.count;
+        extra.index = (kPlaylistRegion * SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT + id) * 2u + (sPlaylist.variant != 0);
+        extra.splits = split;
+    } else if (sPlaylist.variant) {
+        return;
+    }
+    if (!sPlaylist.variant) playlists->bestQf[kPlaylistRegion][id] = sRuntime.finalPlaylistQf;
     publishPlaylistSave(PLAYLIST_SAVE_BEST);
-#endif
 }
 
 void queueSuccess(int resultEntry, s32 qf) {
@@ -740,8 +795,12 @@ void queueSuccess(int resultEntry, s32 qf) {
         return;
     }
 
+    if (sRuntime.activeIndex < sRuntime.activeCount) {
+        if (sRuntime.totalObservedActiveQf < SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET)
+            sPlaylist.current.qf[sRuntime.activeIndex] = (u32)sRuntime.totalObservedActiveQf;
+        sRuntime.activeIndex++;
+    }
     if (sRuntime.progress < sRuntime.activeCount) sRuntime.progress++;
-    if (sRuntime.activeIndex < sRuntime.activeCount) sRuntime.activeIndex++;
     if (sRuntime.activeIndex >= sRuntime.activeCount) {
         sRuntime.retryFrames = 0;
         sRuntime.state = STATE_COMPLETE;
@@ -781,6 +840,14 @@ void updateModal() {
     }
     const u16 pressed = (u16)(current & ~sRuntime.modalPrevious);
     sRuntime.modalPrevious = current;
+    if (pressed & (JUTGamePad::L | JUTGamePad::R)) {
+        if (sRuntime.mode == StageLoader::MODE_LOADER && sRuntime.state == STATE_COMPLETE) {
+            const u32 pages = 1 + (sRuntime.activeCount + kSplitPageRows - 1) / kSplitPageRows;
+            const u32 step = pressed & JUTGamePad::R ? 1 : pages - 1;
+            sPlaylist.page = (sPlaylist.page + step) % pages;
+        }
+        return;
+    }
     if (!pressed) return;
 
     sRuntime.modalState = MODAL_NONE;
@@ -839,6 +906,13 @@ u32 completionPercent() {
                  sRuntime.attempts);
 }
 
+void formatDelta(u32 observed, u32 prior, char *out, u32 size) {
+    const bool faster = observed < prior;
+    char time[24];
+    formatDuration(faster ? prior - observed : observed - prior, time, sizeof(time));
+    snprintf(out, size, "%c%s", faster ? '-' : '+', time);
+}
+
 void formatPlaylistDelta(char *out, u32 size) {
     if (sRuntime.activePlaylistId >= SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT ||
         !sPlaylistsAvailable) {
@@ -858,14 +932,28 @@ void formatPlaylistDelta(char *out, u32 size) {
         strcpy(out, "--");
         return;
     }
-    const bool faster = sRuntime.finalPlaylistQf <
-                        sRuntime.priorPlaylistBestQf;
-    const u32 difference = faster
-        ? sRuntime.priorPlaylistBestQf - sRuntime.finalPlaylistQf
-        : sRuntime.finalPlaylistQf - sRuntime.priorPlaylistBestQf;
-    char time[24];
-    formatDuration(difference, time, sizeof(time));
-    snprintf(out, size, "%c%s", faster ? '-' : '+', time);
+    formatDelta(sRuntime.finalPlaylistQf, sRuntime.priorPlaylistBestQf, out, size);
+}
+
+void drawPlaylistSplits(Menu *menu, int y) {
+    const u32 first = (sPlaylist.page - 1) * kSplitPageRows;
+    const u32 limit = first + kSplitPageRows;
+    const bool comparable = sRuntime.playlistPbEligible && sPlaylist.prior.key != 0;
+    for (u32 i = first; i < limit && i < sRuntime.activeCount; ++i, y += 23) {
+        char title[40], time[24], delta[26];
+        const u32 qf = sPlaylist.current.qf[i];
+        snprintf(title, sizeof(title), "%u. %s", (unsigned)i + 1, ILing::shortLabel(sQueues.active[i]));
+        if (qf) formatDuration(qf, time, sizeof(time));
+        else strcpy(time, "--");
+        if (comparable && qf) formatDelta(qf, sPlaylist.prior.qf[i], delta, sizeof(delta));
+        else strcpy(delta, "--");
+        const Color dim(200, 206, 220, 255);
+        menu->drawText(title, 108, y, 12, 12, dim);
+        menu->drawText(time, 407 - Menu::textWidth(time, 12), y, 12, 12, dim);
+        menu->drawText(delta, 532 - Menu::textWidth(delta, 12), y, 12, 12,
+                       delta[0] == '+' && sPlaylist.prior.qf[i] != qf
+                           ? Color(245, 95, 85, 255) : Color(120, 220, 150, 255));
+    }
 }
 
 void drawFinalModal(Menu *menu) {
@@ -891,9 +979,9 @@ void drawFinalModal(Menu *menu) {
                 sRuntime.activePlaylistId);
         } else if (sRuntime.activePlaylistId <
                    SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT) {
-            snprintf(playlistName, sizeof(playlistName), "Custom %u",
-                     (unsigned)(sRuntime.activePlaylistId -
-                                StageLoader::BUILTIN_PLAYLIST_COUNT + 1));
+            StageLoader::customPlaylistName(sRuntime.activePlaylistId -
+                                           StageLoader::BUILTIN_PLAYLIST_COUNT,
+                                           playlistName, sizeof(playlistName));
             route = playlistName;
         } else {
             route = "Unsaved playlist";
@@ -907,6 +995,9 @@ void drawFinalModal(Menu *menu) {
                    y + 48, routeSize, routeSize,
                    Color(120, 220, 150, 255));
 
+    if (loader && sPlaylist.page) {
+        drawPlaylistSplits(menu, y + 75);
+    } else {
     char target[32];
     if (loader) {
         snprintf(target, sizeof(target), "Playlist: %u levels",
@@ -984,7 +1075,9 @@ void drawFinalModal(Menu *menu) {
         drawModalRow(menu, rowY, "Golds", "--");
     }
 
-    const char *hint = "A / B / START  Continue";
+    }
+    const char *hint = loader ? "L / R  Splits   A / B  Continue"
+                              : "A / B / START  Continue";
     menu->drawText(hint, 320 - Menu::textWidth(hint, 12) / 2,
                    y + h - 25, 12, 12, Color(104, 114, 136, 255));
 }
@@ -1212,16 +1305,12 @@ bool loadBuiltinPlaylist(int preset) {
 }
 
 bool loadCustomPlaylist(int slot) {
-#if IS_EMULATOR
-    (void)slot;
-    return false;
-#else
     if (!sPlaylistsAvailable || slot < 0 ||
         slot >= CUSTOM_PLAYLIST_COUNT) {
         return false;
     }
     volatile SusamuneStagePlaylistsCfg *playlists =
-        SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
+        PLAYLIST_CFG_PTR;
     const u8 count = playlists->counts[slot];
     if (count > QUEUE_CAPACITY) return false;
     for (u8 i = 0; i < count; i++) {
@@ -1238,23 +1327,30 @@ bool loadCustomPlaylist(int slot) {
     sRuntime.draftPlaylistHash =
         playlists->contentHashes[sRuntime.draftPlaylistId];
     return true;
-#endif
 }
 
 bool saveCustomPlaylist(int slot) {
-#if IS_EMULATOR
-    (void)slot;
-    return false;
-#else
     if (!sPlaylistsAvailable || sPlaylistSavePending ||
-        sRuntime.state != STATE_INACTIVE ||
-        sRuntime.draftCount == 0 || slot < 0 ||
+        sRuntime.state != STATE_INACTIVE || slot < 0 ||
         slot >= CUSTOM_PLAYLIST_COUNT) {
         return false;
     }
     volatile SusamuneStagePlaylistsCfg *playlists =
-        SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
+        PLAYLIST_CFG_PTR;
+    const u8 id = (u8)(BUILTIN_PLAYLIST_COUNT + slot);
+    if (playlists->counts[slot] == sRuntime.draftCount &&
+        (!sPlaylist.extras || sRuntime.draftCount || !sPlaylist.mailbox.labels.names[slot][0]) &&
+        memcmp((const void *)playlists->entries[slot], sQueues.draft, sRuntime.draftCount) == 0 &&
+        memcmp((const void *)playlists->actions[slot], sQueues.draftActions,
+               sizeof(sQueues.draftActions)) == 0) {
+        // An unchanged save keeps the existing route identity and its bests.
+        sRuntime.draftPlaylistId = id;
+        sRuntime.draftPlaylistHash = playlists->contentHashes[id];
+        return true;
+    }
     playlists->counts[slot] = sRuntime.draftCount;
+    if (sPlaylist.extras && !sRuntime.draftCount)
+        memset(sPlaylist.mailbox.labels.names[slot], 0, SUSAMUNE_PLAYLIST_NAME_BYTES);
     memset((void *)playlists->entries[slot], 0,
            sizeof(playlists->entries[slot]));
     memcpy((void *)playlists->entries[slot], sQueues.draft,
@@ -1262,7 +1358,6 @@ bool saveCustomPlaylist(int slot) {
     memcpy((void *)playlists->actions[slot], sQueues.draftActions,
            sizeof(playlists->actions[slot]));
     playlists->revisions[slot]++;
-    const u8 id = (u8)(BUILTIN_PLAYLIST_COUNT + slot);
     const u32 hash = playlistContentHash(
         id, playlists->revisions[slot], sRuntime.draftCount,
         sQueues.draft, sQueues.draftActions);
@@ -1278,7 +1373,26 @@ bool saveCustomPlaylist(int slot) {
     sPlaylistPendingDraftId = id;
     sPlaylistPendingDraftHash = hash;
     return publishPlaylistSave(PLAYLIST_SAVE_CUSTOM);
-#endif
+}
+
+bool renameCustomPlaylist(int slot, const char *name) {
+    if (!sPlaylistsAvailable || !sPlaylist.extras || sPlaylistSavePending ||
+        sRuntime.state != STATE_INACTIVE || customPlaylistEntryCount(slot) <= 0 ||
+        !name || strlen(name) >= SUSAMUNE_PLAYLIST_NAME_BYTES)
+        return false;
+    auto &label = sPlaylist.mailbox.labels.names[slot];
+    memset(label, 0, sizeof(label));
+    strcpy(label, name);
+    return publishPlaylistSave(PLAYLIST_SAVE_MAINTENANCE);
+}
+
+void customPlaylistName(int slot, char *name, u32 capacity) {
+    if (!name || !capacity) return;
+    if (sPlaylist.extras && slot >= 0 && slot < CUSTOM_PLAYLIST_COUNT &&
+        sPlaylist.mailbox.labels.names[slot][0])
+        snprintf(name, capacity, "%s", sPlaylist.mailbox.labels.names[slot]);
+    else
+        snprintf(name, capacity, "Custom %u", (unsigned)slot + 1);
 }
 
 bool customPlaylistsAvailable() {
@@ -1290,17 +1404,12 @@ bool customPlaylistSavePending() {
 }
 
 int customPlaylistEntryCount(int slot) {
-#if IS_EMULATOR
-    (void)slot;
-    return -1;
-#else
     if (!sPlaylistsAvailable || slot < 0 ||
         slot >= CUSTOM_PLAYLIST_COUNT) {
         return -1;
     }
-    const u8 count = SUSAMUNE_STAGE_PLAYLIST_PPC_PTR->counts[slot];
+    const u8 count = PLAYLIST_CFG_PTR->counts[slot];
     return count <= QUEUE_CAPACITY ? count : -1;
-#endif
 }
 
 u32 customPlaylistLastError() {
@@ -1367,20 +1476,34 @@ bool startLoader() {
     sRuntime.activePlaylistId = playlistId;
     sRuntime.activePlaylistHash = playlistHash;
     sRuntime.playlistPbEligible = 1;
-#if !IS_EMULATOR
+    u32 key = playlistHash;
+    for (u8 i = 0; i < count; ++i) {
+        const u32 variant = ILing::selectedStartKey(sQueues.active[i]);
+        key = playlistHashWord(key, variant);
+        sPlaylist.variant |= variant;
+    }
+    if (!sPlaylist.variant) key = playlistHash;
+    sPlaylist.current.key = key ? key : 1u;
     if (sPlaylistsAvailable &&
         playlistId < SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT) {
         volatile SusamuneStagePlaylistsCfg *playlists =
-            SUSAMUNE_STAGE_PLAYLIST_PPC_PTR;
-        if (playlists->contentHashes[playlistId] == playlistHash) {
-            sRuntime.priorPlaylistBestQf =
-                playlists->bestQf[kPlaylistRegion][playlistId];
-        }
+            PLAYLIST_CFG_PTR;
+        if (!sPlaylist.variant && playlists->contentHashes[playlistId] == playlistHash)
+            sRuntime.priorPlaylistBestQf = playlists->bestQf[kPlaylistRegion][playlistId];
     }
-#endif
-    if (requestCurrent()) return true;
-    resetSession();
-    return false;
+    if (!requestCurrent()) {
+        resetSession();
+        return false;
+    }
+    if (sPlaylistsAvailable && sPlaylist.extras && playlistId < SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT) {
+        auto &extra = sPlaylist.mailbox;
+        extra.operation = SUSAMUNE_PLAYLIST_EXTRA_READ;
+        extra.key = sPlaylist.current.key;
+        extra.count = count;
+        extra.index = (kPlaylistRegion * SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT + playlistId) * 2u + (sPlaylist.variant != 0);
+        publishPlaylistSave(PLAYLIST_SAVE_READ);
+    }
+    return true;
 }
 
 bool startStreak(int entry, u16 finishes, s32 targetQf) {
@@ -1447,16 +1570,6 @@ bool resultPending() {
 
 bool departureResultPending() {
     return resultPending() || shinePublishPending();
-}
-
-bool fastTextSuppressed() {
-    return sRuntime.state != STATE_INACTIVE &&
-           sRuntime.state != STATE_COMPLETE &&
-           sRuntime.state != STATE_BLOCKED &&
-           sRuntime.activeIndex < sRuntime.activeCount &&
-           expectedStartEntry() ==
-               SUSAMUNE_STAGE_PLAYLIST_ACTION_PIANTA_5 &&
-           actionAt(sRuntime.activeActions, sRuntime.activeIndex);
 }
 
 bool fastAnyStart(int entry) {
@@ -1693,6 +1806,25 @@ void invalidatePlaylistBest() {
     if (sRuntime.mode == MODE_LOADER && sRuntime.state != STATE_INACTIVE) {
         sRuntime.playlistPbEligible = 0;
     }
+}
+
+bool shineDelta(u32 &currentQf, u32 &priorQf, bool &gold) {
+    const unsigned index = sRuntime.activeIndex - 1u;
+    if (sRuntime.mode != MODE_LOADER || sRuntime.state == STATE_INACTIVE ||
+        sRuntime.outcome != OUTCOME_SUCCESS || !sRuntime.displayFrames ||
+        !sRuntime.playlistPbEligible || index >= sRuntime.activeCount)
+        return false;
+
+    currentQf = sPlaylist.current.qf[index];
+    if (!currentQf) return false;
+
+    const bool final = index + 1 == sRuntime.activeCount;
+    // Older journals can have a route PB without its intermediate splits.
+    priorQf = final ? sRuntime.priorPlaylistBestQf : SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET;
+    if (sPlaylist.prior.key)
+        priorQf = sPlaylist.prior.qf[index];
+    gold = final && priorQf != SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET && currentQf < priorQf;
+    return true;
 }
 
 void draw(Menu *menu) {

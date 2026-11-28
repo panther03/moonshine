@@ -12,6 +12,48 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class MetadataLayoutTests(unittest.TestCase):
+    def test_custom_format_uses_one_draw_pass_when_background_is_hidden(self):
+        def trace(alpha, padding):
+            self.assertEqual(self.lib.renderCustom(alpha, padding), 2)
+            rows = [(self.lib.drawnText(i), self.lib.get(i, 1), self.lib.get(i, 3))
+                    for i in range(2)]
+            background = [self.lib.get(-1, i) for i in range(4)]
+            return rows, background, self.lib.work(0)
+
+        rows = [(b"1", 8, 0), (b"--", 26, 4)]
+        self.assertEqual(trace(0, 2), (rows, [0, 0, 0, 0], 4))
+        self.assertEqual(trace(100, 255), (rows, [0, 0, 0, 0], 4))
+        self.assertEqual(trace(100, 2), (rows, [2, 6, 34, 40], 6))
+
+    def test_order_round_trips_all_fields_and_rejects_out_of_range(self):
+        import random
+        rng = random.Random(86)
+        data = (C.c_ubyte * 19)(*range(19))
+        packed = (C.c_ubyte * 8)()
+        restored = (C.c_ubyte * 19)()
+        self.lib.packOrder(data, packed)
+        self.assertEqual(bytes(packed), bytes(8))
+        for _ in range(256):
+            order = list(range(19))
+            rng.shuffle(order)
+            self.lib.packOrder((C.c_ubyte * 19)(*order), packed)
+            self.lib.unpackOrder(packed, restored)
+            self.assertEqual(list(restored), order)
+        self.lib.unpackOrder((C.c_ubyte * 8)(*([255] * 8)), restored)
+        self.assertEqual(list(restored), list(range(19)))
+
+    def test_reorder_keeps_field_colours_in_both_layouts(self):
+        for vertical in (0, 1):
+            args = (7, 0, 1, 2, 6, 0, 12, 0, 0, 2, 2, vertical, 0, 255, 0, 0xffff)
+            self.lib.render(*args)
+            original = [self.lib.get(i,3) for i in (0,2,4)]
+            self.lib.reverseOrder(1)
+            try:
+                self.lib.render(*args)
+                self.assertEqual([self.lib.get(i,3) for i in (0,2,4)], original[::-1])
+            finally:
+                self.lib.reverseOrder(0)
+
     @classmethod
     def setUpClass(cls):
         compiler = ROOT / "toolchain/clang++.exe"
@@ -26,10 +68,11 @@ class MetadataLayoutTests(unittest.TestCase):
         structs = "\n".join(source[source.index(s):source.index("};", source.index(s)) + 2] for s in (
             "struct LayoutOptions {", "struct HorizontalMetrics {"))
         funcs = "\n".join(function_source(path, s) for s in (
-            "inline int clampi(", "LayoutOptions layoutOptions(", "int lineHeight(",
+            "inline int clampi(", "u16 packDisplayFields(", "u8 unpackDecimalMode(",
+            "LayoutOptions layoutOptions(", "int lineHeight(",
             "int fieldPrecision(", "const char *fieldLabel(",
-            "void drawBackground(", "int labelValueOffset(", "void drawStandard(",
-            "bool horizontalWrap(",
+            "bool hasBackground(", "void drawBackground(", "void drawCustom(", "int labelValueOffset(", "void fieldSlots(", "void drawFieldValue(", "void drawStandard(",
+            "bool horizontalWrap(", "void wrapHorizontalRows(",
             "HorizontalMetrics horizontalMetrics(", "void drawStandardHorizontal("))
         methods = "\n".join(function_source(path, s) for s in (
             "void MetadataDisplay::adoptStyle(", "void MetadataDisplay::stageStyleInto("))
@@ -41,10 +84,11 @@ class MetadataLayoutTests(unittest.TestCase):
             "static void EmitMetadataStyleU8(", "static void EmitMetadataDisplaySection("))
         shim = r'''
 #include "susamune/susamune_cfg.h"
+#include "susamune/metadata_order.hxx"
 typedef unsigned char u8;typedef unsigned short u16;typedef unsigned u32;
 struct Color { Color(int,int,int,int) {} };
 struct CreationStyle { u16 x,y;u8 scale,textA,bgR,bgG,bgB,bgA,textBrightness,padding; };
-struct MetadataDisplayLiveCfg { unsigned fieldMask,labelMode; };
+struct MetadataDisplayLiveCfg { unsigned fieldMask,labelMode; unsigned char order[19],decimalMode; };
 struct Values { char text[19][32]; };
 namespace MetadataValues { const char *label(unsigned,bool) {return "Extra";} }
 static const int kSafeRight=624,kSafeBottom=456;
@@ -55,6 +99,7 @@ extern "C" void *memset(void *d,int v,unsigned long long n) {
     for(unsigned long long i=0;i<n;i++)((char*)d)[i]=(char)v;return d;
 }
 int length(const char *s) { int n=0;while(s[n])n++;return n; }
+unsigned strlen(const char *s) { return length(s); }
 int strcmp(const char *a,const char *b) {
     while(*a&&*a==*b){a++;b++;}return (u8)*a-(u8)*b;
 }
@@ -81,16 +126,18 @@ void Emit(FIL *f,int *,const char *s,u32 length) {
 }
 void EmitStr(FIL *f,int *err,const char *s) { Emit(f,err,s,length(s)); }
 static char MetadataDisplaySection[32];
+static unsigned formats, prefixes;
 static SusamuneCfg iniCfg;
 int snprintf(char *out,unsigned cap,const char *,...) {
+    ++prefixes;
     __builtin_va_list a;__builtin_va_start(a,cap);
     const char *s=__builtin_va_arg(a,const char*);unsigned n=0;
     while(*s && n+1<cap)out[n++]=*s++;
     if(n+1<cap)out[n++]=':';if(n+1<cap)out[n++]=' ';out[n]=0;
     __builtin_va_end(a);return n;
 }
-struct Draw { int x,y,width,slot; };
-static Draw calls[64];static int count,bgx,bgy,bgw,bgh;
+struct Draw { int x,y,width,slot,limit,selected,size; char text[48]; };
+static Draw calls[64];static int count,bgx,bgy,bgw,bgh;static bool reversed;
 struct Menu {
     static int textWidth(const char *s,int size) {
         int w=0;while(*s) { w+=*s=='1'?size/3:(*s==' '||*s==':'?size/2:size);s++; }return w;
@@ -99,9 +146,11 @@ struct Menu {
 };
 namespace Creation {
 int glyphCount(const char *s) { return length(s); }
-void drawTextLine(Menu*,const CreationStyle&,const u8(*)[3],int,
-    const char *s,int x,int y,int size,u16 slot,bool,u16) {
-    calls[count++]={x,y,Menu::textWidth(s,size),slot};
+void drawTextLine(Menu*,const CreationStyle&,const u8(*)[3],int limit,
+    const char *s,int x,int y,int size,u16 slot,bool,u16 selected) {
+    auto &draw = calls[count++];
+    draw={x,y,Menu::textWidth(s,size),slot,limit,selected,size,{}};
+    for(int i=0;s[i]&&i<47;i++)draw.text[i]=s[i];
 }
 }
 class MetadataDisplay {
@@ -117,7 +166,12 @@ void stageStyleInto(volatile SusamuneMetadataStyleCfg*)const;
 unsigned fieldBit(int i) { return 1u<<i; }
 Values editorValues();
 void formatValue(char *out,u32 cap,int field,int,const Values &v) {
+    ++formats;
     unsigned n=0;while(v.text[field][n]&&n+1<cap) { out[n]=v.text[field][n];n++; }out[n]=0;
+}
+bool formatCustomLine(const char *,u32 n,const Values &values,u32 &pos,char *out,int cap) {
+    formatValue(out,cap,pos++,0,values);
+    return pos<n;
 }
 '''
         # This printf shim needs only the prefix format used by layout functions.
@@ -134,21 +188,42 @@ void MetadataDisplay::clampLayout() {
 }
 extern "C" __declspec(dllexport) int render(unsigned mask,int editing,int compact,
     int columns,int gap,int rowGap,int size,int x,int y,int digits,
-    int valueGap,int vertical,int labels) {
+    int valueGap,int vertical,int labels,int alpha,int padding,int selected) {
     Values v=editing?editorValues():Values{};
-    if(!editing)for(int i=0;i<19;i++)for(int j=0;j<digits;j++)v.text[i][j]='1';
+    if(!editing)for(int i=0;i<19;i++) {
+        if(digits<0){v.text[i][0]='-';v.text[i][1]='-';}
+        else for(int j=0;j<digits;j++)v.text[i][j]='1';
+    }
     MetadataDisplayLiveCfg cfg={mask,(unsigned)labels};CreationStyle style={};
-    style.x=(u16)x;style.y=(u16)y;style.padding=0;style.bgA=255;
+    for (int i=0;i<19;++i)cfg.order[i]=reversed?18-i:i;
+    style.x=(u16)x;style.y=(u16)y;style.padding=(u8)padding;style.bgA=(u8)alpha;
     LayoutOptions options=layoutOptions((u8)gap,(u8)rowGap,(u8)columns,compact!=0,(u8)valueGap);
-    count=bgx=bgy=bgw=bgh=0;Menu menu;
-    if(vertical)drawStandard(&menu,cfg,style,0,v,editing!=0,size,size+3,0xffff,options.valueGap);
-    else drawStandardHorizontal(&menu,cfg,style,0,v,editing!=0,size,size+3,0xffff,options);
+    count=bgx=bgy=bgw=bgh=formats=prefixes=0;Menu menu;
+    if(vertical)drawStandard(&menu,cfg,style,0,v,editing!=0,size,size+3,(u16)selected,options.valueGap);
+    else drawStandardHorizontal(&menu,cfg,style,0,v,editing!=0,size,size+3,(u16)selected,options);
     return count;
 }
+extern "C" __declspec(dllexport) int renderCustom(int alpha,int padding) {
+    Values live={},max={};
+    memcpy(live.text[0],"1",2);memcpy(live.text[1],"--",3);
+    memcpy(max.text[0],"9999",5);memcpy(max.text[1],"999",4);
+    CreationStyle style={};style.x=4;style.y=8;style.padding=padding;style.bgA=alpha;
+    count=bgx=bgy=bgw=bgh=formats=prefixes=0;Menu menu;
+    drawCustom(&menu,style,0,"",2,live,max,15,18,0xffff);
+    return count;
+}
+extern "C" __declspec(dllexport) void reverseOrder(unsigned active) { reversed=active!=0; }
+extern "C" __declspec(dllexport) void packOrder(const u8 *from,u8 *bytes){MetadataOrder::store(from,bytes);}
+extern "C" __declspec(dllexport) void unpackOrder(const u8 *bytes,u8 *to){MetadataOrder::load(to,bytes);}
 extern "C" __declspec(dllexport) int get(int index,int field) {
     if(index<0) { int b[]={bgx,bgy,bgw,bgh};return b[field]; }
-    int v[]={calls[index].x,calls[index].y,calls[index].width,calls[index].slot};return v[field];
+    const auto &draw=calls[index];
+    int v[]={draw.x,draw.y,draw.width,draw.slot,draw.limit,draw.selected,draw.size};return v[field];
 }
+extern "C" __declspec(dllexport) const char *drawnText(int index) { return calls[index].text; }
+extern "C" __declspec(dllexport) unsigned work(int prefix) { return prefix ? prefixes : formats; }
+extern "C" __declspec(dllexport) unsigned packFields(unsigned fields,unsigned precision) {return packDisplayFields(fields,precision);}
+extern "C" __declspec(dllexport) unsigned unpackPrecision(unsigned fields) {return unpackDecimalMode(fields);}
 extern "C" __declspec(dllexport) unsigned persist(unsigned flags,unsigned a,unsigned b,
     unsigned c,unsigned d,unsigned valueGap,unsigned *out) {
     MetadataDisplay display={};display.mFieldGap=12;display.mValueGap=7;
@@ -183,7 +258,10 @@ extern "C" __declspec(dllexport) const char *iniText() {
                        check=True, text=True)
         cls.lib = C.CDLL(str(dll))
         cls.addClassCleanup(lambda: C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
-        cls.lib.render.argtypes = [C.c_int] * 13
+        cls.lib.render.argtypes = [C.c_int] * 16
+        cls.lib.drawnText.argtypes = [C.c_int]
+        cls.lib.drawnText.restype = C.c_char_p
+        cls.lib.work.argtypes = [C.c_int]
         cls.lib.get.argtypes = [C.c_int, C.c_int]
         cls.lib.persist.argtypes = [C.c_uint] * 6 + [C.POINTER(C.c_uint)]
         cls.lib.iniReset.argtypes = [C.c_char_p]
@@ -192,11 +270,53 @@ extern "C" __declspec(dllexport) const char *iniText() {
 
     def render(self, mask=2047, editing=0, compact=1, columns=0, gap=12,
                rowGap=0, size=14, x=16, y=112, digits=1, valueGap=7,
-               vertical=0, labels=0):
+               vertical=0, labels=0, alpha=255, padding=0, selected=0xffff):
         count = self.lib.render(mask, editing, compact, columns, gap, rowGap,
-                                size, x, y, digits, valueGap, vertical, labels)
+                                size, x, y, digits, valueGap, vertical, labels,
+                                alpha, padding, selected)
         return ([tuple(self.lib.get(i, j) for j in range(4)) for i in range(count)],
                 tuple(self.lib.get(-1, j) for j in range(4)))
+
+    def test_invisible_vertical_background_skips_measurement(self):
+        reference, _ = self.render(mask=0x203, vertical=1)
+        self.assertEqual((self.lib.work(0), self.lib.work(1)), (6, 6))
+        for alpha, padding in ((0, 0), (255, 255)):
+            transparent, bounds = self.render(mask=0x203, vertical=1, alpha=alpha, padding=padding)
+            self.assertEqual(transparent, reference)
+            self.assertEqual(bounds, (0, 0, 0, 0))
+            self.assertEqual((self.lib.work(0), self.lib.work(1)), (3, 3))
+        self.render(mask=0, vertical=1, alpha=0)
+        self.assertEqual((self.lib.work(0), self.lib.work(1)), (0, 0))
+
+    def test_horizontal_x_clamp_reflows_measured_cells(self):
+        for compact in (0, 1):
+            for columns in (0, 2):
+                calls, bounds = self.render(mask=0x203, x=620, compact=compact,
+                                            columns=columns, size=28)
+                self.assertLess(bounds[0], 620)
+                expected, expected_bounds = self.render(mask=0x203, x=bounds[0], compact=compact,
+                                                        columns=columns, size=28)
+                self.assertEqual((calls, bounds), (expected, expected_bounds))
+                self.assertEqual(self.lib.work(0), 6 if compact else 9)
+                self.assertEqual(self.lib.work(1), 6)
+
+    def test_precision_uses_only_previous_unused_field_mask_bits(self):
+        for flags in (0, 1, 0b10101010101, 0x7ff, 0x7ffff):
+            for mode in range(7):
+                packed = self.lib.packFields(flags, mode)
+                self.assertEqual(packed & 0x7ff, flags & 0x7ff)
+                self.assertEqual(self.lib.unpackPrecision(packed), mode)
+                if not mode:
+                    self.assertEqual(packed, flags & 0x7ff)
+        for invalid in (0xffff, 0x8001, 0x7800):
+            self.assertEqual(self.lib.unpackPrecision(invalid), 0)
+
+    def test_overlong_value_cannot_read_a_neighbor_fields_color(self):
+        for vertical in (0, 1):
+            calls, _ = self.render(mask=0b11, digits=13, size=7, vertical=vertical)
+            self.assertEqual(calls[2][3], self.lib.get(1, 4))
+            self.assertEqual(calls[1][3] + 7, self.lib.get(1, 4))
+            self.assertLess(self.lib.get(1, 4), self.lib.get(3, 4))
 
     def test_requested_columns_and_screen_width_both_wrap(self):
         for columns in range(1, 12):

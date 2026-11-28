@@ -15,6 +15,7 @@ struct Stream {
     Plan plan;GhostTraceBranchIo::Client*maps;GhostTraceStream::Stream*physical;
     GhostTraceIo::Transport*transport;GhostTraceIo::File query;Cut pendingCut;
     unsigned game,required,channel,index,phase,error,detail,requested,borrowed,mode,first,lastFrame,lastTick,closing,runFlags;
+    GhostArena::Span encoded;
 };
 struct Status { Phase phase;unsigned error,detail,segments,segment;bool borrowed,pending; };
 // Caller exclusively owns plan/control storage outside the physical arena banks.
@@ -31,5 +32,8 @@ Result nextEvent(Stream&,GhostTraceDecode::Event&,unsigned&ticket);
 bool releaseEvent(Stream&,unsigned ticket);
 Result nextChunk(Stream&,GhostArena::View&,GhostTraceStream::Cursor&,unsigned&ticket);
 bool releaseChunk(Stream&,unsigned ticket);
+// Once resolved, export can borrow the unused tail of its own plan workspace.
+bool retainEncoded(Stream&,unsigned workspaceBytes);
+GhostArena::View encodedChunk(const Stream&,unsigned ticket);
 bool close(Stream&);bool cancel(Stream&);
 }

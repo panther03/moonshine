@@ -27,7 +27,7 @@ static SavedTape tapeData[32];
 static u32 liveFrameWords[4096*4],slotScenes[3],livePosition,currentScene,startScene,nextFileId;
 static SusamuneTasTransition liveTransitions[32];
 static u32 liveTransitionCount,tapeExportCount,tapeImportCount,saveCount,failTapeExport,restoreTakeCount;
-static bool takePresent,tapePayloadFails,restoreCheckpointFails,worldLoadFails,recordedScene;
+static bool takePresent,tapePayloadFails,tapeMissing,restoreCheckpointFails,worldLoadFails,recordedScene;
 static u32 worldLoadAttempts,continueCalls;
 static bool seeking,pendingLoad;static u32 seekSlot,seekInvalidMask;
 static SavestateManager::SlotInfo memory[3];
@@ -36,7 +36,7 @@ static SavestateManager::TransferResult transfer;
 static StateStorage::Result response;
 static SusamuneTasManifest published,projects[32];
 static u32 nextProjectId,beginCount;
-static bool failBegin,failCommit,storageBorrow;static u32 storageGeneration,ownershipErrors;
+static bool failBegin,failCommit,storageBorrow,delayRelease;static u32 storageGeneration,ownershipErrors,releaseDelay;
 static SusamuneStateCatalog catalogData;
 static bool transferReady,responseReady,tapeAttached,tapeRecord,tapePause,saveFails,compatible,canStart,readyCheckpoint;
 static u32 nextGeneration,exportCount,commitCount,importCount,loadCount,clearCount,failExport,liveFrames,liveKey[2],liveRevision,lastLoaded;
@@ -65,7 +65,7 @@ bool SavestateManager::saveSlotExplicit(u32 slot,bool rng,bool omit){
  d.flags=1|(rng?2:0)|(!omit&&tapeAttached?4:0);d.stateKey[1]=nextGeneration;
  if(d.flags&4){d.frames=livePosition;d.originKey[0]=liveKey[0];d.originKey[1]=liveKey[1];}return true;
 }
-bool SavestateManager::clearSlot(u32 slot,u32 gen){if(slot>=3||memory[slot].generation!=gen)return false;memory[slot].valid=false;memory[slot].generation=++nextGeneration;++clearCount;return true;}
+bool SavestateManager::clearSlot(u32 slot,u32 gen){if(releaseDelay){++ownershipErrors;return false;}if(slot>=3||memory[slot].generation!=gen)return false;memory[slot].valid=false;memory[slot].generation=++nextGeneration;++clearCount;return true;}
 bool SavestateManager::exportSlotExplicit(u32 slot,u32 gen,const SusamuneTasRequest*request){
  if(storageBorrow){++ownershipErrors;return false;}
  if(!exportContextValid(request)||!memory[slot].valid||memory[slot].generation!=gen)return false;
@@ -140,8 +140,8 @@ const char*status(){return runtimeStatus;}
 }
 namespace StateStorage {
 u32 archiveCapacity(){return SUSAMUNE_STATE_POOL_EXPANDED_SIZE;}
-bool available(){return true;}bool busy(){return false;}
-bool consumeResult(ResultToken token,bool){if(!storageBorrow||token.generation!=response.token.generation){++ownershipErrors;return false;}storageBorrow=false;return true;}
+bool available(){return true;}bool busy(){return releaseDelay!=0;}
+bool consumeResult(ResultToken token,bool keep){if(!storageBorrow||token.generation!=response.token.generation){++ownershipErrors;return false;}storageBorrow=false;if(!keep&&delayRelease)releaseDelay=3;return true;}
 bool consumeResult(const Result&r,bool keep){return consumeResult(r.token,keep);}
 bool releaseOwner(){return !storageBorrow&&!responseReady;}
 
@@ -158,11 +158,12 @@ bool startTapeExport(const SusamuneStateArchiveHeader&identity,const SusamuneTas
  response.status=tapeExportCount==failTapeExport?SUSAMUNE_STATE_IO_ERROR:SUSAMUNE_STATE_OK;responseReady=true;return true;
 }
 bool startTapeImport(const SusamuneTasManifest&manifest){
- if(storageBorrow){++ownershipErrors;return false;}
+ if(storageBorrow||releaseDelay){++ownershipErrors;return false;}
  if(!SusamuneTasManifestValid(&manifest)||manifest.tape.componentId>=32)return false;
  ++tapeImportCount;response={};response.command=SUSAMUNE_STATE_CMD_IMPORT;response.id=manifest.tape.componentId;
  response.header=tapeData[response.id].header;
- if(response.header.headerCrc!=manifest.tape.headerCrc)response.status=SUSAMUNE_STATE_STALE;
+ if(tapeMissing)response.status=SUSAMUNE_STATE_NOT_FOUND;
+ else if(response.header.headerCrc!=manifest.tape.headerCrc)response.status=SUSAMUNE_STATE_STALE;
  responseReady=true;return true;
 }
 bool tapePayload(const Result&result,SusamuneTasTakeData&data,const void*&frames,const void*&transitions){
@@ -207,10 +208,10 @@ extern "C" __declspec(dllexport) void reset(){
  memset(memory,0,sizeof(memory));memset(stateData,0,sizeof(stateData));memset(fileData,0,sizeof(fileData));
  memset(tapeData,0,sizeof(tapeData));memset(liveFrameWords,0,sizeof(liveFrameWords));memset(liveTransitions,0,sizeof(liveTransitions));memset(slotScenes,0,sizeof(slotScenes));
  memset(&published,0,sizeof(published));memset(projects,0,sizeof(projects));memset(&catalogData,0,sizeof(catalogData));
- nextProjectId=6;beginCount=0;failBegin=failCommit=storageBorrow=false;storageGeneration=ownershipErrors=0;
+ nextProjectId=6;beginCount=0;failBegin=failCommit=storageBorrow=delayRelease=false;storageGeneration=ownershipErrors=releaseDelay=0;
  transferReady=responseReady=tapeAttached=tapeRecord=tapePause=saveFails=false;
  compatible=canStart=readyCheckpoint=recordedScene=true;nextGeneration=100;
- takePresent=tapePayloadFails=restoreCheckpointFails=worldLoadFails=false;worldLoadAttempts=continueCalls=0;
+ takePresent=tapePayloadFails=tapeMissing=restoreCheckpointFails=worldLoadFails=false;worldLoadAttempts=continueCalls=0;
  livePosition=nextFileId=liveTransitionCount=tapeExportCount=tapeImportCount=saveCount=failTapeExport=restoreTakeCount=0;
  currentScene=startScene=0x2000000;
  exportCount=commitCount=importCount=loadCount=clearCount=failExport=liveFrames=liveRevision=0;
@@ -230,7 +231,7 @@ extern "C" __declspec(dllexport) u32 action(u32 code,u32 arg){switch(code){case 
  case 10:return TasProject::rename(published.projectId,published.checksum^1,"Stale");
  case 11:return TasProject::remove(published.projectId,published.checksum^1);case 12:return TasProject::replay();case 13:return TasProject::confirmCheckpointOverwrite(arg);case 14:return TasProject::dispatchShortcut((BindId)arg);
  default:return 0;}}
-extern "C" __declspec(dllexport) void tick(){TasProject::update();TasProject::afterDraw();}
+extern "C" __declspec(dllexport) void tick(){if(releaseDelay)--releaseDelay;TasProject::update();TasProject::afterDraw();}
 extern "C" __declspec(dllexport) void append(){if(livePosition<4096){liveFrameWords[livePosition*4]=1000+liveRevision;liveFrames=++livePosition;++liveRevision;}tapeRecord=true;}
 extern "C" __declspec(dllexport) void option(u32 code,u32 value){switch(code){case 0:saveFails=value;break;case 1:failExport=value;break;case 2:compatible=value;break;case 3:canStart=value;break;case 4:readyCheckpoint=value;break;case 5:fileData[published.components[1].componentId].data.originKey[1]=value;break;case 6:memory[TasProject::sRefs[0].slot].packedBytes=value;break;case 7:liveKey[1]=value;break;case 8:runtimeStatus="Playback finished - fingerprints matched";break;
  case 9:currentScene=value;break;case 10:tapeAttached=value;break;case 11:failTapeExport=value;break;case 12:tapePayloadFails=value;break;
@@ -239,7 +240,7 @@ extern "C" __declspec(dllexport) void option(u32 code,u32 value){switch(code){ca
  case 17:tapeData[published.tape.componentId].data.originKey[1]=value;break;
  case 18:tapeData[published.tape.componentId].data.frames=value;break;
  case 19:worldLoadFails=value;break;case 20:recordedScene=value;break;
- case 21:failBegin=value;break;case 22:failCommit=value;break;case 23:pendingLoad=value;break;case 24:ghostLoadReady=(int)value;break;
+ case 21:failBegin=value;break;case 22:failCommit=value;break;case 23:pendingLoad=value;break;case 24:ghostLoadReady=(int)value;break;case 25:tapeMissing=value;break;case 26:delayRelease=value;break;
  }}
 extern "C" __declspec(dllexport) u32 value(u32 code){switch(code){case 0:return TasProject::active();case 1:return TasProject::busy();case 2:return TasProject::replacementNeeded();case 3:return exportCount;case 4:return commitCount;case 5:return importCount;case 6:return loadCount;case 7:return clearCount;case 8:return published.generation;case 9:return published.componentCount;case 10:return published.currentRole;case 11:return TasProject::dirty();case 12:return liveFrames;case 13:return ordinarySave;case 14:return ordinaryLoad;case 15:return lastLoaded;case 16:return TasProject::named();case 17:return TasProject::checkpointOverwritePending();
  case 18:return tapeExportCount;case 19:return tapeImportCount;case 20:return saveCount;case 21:return livePosition;case 22:return tapeAttached;
@@ -621,7 +622,7 @@ extern "C" __declspec(dllexport) unsigned seek(unsigned target,unsigned mask){se
         frames=[self.lib.frameWord(i) for i in range(3)]
         self.lib.option(9,0x2F000002);self.lib.option(10,0);self.lib.option(4,0)
         self.lib.action(3,0);self.finish()
-        self.assertEqual((self.lib.value(5),self.lib.value(19),self.lib.value(6)),(2,1,0))
+        self.assertEqual((self.lib.value(5),self.lib.value(19),self.lib.value(6)),(2,2,0))
         self.assertEqual((self.lib.value(12),self.lib.value(21),self.lib.value(22),self.lib.value(23)),(3,3,0,1))
         self.assertEqual([self.lib.frameWord(i) for i in range(3)],frames)
         self.assertEqual(self.lib.generation(2),ordinary);self.assertTrue(self.lib.value(0))
@@ -652,7 +653,7 @@ extern "C" __declspec(dllexport) unsigned seek(unsigned target,unsigned mask){se
         self.new();self.save();self.assertEqual((self.lib.value(9),self.lib.value(24)),(1,0))
         self.lib.action(3,0);self.finish()
         self.assertEqual((self.lib.value(12),self.lib.value(21),self.lib.value(23)),(0,0,1))
-        self.assertEqual((self.lib.value(19),self.lib.value(6)),(1,1))
+        self.assertEqual((self.lib.value(19),self.lib.value(6)),(2,1))
 
     def test_failed_checkpoint_attachment_falls_back_to_retained_full_take(self):
         self.new();self.lib.append();self.lib.action(1,1);self.finish();self.lib.append();self.save()
@@ -667,7 +668,7 @@ extern "C" __declspec(dllexport) unsigned seek(unsigned target,unsigned mask){se
         self.lib.option(19,1)
         self.assertTrue(self.lib.action(3,0));self.finish()
         self.assertEqual((self.lib.value(29),self.lib.value(6)),(1,0))
-        self.assertEqual((self.lib.value(19),self.lib.value(26)),(1,1))
+        self.assertEqual((self.lib.value(19),self.lib.value(26)),(2,1))
         self.assertEqual((self.lib.value(12),self.lib.value(22),self.lib.value(23)),(3,0,1))
         self.assertEqual([self.lib.frameWord(i) for i in range(3)],frames)
         self.assertTrue(self.lib.value(0));self.assertIn(b'recording kept',self.lib.status())
@@ -703,6 +704,61 @@ extern "C" __declspec(dllexport) unsigned seek(unsigned target,unsigned mask){se
         self.assertEqual([self.lib.frameWord(i) for i in range(2)],frames)
         self.assertEqual([self.lib.generation(i) for i in range(3)],before)
         self.assertTrue(self.lib.value(0));self.assertIn(b'could not be loaded',self.lib.status())
+
+    def test_open_with_corrupt_or_missing_tape_keeps_all_ram_slots(self):
+        for fault in (12, 25):
+            with self.subTest(fault=fault):
+                self.lib.reset()
+                self.new()
+                self.lib.append()
+                self.lib.action(1, 1)
+                self.finish()
+                self.lib.ordinary(2)
+                self.save()
+                generations = [self.lib.generation(slot) for slot in range(3)]
+                first = self.lib.frameWord(0)
+                self.lib.option(fault, 1)
+                self.assertTrue(self.lib.action(3, 0))
+                self.finish()
+                self.assertEqual([self.lib.generation(slot) for slot in range(3)], generations)
+                self.assertEqual((self.lib.value(5), self.lib.value(7), self.lib.value(29)), (0, 0, 0))
+                self.assertTrue(self.lib.value(0))
+                self.assertEqual(self.lib.frameWord(0), first)
+                self.lib.option(fault, 0)
+                self.assertTrue(self.lib.action(3, 0))
+                self.finish()
+                self.assertEqual((self.lib.value(5), self.lib.value(6)), (2, 1))
+
+    def test_preflight_waits_for_the_wii_transfer_release_barrier(self):
+        self.new()
+        self.lib.append()
+        self.save()
+        self.lib.option(26, 1)
+        self.assertTrue(self.lib.action(3, 0))
+        for _ in range(3):
+            self.lib.tick()
+            self.assertEqual(self.lib.value(19), 0)
+        self.lib.tick()
+        self.assertEqual(self.lib.value(19), 1)
+        for _ in range(3):
+            self.lib.tick()
+            self.assertEqual(self.lib.value(7), 0)
+        self.finish()
+        self.assertEqual((self.lib.value(7), self.lib.value(19)), (1, 2))
+
+    def test_final_tape_read_is_checked_even_after_successful_preflight(self):
+        self.new()
+        self.lib.append()
+        self.save()
+        self.lib.option(9, 0x2F000002)
+        self.assertTrue(self.lib.action(3, 0))
+        while self.lib.value(19) < 2 and self.lib.value(1):
+            self.lib.tick()
+        self.assertEqual(self.lib.value(19), 2)
+        self.lib.option(12, 1)
+        self.finish()
+        self.assertEqual((self.lib.value(26), self.lib.value(6)), (0, 0))
+        self.assertIn(b'could not be opened or saved', self.lib.status())
 
     def test_rejected_imported_tape_is_not_reported_as_an_open_project(self):
         self.new();self.lib.append();self.save();self.lib.option(9,0x2F000002);self.lib.option(12,1)

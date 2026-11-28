@@ -1,11 +1,18 @@
+#include "susamune/ghost_comparison_native.hxx"
+#include "susamune/menu_palette.h"
+#include "susamune/extra_hud_styles.h"
 #include "susamune/ghost_recording_native.hxx"
 #include "susamune/ghost_recording.hxx"
 #include "susamune/ghost_trace_share.hxx"
 #include "susamune/ghost_trace_flat.hxx"
+#include "susamune/ghost_trace.h"
 #include "susamune/ghost_storage.hxx"
+#include "susamune/ghost_race_load.hxx"
 
 #include "Dolphin/OS.h"
 #include "Dolphin/mem.h"
+#include "Dolphin/printf.h"
+#include "susamune/japanese_ui.hxx"
 #include "susamune/ghost.hxx"
 #include "susamune/ghost_camera.h"
 #include "susamune/crash_report.hxx"
@@ -73,7 +80,11 @@ enum LoadDestination {
     LOAD_DESTINATION_RACE,
     LOAD_DESTINATION_OBSERVER_PRIMARY,
     LOAD_DESTINATION_OBSERVER_SECONDARY,
+    LOAD_DESTINATION_COMPARE_A,
+    LOAD_DESTINATION_COMPARE_B,
     LOAD_DESTINATION_EXPORT,
+    LOAD_DESTINATION_UPLOAD,
+    LOAD_DESTINATION_CANCELLED_UPLOAD,
 };
 
 SusamuneGhostCatalogPage *const sPages =
@@ -84,13 +95,63 @@ static_assert(2 * kCatalogBytes <= SUSAMUNE_GHOST_CATALOG_CACHE_SIZE,
 const char *sStatus = kUnavailable;
 u32 sSequence, sPendingSequence, sPendingRecordToken, sPendingDurationQf;
 u32 sWaitFrames, sEpoch, sPendingEpoch, sPendingSlot;
+int sUploadPercent = -1;
+
+// The upload cap keeps this scaled division within 32 bits.
+int uploadPercent(unsigned bytes, unsigned total) {
+    if (!total || total > GHOST_SERVICE_MSGT_MAX_BYTES || bytes > total) return -1;
+    const unsigned quarters = bytes * 25u;
+    return int((quarters / total) * 4u + ((quarters % total) * 4u) / total);
+}
+bool applyUploadProgress(const SusamuneGhostStorageResponse &response) {
+    if (response.responseMagic != SUSAMUNE_GHOST_STORAGE_MAGIC ||
+        response.protocolVersion != SUSAMUNE_GHOST_STORAGE_VERSION ||
+        response.flags != SUSAMUNE_GHOST_RESPONSE_BUSY ||
+        static_cast<unsigned>(response.status) != sPendingSequence) return false;
+    if (response.generation != GHOST_WEB_UPLOAD && response.generation != GHOST_WEB_PUBLISH &&
+        response.generation != GHOST_WEB_VALIDATE) {
+        sUploadPercent = -1;
+        return false;
+    }
+    sUploadPercent = uploadPercent(response.payloadSize, response.slot);
+    sStatus = response.generation == GHOST_WEB_PUBLISH ? "Publishing ghost..." :
+        response.generation == GHOST_WEB_VALIDATE ? "Checking ghost data..." : "Uploading ghost...";
+    return true;
+}
 u32 sOffsets[2];
 u16 sPendingCommand, sPendingProfile;
 u8 sPendingLoadDestination, sProfile;
 Identity sPendingIdentity, sLoadedIdentity;
+enum ComparePhase : u8 { COMPARE_IDLE, COMPARE_A, COMPARE_REQUEST_B, COMPARE_B, COMPARE_START, COMPARE_READ };
+struct alignas(32) CompareStorage {
+    GhostComparisonLoad::Load request;
+    GhostComparisonNative::View viewer;
+    Identity second;
+    alignas(32) u8 manifest[2][MS_RECORDING_MANIFEST_BYTES];
+    u32 epoch;
+    ComparePhase phase;
+    bool imported[2], cancelled;
+};
+constexpr unsigned kCompareWorkOffset = MOONSHINE_MENU_PALETTE_OFFSET + 2 * MOONSHINE_MENU_PALETTE_SIZE;
+static_assert((kCompareWorkOffset & 31u) == 0 &&
+    kCompareWorkOffset + sizeof(CompareStorage) <= MOONSHINE_HUD_STYLES_OFFSET,
+    "ghost comparison metadata overlaps HUD styles");
+#if IS_EMULATOR
+CompareStorage &sCompare = *reinterpret_cast<CompareStorage *>(SUSAMUNE_DOLPHIN_RUNTIME_PPC_BASE + kCompareWorkOffset);
+#else
+CompareStorage &sCompare = *reinterpret_cast<CompareStorage *>(SUSAMUNE_MEM2_CFG_PPC_BASE + kCompareWorkOffset);
+#endif
+
+bool comparisonHeaderDestination(u8 destination) {
+    return destination == LOAD_DESTINATION_COMPARE_A || destination == LOAD_DESTINATION_COMPARE_B;
+}
+
 bool sLoadedValid, sAvailable, sReady[2], sRefreshQueued[2], sCachedRefresh[2];
 bool sImportScanQueued, sTimedOut;
 bool sWebOpen, sWebReady;
+#if !IS_EMULATOR || TIMEWARP_LIVE_RACING
+u32 sWebFilter;
+#endif
 GhostServiceAccountInfo sWebAccount;
 static_assert(sizeof(GhostServicePage) <= kCatalogBytes, "Online page exceeds imported cache");
 
@@ -103,6 +164,42 @@ TransferLease::Token sTransferToken;
 TransferLease::Borrow sTransferBorrow;
 u8 sTransferPhase;
 bool sSharedBackend, sTransferFailed;
+enum TraceUpload { TRACE_UPLOAD_IDLE, TRACE_UPLOAD_PREPARING, TRACE_UPLOAD_CANCELLING };
+u8 sTraceUpload;
+char sExportProgress[64];
+
+void updateExportStatus() {
+    unsigned written, total;
+    const auto stage = GhostTraceShare::progress(written, total);
+    if (sTraceUpload == TRACE_UPLOAD_PREPARING) {
+        sUploadPercent = stage == GhostTraceShare::COPYING ? uploadPercent(written, total) : -1;
+        sStatus = stage == GhostTraceShare::VERIFYING ? "Checking ghost data..." : "Preparing upload...";
+        return;
+    }
+    switch (stage) {
+    case GhostTraceShare::COPYING:
+        if (total) {
+            const unsigned steps = total / 100u + (total % 100u != 0);
+            const unsigned percent = written / steps;
+#if defined(SUSAMUNE_VERSION_JP)
+            JapaneseUi::format
+#else
+            snprintf
+#endif
+                (sExportProgress, sizeof(sExportProgress), "Exporting MSGT %u%%", percent < 100 ? percent : 99);
+            sStatus = sExportProgress;
+        } else sStatus = kLoading;
+        return;
+    case GhostTraceShare::VERIFYING:
+        sStatus = "Verifying exported MSGT...";
+        return;
+    case GhostTraceShare::FINISHING:
+        sStatus = kSaving;
+        return;
+    default:
+        sStatus = kLoading;
+    }
+}
 
 void *transferPayload() {
     return sTransferPhase != TRANSFER_NONE
@@ -187,6 +284,9 @@ void *transferPayload() { return reinterpret_cast<void *>(SUSAMUNE_DOLPHIN_GHOST
 bool claimTransfer() { return sAvailable && !busy() && DolphinGhostLibrary::ready(); }
 #endif
 
+const char kUploadCancelled[] = "Upload cancelled";
+const char kCancellingUpload[] = "Cancelling upload...";
+
 void notify(const char *status) {
     sStatus = status;
     if (gMenu) gMenu->toast(status);
@@ -231,7 +331,7 @@ __attribute__((noinline)) const char *webStatus(s32 status) {
     if (code == GHOST_SERVICE_HASH) return "Download changed; refresh and retry";
     if (code == GHOST_SERVICE_CANCELLED) return "Download cancelled";
     if (code == GHOST_SERVICE_TIMEOUT) return "Connection timed out; try again";
-    if (code == GHOST_SERVICE_STARTUP) return "Network not ready; check connection";
+    if (code == GHOST_SERVICE_STARTUP) return "Wii network not ready; check connection";
     if (code == GHOST_SERVICE_DNS) return "Could not find Delfino Ghosts; retry";
     if (code == GHOST_SERVICE_RATE_LIMIT) return "Service busy; please wait before retrying";
     if (code == GHOST_SERVICE_UNAVAILABLE) return "Delfino Ghosts temporarily unavailable";
@@ -240,11 +340,16 @@ __attribute__((noinline)) const char *webStatus(s32 status) {
     if (code == GHOST_SERVICE_LINK_EXPIRED) return "Link expired; request a new code";
     if (code == GHOST_SERVICE_UPLOAD_REJECTED) return "Upload refused; check ghost or account limits";
     if (code == GHOST_SERVICE_ACCOUNT_LIMIT) return "Account full; manage uploads on the website";
+    if (code == GHOST_SERVICE_MSGT_UNSUPPORTED) return "Delfino Ghosts needs MSGT support";
     return kProtocol;
 }
 
 const char *statusForCode(s32 status) {
-    if (status <= GHOST_SERVICE_NETWORK && status >= GHOST_SERVICE_ACCOUNT_LIMIT) return webStatus(status);
+#if IS_EMULATOR && TIMEWARP_LIVE_RACING
+    if (status == DolphinGhostWeb::TRACE_TOO_LARGE) return "Recording exceeds Dolphin's 7.625 MiB limit";
+    if (status == DolphinGhostWeb::TRACE_ARENA_BUSY) return "Save or discard unsaved ghosts before downloading";
+#endif
+    if (status <= GHOST_SERVICE_NETWORK && status >= GHOST_SERVICE_MSGT_UNSUPPORTED) return webStatus(status);
     switch (status) {
     case SUSAMUNE_GHOST_STATUS_OK: return kReady;
     case SUSAMUNE_GHOST_STATUS_INVALID_REQUEST: return kInvalidRequest;
@@ -297,13 +402,7 @@ bool validLeaf(const char *leaf) {
             ch == '<' || ch == '>' || ch == '|') return false;
         length++;
     }
-    if (length <= 9 || length >= SUSAMUNE_GHOST_IMPORT_LEAF_SIZE) return false;
-    const char suffix[] = ".smsghost";
-    for (u32 i = 0; i < 9; i++) {
-        u8 ch = static_cast<u8>(leaf[length - 9 + i]);
-        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-        if (ch != suffix[i]) return false;
-    }
+    if (length >= SUSAMUNE_GHOST_IMPORT_LEAF_SIZE || !SusamuneGhostImportKind(leaf, length)) return false;
     for (u32 i = length; i < SUSAMUNE_GHOST_IMPORT_LEAF_SIZE; i++)
         if (leaf[i]) return false;
     return true;
@@ -339,7 +438,7 @@ bool adoptCatalog(const SusamuneGhostStorageResponse &response) {
         page->first == sPendingSlot && page->flags == 0 &&
         page->count == expectedCount && response.slotCount == page->count &&
         totalDuration <= static_cast<u64>(page->totalCount) *
-                         SUSAMUNE_GHOST_MAX_DURATION_QF;
+                         SUSAMUNE_GHOST_QF_MAX;
     u64 pageDuration = 0;
     for (u32 i = 0; valid && i < SUSAMUNE_GHOST_CATALOG_PAGE_ENTRIES; i++) {
         SusamuneGhostCatalogEntry &entry = page->entries[i];
@@ -529,20 +628,47 @@ void completeRequest(const SusamuneGhostStorageResponse &response) {
     sTimedOut = false;
     sAvailable = (response.flags & SUSAMUNE_GHOST_RESPONSE_READY) != 0;
 
-    if (!responseShapeIsValid(response, command)) {
+    const bool valid = responseShapeIsValid(response, command);
+    if (comparisonHeaderDestination(loadDestination)) {
+        const unsigned runner = loadDestination == LOAD_DESTINATION_COMPARE_B;
+        const bool expected = sCompare.phase == (runner ? COMPARE_B : COMPARE_A);
+        if (!expected || sCompare.cancelled || requestEpoch != sEpoch || !valid ||
+            response.status != SUSAMUNE_GHOST_STATUS_OK ||
+            !identityValid(sPendingIdentity) || response.generation != sPendingIdentity.generation ||
+            response.payloadSize != MS_RECORDING_MANIFEST_BYTES) {
+            sCompare.phase = COMPARE_IDLE;
+            notify(sCompare.cancelled ? kLoadIgnored : kImportFailed);
+            return;
+        }
+#if !IS_EMULATOR
+        DCInvalidateRange(transferPayload(), response.payloadSize);
+#endif
+        memcpy(sCompare.manifest[runner], transferPayload(), MS_RECORDING_MANIFEST_BYTES);
+        sCompare.phase = runner ? COMPARE_START : COMPARE_REQUEST_B;
+        return;
+    }
+    if (command == SUSAMUNE_GHOST_CMD_SAVE)
+        GhostRecording::publicationResult(sPendingSequence, valid && response.status == SUSAMUNE_GHOST_STATUS_OK);
+    if (!valid) {
         sAvailable = false;
         cancelFailedObserverLoad(loadDestination);
         notify(kProtocol);
         clearCatalog(requestProfile == SUSAMUNE_GHOST_IMPORTED_PROFILE);
         return;
     }
+#if !IS_EMULATOR
+    if (loadDestination == LOAD_DESTINATION_CANCELLED_UPLOAD) {
+        notify(kUploadCancelled);
+        return;
+    }
+#endif
     if (response.status != SUSAMUNE_GHOST_STATUS_OK) {
-        if (command == SUSAMUNE_GHOST_CMD_SAVE) GhostRecording::publicationResult(sPendingSequence, false);
         if(response.status==GHOST_SERVICE_LINK_REQUIRED || response.status==GHOST_SERVICE_LINK_EXPIRED)sWebAccount.linked=0;
         cancelFailedObserverLoad(loadDestination);
         const char *status = command == SUSAMUNE_GHOST_CMD_EXPORT &&
             response.status == SUSAMUNE_GHOST_STATUS_SLOT_OCCUPIED
-                ? kExportExists : statusForCode(response.status);
+                ? kExportExists : command == SUSAMUNE_GHOST_CMD_WEB_UPLOAD &&
+                  response.status == GHOST_SERVICE_CANCELLED ? kUploadCancelled : statusForCode(response.status);
         if (command == SUSAMUNE_GHOST_CMD_LIST) sStatus = status;
         else notify(status);
         if (command != SUSAMUNE_GHOST_CMD_LIST && !sWebOpen)
@@ -600,7 +726,6 @@ void completeRequest(const SusamuneGhostStorageResponse &response) {
         return;
     }
     if (command == SUSAMUNE_GHOST_CMD_SAVE) {
-        GhostRecording::publicationResult(sPendingSequence, true);
         Records::onGhostSaved(durationQf);
         RecordsPersistence::checkpoint();
         Ghost::releaseSavedRecording(recordToken);
@@ -634,11 +759,31 @@ void completeRequest(const SusamuneGhostStorageResponse &response) {
         DCInvalidateRange(transferPayload(), response.payloadSize);
 #endif
         const bool streamed = (sPendingIdentity.flags & SUSAMUNE_GHOST_SLOT_STREAMED) != 0;
-        if(loadDestination==LOAD_DESTINATION_EXPORT) {
-            notify(streamed&&GhostTraceShare::begin(transferPayload(),response.payloadSize)
-                ? "Exporting MSGT recording..." : kExportFailed);
+#if !IS_EMULATOR
+        if (loadDestination == LOAD_DESTINATION_UPLOAD) {
+            if (streamed && GhostTraceShare::beginUpload(transferPayload(), response.payloadSize)) {
+                sTraceUpload = TRACE_UPLOAD_PREPARING;
+                notify("Preparing upload...");
+            } else notify(kExportFailed);
             return;
         }
+#endif
+        if(loadDestination==LOAD_DESTINATION_EXPORT) {
+            notify(streamed&&GhostTraceShare::begin(transferPayload(),response.payloadSize)
+                ? kLoading : kExportFailed);
+            return;
+        }
+        if (streamed && loadDestination == LOAD_DESTINATION_RACE) {
+#if !IS_EMULATOR
+            if (sTransferPhase != TRANSFER_READING) { notify(kImportFailed); return; }
+#endif
+            notify(GhostRaceLoad::begin(transferPayload(), response.payloadSize,
+                   requestProfile == SUSAMUNE_GHOST_IMPORTED_PROFILE) ? "Preparing race ghost..." : kImportFailed);
+            return;
+        }
+#if IS_EMULATOR && MOONSHINE_GHOST_TRACE && !MOONSHINE_GHOST_TRACE_CONTROL
+        if (streamed) GhostRecordingNative::selectDolphinImport(requestProfile == SUSAMUNE_GHOST_IMPORTED_PROFILE);
+#endif
         const bool accepted = streamed
             ? GhostRecording::loadManifest(transferPayload(), response.payloadSize,
                 loadDestination != LOAD_DESTINATION_RACE,
@@ -680,7 +825,7 @@ void pollResponse() {
           TransferLease::take(sTransferToken, sTransferBorrow)))) {
         if (sTransferPhase == TRANSFER_REMOTE) sTransferPhase = TRANSFER_READING;
         completeRequest(response);
-        if (sTransferPhase == TRANSFER_READING) {
+        if (sTransferPhase == TRANSFER_READING && !GhostRaceLoad::active()) {
             sTransferPhase = TRANSFER_CONSUME;
             finishTransfer();
         }
@@ -688,13 +833,15 @@ void pollResponse() {
     }
     if (sWaitFrames != 0xffffffffu) sWaitFrames++;
     const bool web = sPendingCommand >= SUSAMUNE_GHOST_CMD_WEB_LIST;
+    if (sPendingCommand == SUSAMUNE_GHOST_CMD_WEB_UPLOAD && applyUploadProgress(response)) return;
     if(web && (response.flags&SUSAMUNE_GHOST_RESPONSE_BUSY)) {
         sStatus=response.generation==GHOST_WEB_STARTUP?"Starting Wii network...":
             response.generation==GHOST_WEB_DNS?"Finding Delfino Ghosts...":
             response.generation==GHOST_WEB_TCP?"Connecting to Delfino Ghosts...":
             response.generation==GHOST_WEB_TLS?"Securing connection...":
             response.generation==GHOST_WEB_VALIDATE?"Checking ghost data...":
-            sPendingCommand==SUSAMUNE_GHOST_CMD_WEB_UPLOAD?"Uploading ghost...":"Receiving ghost data...";
+            sPendingCommand!=SUSAMUNE_GHOST_CMD_WEB_UPLOAD?"Receiving ghost data...":
+            (sPendingIdentity.flags&SUSAMUNE_GHOST_SLOT_STREAMED)?"Preparing upload...":"Uploading ghost...";
     }
     if (!web && !sTimedOut && sWaitFrames > kTimeoutFrames) {
         sTimedOut = true;
@@ -706,9 +853,12 @@ void pollResponse() {
 
 #if IS_EMULATOR && TIMEWARP_LIVE_RACING
 void pollResponse() {
-    SusamuneGhostStorageResponse response;bool done;
+    SusamuneGhostStorageResponse response{};bool done;
     if(sPendingCommand>=SUSAMUNE_GHOST_CMD_WEB_UPLOAD){
         DolphinGhostAccount::update();done=DolphinGhostAccount::take(&response);
+        if (!done && sPendingCommand == SUSAMUNE_GHOST_CMD_WEB_UPLOAD &&
+            !applyUploadProgress(response) && response.flags == SUSAMUNE_GHOST_RESPONSE_BUSY)
+            sStatus = "Preparing upload...";
     }else{DolphinGhostLibrary::update();done=DolphinGhostLibrary::take(&response);}
     if(done)completeRequest(response);
 }
@@ -765,6 +915,8 @@ __attribute__((noinline)) bool copyCatalogName(bool imported, int slot,
 
 __attribute__((noinline)) bool requestIdentity(const Identity &identity,
     u16 command, const char *status, u8 destination = LOAD_DESTINATION_RACE) {
+    if (command == SUSAMUNE_GHOST_CMD_LOAD && destination == LOAD_DESTINATION_RACE &&
+        GhostComparisonNative::displaying()) return false;
     observeProfile();
     if (!requestIdle()) return false;
     if (!identityValid(identity)) {
@@ -826,9 +978,108 @@ __attribute__((noinline)) bool requestPersonalCommand(int slot, u16 command,
 
 }  // namespace
 
+#if MOONSHINE_GHOST_TRACE && (!IS_EMULATOR || TIMEWARP_LIVE_RACING)
+bool comparisonPending() { return sCompare.phase != COMPARE_IDLE; }
+
+void cancelComparison() {
+    sCompare.cancelled = true;
+    GhostComparisonNative::stop();
+}
+
+bool beginComparison(const Identity &a, const Identity &b) {
+    const u16 required = SUSAMUNE_GHOST_SLOT_PRESENT | SUSAMUNE_GHOST_SLOT_STREAMED;
+    if (comparisonPending() || GhostComparisonNative::displaying() || !requestIdle() ||
+        Ghost::hasUnsavedPB() || !identityValid(a) || !identityValid(b) || sameIdentity(a, b) ||
+        a.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE || b.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE ||
+        a.region != kRegion || b.region != kRegion ||
+        (a.flags & (required | SUSAMUNE_GHOST_SLOT_UNSAFE)) != required ||
+        (b.flags & (required | SUSAMUNE_GHOST_SLOT_UNSAFE)) != required)
+        return false;
+    sCompare.second = b;
+    sCompare.imported[0] = a.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE;
+    sCompare.imported[1] = b.profile == SUSAMUNE_GHOST_IMPORTED_PROFILE;
+    sCompare.cancelled = false;
+    sCompare.epoch = sEpoch;
+    sCompare.phase = COMPARE_A;
+    if (requestIdentity(a, SUSAMUNE_GHOST_CMD_LOAD, "Reading ghost 1 of 2...", LOAD_DESTINATION_COMPARE_A) &&
+        sPendingCommand == SUSAMUNE_GHOST_CMD_LOAD) return true;
+    sCompare.phase = COMPARE_IDLE;
+    return false;
+}
+
+static bool pollComparison(bool leaseQuiet) {
+    if (!comparisonPending()) return false;
+#if !IS_EMULATOR
+    if (sCompare.phase == COMPARE_READ &&
+        (!transferReady() || !sSharedBackend || sTransferPhase != TRANSFER_LOCAL ||
+         !TransferLease::owns(sTransferToken))) {
+        GhostComparisonNative::poll(sCompare.request, false);
+        return true;
+    }
+#endif
+    if (sCompare.epoch != sEpoch || !gMenu || !gMenu->shown()) cancelComparison();
+    if (sCompare.phase == COMPARE_READ) {
+        const auto outcome = GhostComparisonNative::poll(sCompare.request);
+        if (outcome == GhostComparisonLoad::PENDING) return true;
+        sCompare.phase = COMPARE_IDLE;
+#if !IS_EMULATOR
+        sTransferPhase = TRANSFER_RELEASE;
+        finishTransfer();
+#endif
+        if (outcome == GhostComparisonLoad::CAPACITY) notify("Ghost pair exceeds comparison capacity");
+        else if (outcome == GhostComparisonLoad::SOURCE) notify("These ghost routes cannot be compared");
+        else if (outcome != GhostComparisonLoad::LOADED) notify(kLoadIgnored);
+        else notify("Visual comparison");
+        return true;
+    }
+    if (!leaseQuiet || sPendingCommand != SUSAMUNE_GHOST_CMD_NONE) return false;
+    if (sCompare.cancelled) {
+        sCompare.phase = COMPARE_IDLE;
+        return true;
+    }
+    if (sCompare.phase == COMPARE_REQUEST_B) {
+        if (requestIdentity(sCompare.second, SUSAMUNE_GHOST_CMD_LOAD, "Reading ghost 2 of 2...",
+                            LOAD_DESTINATION_COMPARE_B) && sPendingCommand == SUSAMUNE_GHOST_CMD_LOAD) {
+            sCompare.phase = COMPARE_B;
+            return true;
+        }
+    } else if (sCompare.phase == COMPARE_START) {
+        if (claimTransfer()) {
+            if (GhostComparisonNative::begin(sCompare.request, sCompare.viewer,
+                    {sCompare.manifest[0], sCompare.imported[0]}, {sCompare.manifest[1], sCompare.imported[1]},
+                    transferPayload())) {
+                sCompare.phase = COMPARE_READ;
+                notify("Preparing two ghost tracks...");
+                return true;
+            }
+#if !IS_EMULATOR
+            if (sTransferPhase == TRANSFER_LOCAL) {
+                sTransferPhase = TRANSFER_RELEASE;
+                finishTransfer();
+            }
+#endif
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    sCompare.phase = COMPARE_IDLE;
+    notify("Could not prepare ghost comparison");
+    return true;
+}
+#else
+bool comparisonPending() { return false; }
+void cancelComparison() {}
+bool beginComparison(const Identity &, const Identity &) { return false; }
+static bool pollComparison(bool) { return false; }
+#endif
+
 void init() {
     // Never abandon a live transfer through a second initialization call.
     if (!quiet()) return;
+    GhostComparisonNative::stop();
+    memset(&sCompare, 0, sizeof(sCompare));
     memset(sPages, 0, 2 * kCatalogBytes);
     memset(&sPendingIdentity, 0, sizeof(sPendingIdentity));
     memset(&sLoadedIdentity, 0, sizeof(sLoadedIdentity));
@@ -858,42 +1109,47 @@ const GhostServicePage *onlinePage() {
 }
 
 bool browseOnline(bool nextPage, int level) {
+#if !IS_EMULATOR || TIMEWARP_LIVE_RACING
 #if !IS_EMULATOR
     if (!requestIdle()) return false;
     if (!sSharedBackend) { sStatus = "Update Moonshine launcher for online ghosts"; return false; }
+#else
+    if (busy()) { sStatus = kBusy; return false; }
+#endif
     GhostServiceQuery query = {};
-    const auto *current = onlinePage();
-    query.filter=current ? current->reserved >> 8 : 0;
-    if(level != -2) {
-        if(level < -1 || level >= ILing::count())return false;
-        query.filter=level<0?0:ILing::ghostBrowseFilter(level);nextPage=false;
+    query.filter = sWebOpen ? sWebFilter : 0;
+    if (level != -2) {
+        if (level < -1 || level >= ILing::count()) return false;
+        query.filter = level < 0 ? 0 : ILing::ghostBrowseFilter(level);
+        nextPage = false;
     }
     if (nextPage) {
         const auto *page = onlinePage();
         if (!page || !page->next[0]) return false;
         memcpy(query.cursor, page->next, sizeof(query.cursor));
     }
+#if !IS_EMULATOR
     if (!claimTransfer()) { sStatus = kBusy; return false; }
-    if(!sWebOpen){clearCatalog(true);sWebReady=false;}
-    sWebOpen = true; sRefreshQueued[1] = sImportScanQueued = false;
+#else
+    if (!DolphinGhostWeb::begin(query)) { sStatus = kBusy; return false; }
+#endif
+    if (!sWebOpen || query.filter != sWebFilter) {
+        clearCatalog(true);
+        sWebReady = false;
+    }
+    sWebOpen = true;
+    sWebFilter = query.filter;
+#if !IS_EMULATOR
+    sRefreshQueued[1] = sImportScanQueued = false;
     memcpy(transferPayload(), &query, sizeof(query));
     DCFlushRange(transferPayload(), sizeof(query));
     beginRequest(SUSAMUNE_GHOST_CMD_WEB_LIST, SUSAMUNE_GHOST_IMPORTED_PROFILE, 0,
         sizeof(query), 0, "Connecting to Delfino Ghosts...");
+#else
+    sPendingCommand = SUSAMUNE_GHOST_CMD_WEB_LIST;
+    sStatus = "Connecting to Delfino Ghosts...";
+#endif
     return true;
-#elif TIMEWARP_LIVE_RACING
-    if(busy()) { sStatus=kBusy; return false; }
-    GhostServiceQuery query={};const auto *current=onlinePage();
-    query.filter=current?current->reserved>>8:0;
-    if(level!=-2){
-        if(level < -1 || level>=ILing::count())return false;
-        query.filter=level<0?0:ILing::ghostBrowseFilter(level);nextPage=false;
-    }
-    if(nextPage){if(!current || !current->next[0])return false;memcpy(query.cursor,current->next,sizeof(query.cursor));}
-    if(!DolphinGhostWeb::begin(query)){sStatus=kBusy;return false;}
-    if(!sWebOpen){clearCatalog(true);sWebReady=false;}
-    sWebOpen=true;sPendingCommand=SUSAMUNE_GHOST_CMD_WEB_LIST;
-    sStatus="Connecting to Delfino Ghosts...";return true;
 #else
     (void)nextPage; (void)level; sStatus = "Visit Delfino Ghosts on your PC"; return false;
 #endif
@@ -933,8 +1189,59 @@ bool accountAction(unsigned action) {
     (void)action;sStatus="Visit Delfino Ghosts on your PC";return false;
 #endif
 }
+bool canRace(const SusamuneGhostSlotInfo &info) {
+    if (GhostComparisonNative::displaying()) return false;
+#if MOONSHINE_GHOST_TRACE && (!IS_EMULATOR || TIMEWARP_LIVE_RACING)
+#if !IS_EMULATOR
+    if (!sSharedBackend) return false;
+#endif
+    constexpr unsigned flags = SUSAMUNE_GHOST_SLOT_PRESENT | SUSAMUNE_GHOST_SLOT_STREAMED |
+                               SUSAMUNE_GHOST_SLOT_UNSAFE;
+    constexpr unsigned features = MS_TRACE_HAS_STAGE_START | MS_TRACE_HAS_VISUAL;
+    return sAvailable && GhostRecording::enabled() &&
+           (info.flags & flags) == (SUSAMUNE_GHOST_SLOT_PRESENT | SUSAMUNE_GHOST_SLOT_STREAMED) &&
+           info.region == kRegion && info.gameId == kGameId &&
+           info.canonicalVersion == MS_RECORDING_CATALOG_VERSION &&
+           ((info.flags & SUSAMUNE_GHOST_SLOT_IMPORTED) ? info.sampleCount != 0
+                                                     : info.sampleCount >= 2 && info.durationQf) &&
+           (info.requiredFeatures & features) == features &&
+           !(info.runFlags & SUSAMUNE_GHOST_RUN_SAVESTATE_USED);
+#else
+    (void)info;
+    return false;
+#endif
+}
+
+bool canUpload(const Identity &identity) {
+    return identity.profile != SUSAMUNE_GHOST_IMPORTED_PROFILE &&
+        (identity.flags & (SUSAMUNE_GHOST_SLOT_PRESENT | SUSAMUNE_GHOST_SLOT_IMPORTED |
+            SUSAMUNE_GHOST_SLOT_UNSAFE)) == SUSAMUNE_GHOST_SLOT_PRESENT;
+}
 bool uploadOnline(const Identity &identity) {
-    return requestIdentity(identity,SUSAMUNE_GHOST_CMD_WEB_UPLOAD,"Preparing upload...");
+    if (!canUpload(identity)) {
+        sStatus = kInvalidRequest;
+        return false;
+    }
+#if !IS_EMULATOR
+    const bool streamed = (identity.flags & SUSAMUNE_GHOST_SLOT_STREAMED) != 0;
+    const bool started = streamed
+        ? requestIdentity(identity, SUSAMUNE_GHOST_CMD_LOAD, "Preparing upload...", LOAD_DESTINATION_UPLOAD)
+        : requestIdentity(identity, SUSAMUNE_GHOST_CMD_WEB_UPLOAD, "Preparing upload...");
+#else
+    const bool started = requestIdentity(identity, SUSAMUNE_GHOST_CMD_WEB_UPLOAD, "Preparing upload...");
+#endif
+    if (started) sUploadPercent = -1;
+    return started;
+}
+int uploadProgress() {
+#if !IS_EMULATOR
+    if (sTraceUpload == TRACE_UPLOAD_CANCELLING) return -1;
+    if (sTraceUpload) return sUploadPercent;
+    if (sPendingCommand == SUSAMUNE_GHOST_CMD_LOAD &&
+        (sPendingLoadDestination == LOAD_DESTINATION_UPLOAD ||
+         sPendingLoadDestination == LOAD_DESTINATION_CANCELLED_UPLOAD)) return -1;
+#endif
+    return sPendingCommand == SUSAMUNE_GHOST_CMD_WEB_UPLOAD ? sUploadPercent : -2;
 }
 UploadDraft &uploadDraft() {
     // Upload and imported browsing are mutually exclusive modal pages.
@@ -962,6 +1269,39 @@ void closeOnline() {
 #endif
 }
 
+bool closeUpload() {
+#if !IS_EMULATOR
+    if (sPendingCommand == SUSAMUNE_GHOST_CMD_LOAD &&
+        sPendingLoadDestination == LOAD_DESTINATION_UPLOAD) {
+        sPendingLoadDestination = LOAD_DESTINATION_CANCELLED_UPLOAD;
+        notify(kCancellingUpload);
+    }
+    if (sTraceUpload) {
+        sTraceUpload = TRACE_UPLOAD_CANCELLING;
+        GhostTraceShare::cancelUpload();
+        notify(kCancellingUpload);
+    }
+#endif
+    if (sPendingCommand == SUSAMUNE_GHOST_CMD_WEB_UPLOAD) {
+#if IS_EMULATOR && TIMEWARP_LIVE_RACING
+        const SusamuneGhostStorageRequest request = {
+            SUSAMUNE_GHOST_STORAGE_MAGIC, SUSAMUNE_GHOST_STORAGE_VERSION,
+            sPendingCommand, sPendingSequence, sPendingProfile, 0, sPendingSlot, 0,
+            SUSAMUNE_GHOST_REQUEST_CANCEL_UPLOAD, 0};
+        if (DolphinGhostAccount::begin(request)) {
+            sUploadPercent = -1;
+            closeOnline();
+            notify(kCancellingUpload);
+            return true;
+        }
+#endif
+        notify("Upload already submitted");
+        return false;
+    }
+    if (busy()) closeOnline();
+    return true;
+}
+
 void update() {
     GhostRecording::poll();
 #if IS_EMULATOR && TIMEWARP_LIVE_RACING
@@ -986,17 +1326,67 @@ void update() {
         return;
     }
 #endif
+    if (sCompare.phase == COMPARE_READ && pollComparison(false)) return;
 #if !IS_EMULATOR
     if (!transferReady()) return;
     if (sTransferPhase == TRANSFER_CONSUME || sTransferPhase == TRANSFER_RELEASE) {
         finishTransfer();
         return;
     }
-    if (sTransferPhase == TRANSFER_LOCAL || sTransferPhase == TRANSFER_READING) return;
+    if (sTransferPhase == TRANSFER_LOCAL ||
+        (sTransferPhase == TRANSFER_READING && !GhostRaceLoad::active())) return;
     submitTransfer();
 #endif
+    if (GhostRaceLoad::active()) {
+        if (sPendingEpoch != sEpoch || !identityValid(sPendingIdentity)) GhostRaceLoad::cancel();
+        const auto result = GhostRaceLoad::poll();
+        if (result == GhostRaceLoad::PENDING) return;
+        if (result == GhostRaceLoad::LOADED) {
+            sLoadedIdentity = sPendingIdentity;
+            sLoadedValid = true;
+            notify(kRaceLoaded);
+        } else notify(result == GhostRaceLoad::CANCELLED ? kLoadIgnored
+                      : result == GhostRaceLoad::TOO_LONG ? "Ghost exceeds race capacity" : kImportFailed);
+#if !IS_EMULATOR
+        sTransferPhase = TRANSFER_CONSUME;
+        finishTransfer();
+#endif
+        return;
+    }
     const GhostTraceShare::Result exporting=GhostTraceShare::poll();
-    if(exporting==GhostTraceShare::RUNNING){sStatus="Exporting MSGT recording...";return;}
+#if !IS_EMULATOR
+    if (sTraceUpload) {
+        if (exporting == GhostTraceShare::RUNNING) {
+            if (sTraceUpload != TRACE_UPLOAD_CANCELLING) updateExportStatus();
+            return;
+        }
+        const bool cancelled = sTraceUpload == TRACE_UPLOAD_CANCELLING;
+        sTraceUpload = TRACE_UPLOAD_IDLE;
+        if (cancelled) {
+            notify(exporting == GhostTraceShare::FAILED ? "Could not clear upload staging" : kUploadCancelled);
+            return;
+        }
+        if (exporting == GhostTraceShare::FAILED) { notify(kExportFailed); return; }
+        if (!claimTransfer()) { sTraceUpload = TRACE_UPLOAD_PREPARING; return; }
+        GhostServiceTraceUpload request{};
+        if (!GhostTraceShare::takeUpload(request.nonce, request.run)) {
+            if (sTransferPhase == TRANSFER_LOCAL) {
+                sTransferPhase = TRANSFER_RELEASE;
+                finishTransfer();
+            }
+            notify(kExportFailed);
+            return;
+        }
+        request.metadata = uploadDraft().upload;
+        sUploadPercent = -1;
+        memcpy(transferPayload(), &request, sizeof(request));
+        DCFlushRange(transferPayload(), sizeof(request));
+        beginRequest(SUSAMUNE_GHOST_CMD_WEB_UPLOAD, sPendingIdentity.profile, sPendingIdentity.id,
+                     sizeof(request), 0, "Preparing upload...", 0, sPendingIdentity.generation);
+        return;
+    }
+    if (exporting == GhostTraceShare::RUNNING) { updateExportStatus(); return; }
+#endif
     if(exporting==GhostTraceShare::SAVED){notify(kExportedShare);return;}
     if(exporting==GhostTraceShare::FAILED){notify(kExportFailed);return;}
     observeProfile();
@@ -1012,12 +1402,18 @@ void update() {
 #endif
         return;
     }
-    unsigned queuedToken=0;
-    if (GhostRecording::takeQueuedSave(sProfile, queuedToken)) {
-        if (!saveNew(queuedToken)) notify(sStatus);
+    if (pollComparison(true)) return;
+    if (GhostRecording::queuedSave()) {
+        unsigned queuedToken = 0;
+        if (GhostRecording::takeQueuedSave(sProfile, queuedToken)) {
+            if (!saveNew(queuedToken)) notify(sStatus);
+        } else if (GhostRecording::queuedSave()) {
+            sStatus = kSaving;
+        } else {
+            notify(GhostRecording::statusText());
+        }
         return;
     }
-    if (GhostRecording::queuedSave()) { sStatus=kSaving;return; }
     for (int imported = 0; imported < 2; imported++) {
         if (imported && sWebOpen) continue;
         if (!sRefreshQueued[imported]) continue;
@@ -1221,7 +1617,7 @@ bool exportShare(const Identity &identity) {
 #else
     if(identity.profile==SUSAMUNE_GHOST_IMPORTED_PROFILE){sStatus=kInvalidRequest;return false;}
     if(identity.flags&SUSAMUNE_GHOST_SLOT_STREAMED)
-        return requestIdentity(identity,SUSAMUNE_GHOST_CMD_LOAD,"Preparing MSGT export...",LOAD_DESTINATION_EXPORT);
+        return requestIdentity(identity,SUSAMUNE_GHOST_CMD_LOAD,kLoading,LOAD_DESTINATION_EXPORT);
     return requestIdentity(identity, SUSAMUNE_GHOST_CMD_EXPORT, kExportingShare);
 #endif
 }
@@ -1251,9 +1647,10 @@ bool removeImported(int slot) {
     return remove(identity);
 }
 bool busy() {
+    if (GhostRaceLoad::active() || GhostComparisonNative::loading()) return true;
     if (GhostRecordingNative::watchWaiting() || GhostRecordingNative::fileBusy() || GhostRecording::queuedSave() || GhostTraceShare::busy() || GhostTraceFlat::active()) return true;
 #if !IS_EMULATOR
-    if (sTransferPhase != TRANSFER_NONE || sTransferFailed) return true;
+    if (sTransferPhase != TRANSFER_NONE || sTransferFailed || sTraceUpload) return true;
 #endif
     return sPendingCommand != SUSAMUNE_GHOST_CMD_NONE;
 }

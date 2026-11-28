@@ -178,7 +178,9 @@ public:
         if (mPage == SCRUB) { TasScrub::draw(menu, x, y, w, h); return; }
         if (TasProject::checkpointOverwritePending()) {
             char question[64];
-            snprintf(question, sizeof(question), "Replace %s?", JapaneseUi::text(TasProject::roleName(TasProject::pendingCheckpointRole())));
+            JapaneseUi::TextBuffer translation;
+            snprintf(question, sizeof(question), "Replace %s?",
+                     JapaneseUi::text(TasProject::roleName(TasProject::pendingCheckpointRole()), translation));
             menu->drawMenuText(question, x + 4, y + 44, 17, 17, cRowSel());
             menu->drawMenuText("This replaces the checkpoint with your current position.", x + 4, y + 84, 13, 13, cRow());
             drawHelpLine(menu, x, y, w, h, "A: replace checkpoint   B: keep it"); return;

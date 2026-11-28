@@ -4,6 +4,7 @@ from pathlib import Path
 import random
 import tempfile
 import unittest
+import zlib
 
 from test_practice_tape import function_source
 from test_state_codec import Guarded, Result, Span
@@ -47,6 +48,7 @@ namespace StateStorage {
  void *tailWindowBase(){return second;} unsigned tailWindowSize(){return 0x4E000;}
 }
 namespace GhostStorage {bool quiet(){return ghostQuiet;}}
+namespace GhostRecording {void checkpointCleared(u32,u32){}}
 namespace StateWorkLease {
  Guard::Guard(bool needed):mHeld(needed&&workAllowed){if(mHeld)++held;}
  Guard::~Guard(){if(mHeld)--held;}
@@ -69,7 +71,7 @@ extern "C" {
 __declspec(dllexport) void setup(StateStore::Store*s,TWStageMemory*m,void*w,void*p,void*t,unsigned tn){
  store=s;testWorkspace=w;second=p;nativeTable=t;nativeBytes=tn;staging=m->staging;
  sSharedMemory=*m;sSharedBanks=*m->pool;
- for(unsigned i=0;i<4;++i){sPoolMemory.banks[i]=m->pool->banks[i];sPoolMemory.sizes[i]=m->pool->sizes[i];}
+ for(unsigned i=0;i<STATE_POOL_MEMORY_BANKS;++i){sPoolMemory.banks[i]=m->pool->banks[i];sPoolMemory.sizes[i]=m->pool->sizes[i];}
  sPool={};for(unsigned i=0;i<3;++i){sSlots[i]={};sPackedChecksums[i]=0;}sCandidate={};
  sNextGeneration=0;shared=sSharedReady=sMetadataReady=storageQuiet=ghostQuiet=workAllowed=mapAllowed=true;
  sBusy=sAwaitingLoadApproval=diskBusy=manager.mLoadPending=false;sDiskBorrow.generation=0;
@@ -80,9 +82,23 @@ __declspec(dllexport) int save(unsigned slot,const void*p,unsigned n,unsigned mo
  if(!sharedStoreValid())return 0;
  sCandidate={};sCandidate.header.magic=kSnapshotMagic;sCandidate.rawSize=n;sCandidate.generation=sNextGeneration+1;
  sCandidate.sidecars[0]=41+slot;sCandidate.parentEpisode=5+slot;
- StateCodec::ReadSpan source={p,n};bool ok=mode<3?
+ StateCodec::ReadSpan source={p,n};
+ if(mode==5){
+  sSharedStore.memory=&sSharedMemory;
+  const bool ok=saveSharedRam(&source,1,n,slot,*out,{},true,true);
+  if(ok)++sNextGeneration;
+  return ok;
+ }
+ bool ok=mode<3?
   compressSharedCandidate(&source,1,slot,mode,*out):saveSharedCandidate(&source,1,n,slot,*out);
+ if(!ok && mode==4)ok=saveDenseSharedCandidate(&source,1,slot,*out,{});
  if(ok)++sNextGeneration;return ok;
+}
+__declspec(dllexport) unsigned measureCompact(const void*p,unsigned n,bool dense){
+ StateCodec::ReadSpan source={p,n};
+ const auto r=dense?StateCodec::compressDenseDeflate(testWorkspace,0x4e000,&source,1,0,0):
+  StateCodec::compress(testWorkspace,0x4e000,&source,1,0,0,true,false);
+ return r.status==StateCodec::SUCCESS?r.compressedBytes:0;
 }
 __declspec(dllexport) int retained(unsigned slot,unsigned compact){return repackSharedRetained(slot,compact!=0);}
 __declspec(dllexport) void identity(unsigned slot,StateStore::Identity*out){*out=sharedIdentity(slot);}
@@ -123,6 +139,7 @@ class SharedRamTests(unittest.TestCase):
             'u32 metadataTag(', 'StateStore::Identity sharedIdentity(', 'bool sharedStoreValid(',
             'bool abortSharedCandidate(', 'bool sealSharedCandidate(', 'bool compressSharedCandidate(',
             'u32 repackedMetadataTag(', 'bool repackSharedRetained(', 'bool saveSharedCandidate(',
+            'bool saveDenseSharedCandidate(', 'bool saveSharedRam(',
             'u32 nextGeneration(', 'bool SavestateManager::sharedStoreReady(',
             'bool SavestateManager::initSharedStore(', 'bool SavestateManager::clearSlot('))
         functions = functions.replace('StateStore::init(', 'StateStore::nativeInit(')
@@ -132,6 +149,7 @@ class SharedRamTests(unittest.TestCase):
         p, u = C.c_void_p, C.c_uint
         for name, args in {
             'setup': [p, p, p, p, p, u], 'save': [u, p, u, u, C.POINTER(Result)],
+            'measureCompact': [p, u, C.c_bool],
             'retained': [u, u], 'identity': [u, C.POINTER(Identity)],
             'meta': [u, u], 'binding': [], 'corruptMeta': [u], 'initFault': [u], 'init': [], 'get': [u],
             'clear': [u, u, u], 'cleared': []
@@ -184,6 +202,23 @@ class SharedRamTests(unittest.TestCase):
         self.assertTrue(self.codec.lib.binding())
         self.assertTrue(self.second.guards())
 
+    def test_busy_library_preserves_transfer_and_all_occupied_state_slots(self):
+        self.make_store()
+        raw = [bytes([71+i])*0x60123 for i in range(3)]
+        for slot in range(3):
+            self.assertTrue(self.save(slot,raw[slot],0)[0])
+        stage=self.store.pool.stage_memory
+        stage_pointer=C.cast(stage.staging,C.c_void_p).value
+        C.memset(stage_pointer,0x97,stage.size)
+        C.memset(self.second.ptr,0x8a,self.second.size)
+        for slot in (2,0,1,0):
+            raw[slot]=raw[slot][:-1]+bytes([raw[slot][-1]+1])
+            self.assertTrue(self.save(slot,raw[slot],5)[0])
+            for i in range(3):self.sync(i,raw[i])
+            self.assertEqual(C.string_at(stage_pointer,stage.size),bytes([0x97])*stage.size)
+            self.assertEqual(C.string_at(self.second.ptr,self.second.size),bytes([0x8a])*self.second.size)
+        self.assertTrue(self.codec.lib.binding())
+
     def test_deflate_fallback_and_retained_repack_keep_external_generation(self):
         self.make_store()
         raw = bytes([31]) * 0x60123
@@ -216,6 +251,55 @@ class SharedRamTests(unittest.TestCase):
             self.sync(slot, raw)
             self.assertEqual(bytes(self.store.identities[slot]), old[slot])
         self.assertEqual(self.codec.lib.meta(0, 5), 3)
+        self.assertTrue(self.codec.lib.binding())
+
+    def test_capacity_rescue_only_after_refusal_and_remains_a_self_contained_state(self):
+        self.make_store()
+        rng = random.Random(0)
+        words = [b'1234567890' * 3, b'1234567890' * 2, b'9876543210' * 3]
+        raw = b''.join(bytes(rng.randrange(8) for _ in range(100)) + rng.choice(words)
+                       for _ in range(3500))
+        source = C.create_string_buffer(raw)
+        compact = self.codec.lib.measureCompact(source, len(raw), False)
+        dense = self.codec.lib.measureCompact(source, len(raw), True)
+        self.assertLess(dense + 32, compact)
+        self.assertGreater(dense, compact - compact // 32)
+
+        other = random.Random(1).randbytes(0x8000)
+        self.assertTrue(self.save(0, other, 2)[0])
+        other_size = self.store.identities[0].packed
+        small_state = b'replaceable' * 456
+        self.make_store(sizes=[0x8000 + ((other_size + 31) & ~31) + ((dense + 31) & ~31)])
+        self.assertTrue(self.save(0, other, 2)[0])
+        self.assertTrue(self.save(1, small_state)[0])
+        old = bytes(self.store.identities[0]), bytes(self.store.identities[1])
+        baseline, _ = self.save(1, raw)
+        self.assertFalse(baseline)
+        self.sync(0, other)
+        self.sync(1, small_state)
+        self.assertEqual(tuple(bytes(i) for i in self.store.identities[:2]), old)
+
+        self.assertTrue(self.save(1, raw, 4)[0])
+        self.assertEqual(self.store.identities[1].kind, 1)
+        self.assertEqual(self.store.identities[1].packed, dense)
+        self.assertEqual(zlib.decompress(self.store.roots[1][1]), raw)
+        self.assertEqual(self.store.identities[1].generation, 3)
+        self.assertTrue(self.codec.lib.clear(0, 1, 1))
+        self.sync(1, raw)
+        self.assertTrue(self.save(1, small_state, 4)[0])
+        self.assertEqual(self.store.identities[1].kind, 0)
+        self.assertTrue(self.codec.lib.binding())
+
+    def test_exhausted_rescue_keeps_all_occupied_states(self):
+        self.make_store(sizes=[0x90000, 0x40000, 0x40000, 0x40000], staging=0x40000)
+        raws = [random.Random(i).randbytes(0x30123) for i in range(3)]
+        for slot, raw in enumerate(raws):
+            self.assertTrue(self.save(slot, raw)[0])
+        old = [bytes(i) for i in self.store.identities]
+        self.assertFalse(self.save(1, random.Random(77).randbytes(0x200000), 4)[0])
+        for slot, raw in enumerate(raws):
+            self.sync(slot, raw)
+            self.assertEqual(bytes(self.store.identities[slot]), old[slot])
         self.assertTrue(self.codec.lib.binding())
 
     def test_retained_repack_refuses_to_trade_shared_blocks_for_more_pool_bytes(self):
@@ -261,7 +345,7 @@ class SharedRamTests(unittest.TestCase):
     def test_init_gates_refuse_without_touching_stale_directory(self):
         for fault in range(1, 25):
             with self.subTest(fault=fault):
-                self.make_store(sizes=[0x90000, 0x40000, 0x40000, 0x40000])
+                self.make_store(sizes=[0x90000, 0x40000, 0x40000, 0x40000, 0x40000])
                 C.memset(self.store.pool.memory.banks[0], 0xA5, 0x8000)
                 self.codec.lib.initFault(fault)
                 before = C.string_at(self.store.pool.memory.banks[0], 0x8000)
@@ -271,7 +355,7 @@ class SharedRamTests(unittest.TestCase):
                 self.assertEqual(self.codec.lib.get(1), 0)
 
     def test_virgin_owned_init_discards_only_old_directory_and_is_idempotent(self):
-        self.make_store(sizes=[0x90000, 0x40000, 0x40000, 0x40000])
+        self.make_store(sizes=[0x90000, 0x40000, 0x40000, 0x40000, 0x40000])
         bank = self.store.pool.memory.banks[0]
         C.memset(bank, 0xA5, 0x8040)
         self.codec.lib.initFault(0)

@@ -133,6 +133,7 @@ extern u32 DOLSize;
  * @param Region Region byte from Game ID.
  * @return True if a patch was applied; false if not.
  */
+__attribute__((target("thumb")))
 bool PatchStaticWidescreen(u32 TitleID, u32 Region)
 {
 	switch (TRIGame)

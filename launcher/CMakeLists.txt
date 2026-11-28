@@ -37,7 +37,7 @@ option(LAUNCHER_DISABLE_SUSAMUNE_PATCH "Disable the Susamune patch in the launch
 option(MOONSHINE_MEM2_DIAGNOSTICS "Log read-only IOS/launcher memory ownership" OFF)
 option(MOONSHINE_MEMORY_MONITOR_ONLY "Limit diagnostic launchers to PAL/US" OFF)
 option(TIMEWARP_LIVE_RACING "Prototype nonblocking live racing transport" OFF)
-option(MOONSHINE_GHOST_TRACE "Private background SD ghost capture experiment" OFF)
+option(MOONSHINE_GHOST_TRACE "Enable MSGT recording and replay" OFF)
 option(MOONSHINE_LOADING_DIAGNOSTICS "Buffer private load-phase diagnostics" OFF)
 option(SUSAMUNE_MINIMAL_FREETYPE
     "Register only the FreeType modules used by the embedded TrueType font" ON)

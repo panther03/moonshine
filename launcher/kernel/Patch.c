@@ -46,7 +46,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 #include "codehandleronly.h"
 #include "ff_utf8.h"
 #include "susamune/mem2_map.h"
+#define SUSAMUNE_MOD_V4_CRC_BYTE SusamuneCrcByte
 #include "susamune/mod_bin.h"
+#undef SUSAMUNE_MOD_V4_CRC_BYTE
 #include "susamune/mod_boot.h"
 #include "susamune/ghost_model_asset.h"
 
@@ -4096,6 +4098,12 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 // The staged mod_<region>.bin, if the loader found one for this disc. PatchGame
 // can consume this immutable prefix again after an in-session reset; the asset
 // vault begins at the staged-file ceiling after PatchSusamune copies the code.
+__attribute__((noinline)) int SusamuneKernelModFileValid(
+    const struct SusamuneModHeader *header, unsigned int gameId, unsigned int size)
+{
+    return SusamuneModFileValid(header, gameId, size);
+}
+
 static const struct SusamuneModHeader *SusamuneModStaged(void)
 {
     const struct SusamuneModHeader *hdr = SUSAMUNE_MOD_PHYS_PTR;
@@ -4105,7 +4113,7 @@ static const struct SusamuneModHeader *SusamuneModStaged(void)
         return NULL;
     size = SusamuneModFileSize(hdr);
     sync_before_read((void*)hdr, size);
-    if(!SusamuneModFileValid(hdr,GAME_ID,size))return NULL;
+    if(!SusamuneKernelModFileValid(hdr,GAME_ID,size))return NULL;
     if((SusamuneModMenuCodeAddress(hdr)==SUSAMUNE_UPPER_MENU_CODE_CONSOLE_PPC_BASE ||
         SusamuneModMenuCodeAddress(hdr)==SUSAMUNE_TRACE_MENU_CODE_CONSOLE_PPC_BASE) &&
         !(SUSAMUNE_CFG_PHYS_PTR->flags&MOONSHINE_GHOST_MEMORY_FLAG))return NULL;
@@ -4118,7 +4126,7 @@ static const struct SusamuneModHeader *SusamuneModStaged(void)
 static bool SusamuneShadowAssetValid(
 	const struct SusamuneGhostShadowAsset *asset)
 {
-	sync_before_read((void*)asset, SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE);
+	sync_before_read((void*)asset, SUSAMUNE_GHOST_SHADOW_ASSET_SIZE);
 	return asset->magic == SUSAMUNE_GHOST_SHADOW_ASSET_MAGIC &&
 		asset->version == SUSAMUNE_GHOST_MODEL_ASSET_VERSION &&
 		asset->headerSize == SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE &&
@@ -4137,7 +4145,7 @@ static bool SusamuneShadowAssetValid(
 static bool SusamunePiantaAssetValid(
 	const struct SusamuneGhostPiantaAsset *asset)
 {
-	sync_before_read((void*)asset, SUSAMUNE_GHOST_PIANTA_ASSET_BUFFER_SIZE);
+	sync_before_read((void*)asset, SUSAMUNE_GHOST_PIANTA_ASSET_SIZE);
 	return asset->magic == SUSAMUNE_GHOST_PIANTA_ASSET_MAGIC &&
 		asset->version == SUSAMUNE_GHOST_MODEL_ASSET_VERSION &&
 		asset->headerSize == SUSAMUNE_GHOST_MODEL_ASSET_HEADER_SIZE &&
@@ -4185,23 +4193,27 @@ static void SusamunePreserveGhostModelAssets(
 	void *piantaMaster = (void*)SUSAMUNE_GHOST_PIANTA_MASTER_PHYS_PTR;
 
 	// A larger future mod may own these bytes and must remain repeat-patchable.
-	if (fileSize > SUSAMUNE_GHOST_ASSET_VAULT_OFFSET)
+	const bool compact = SusamuneModV4CompactShadow(hdr);
+	if (!compact && fileSize > SUSAMUNE_GHOST_ASSET_VAULT_OFFSET)
 	{
 		dbgprintf("Patch:Ghost model vault unavailable (mod file 0x%X)\r\n",
 			fileSize);
 		return;
 	}
 
-	if (SusamuneShadowAssetValid(shadow))
-		SusamunePublishAsset(shadowMaster, shadow,
-			SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE);
-	else if (!SusamuneShadowAssetValid(
-			(const struct SusamuneGhostShadowAsset*)shadowMaster))
-		SusamuneClearAssetHeader(shadowMaster);
+	/* The loader has already published the compact master in its own span. */
+	if (!compact) {
+		if (SusamuneShadowAssetValid(shadow))
+			SusamunePublishAsset(shadowMaster, shadow,
+				SUSAMUNE_GHOST_SHADOW_MASTER_SIZE);
+		else if (!SusamuneShadowAssetValid(
+				(const struct SusamuneGhostShadowAsset*)shadowMaster))
+			SusamuneClearAssetHeader(shadowMaster);
+	}
 
 	if (SusamunePiantaAssetValid(pianta))
 		SusamunePublishAsset(piantaMaster, pianta,
-			SUSAMUNE_GHOST_PIANTA_ASSET_BUFFER_SIZE);
+			SUSAMUNE_GHOST_PIANTA_MASTER_SIZE);
 	else if (!SusamunePiantaAssetValid(
 			(const struct SusamuneGhostPiantaAsset*)piantaMaster))
 		SusamuneClearAssetHeader(piantaMaster);
@@ -4339,11 +4351,14 @@ void PatchSusamune(void)
 	sync_before_read((void*)hdr, fileSize);
 
 	base = hdr->baseAddr & 0x7FFFFFFF;
+    const u32 primaryMenu = SusamuneModMenuCodeAddress(hdr);
+    const u32 lowerMenuSize = SusamuneModLowerMenuCodeSize(hdr);
     if ((SusamuneModFileVersion(hdr) == SUSAMUNE_MOD_VERSION_V4 ?
-        SusamuneModV4InstallMapped(hdr, fileSize, GAME_ID, 0,
+        SusamuneModV4InstallMappedSpans(hdr, fileSize, GAME_ID, 0,
             SUSAMUNE_MEM2_MODBIN_PPC_BASE, (void*)base, SUSAMUNE_MOD_REGION_SIZE, hdr->baseAddr,
-            (void*)(SusamuneModMenuCodeAddress(hdr) & 0x7FFFFFFFu),
-            SusamuneModV4MenuCapacity(0,SusamuneModMenuCodeAddress(hdr)), SusamuneModMenuCodeAddress(hdr)) :
+            (void*)(primaryMenu & 0x7FFFFFFFu), SusamuneModV4MenuCapacity(0,primaryMenu), primaryMenu,
+            (void*)(SUSAMUNE_MENU_CODE_CONSOLE_PPC_BASE & 0x7FFFFFFFu),
+            SUSAMUNE_MENU_CODE_SIZE, SUSAMUNE_MENU_CODE_CONSOLE_PPC_BASE) :
         SusamuneModInstall(hdr, GAME_ID, fileSize, (void*)base,
             SUSAMUNE_MOD_REGION_SIZE, hdr->baseAddr)) != SUSAMUNE_MOD_V4_OK)
     {
@@ -4370,13 +4385,15 @@ void PatchSusamune(void)
 	}
 
     write32(SUSAMUNE_MOD_BOOT_COLD_START, SusamuneModColdAddress(hdr));
-    if (SusamuneModMenuCodeSize(hdr))
-        sync_after_write((void*)(SusamuneModMenuCodeAddress(hdr) & 0x7FFFFFFFu),
-            SusamuneModMenuCodeSize(hdr));
+    if (primaryMenu)
+        sync_after_write((void*)(primaryMenu & 0x7FFFFFFFu), SusamuneModMenuCodeSize(hdr));
+    if (lowerMenuSize)
+        sync_after_write((void*)(SUSAMUNE_MENU_CODE_CONSOLE_PPC_BASE & 0x7FFFFFFFu), lowerMenuSize);
     write32(SUSAMUNE_MOD_BOOT_COLD_LINES, (SusamuneModColdSize(hdr) >> 5) |
-        (SusamuneModMenuCodeSize(hdr) ? SUSAMUNE_MOD_BOOT_MENU_CODE : 0) |
-        (SusamuneModMenuCodeAddress(hdr)==SUSAMUNE_UPPER_MENU_CODE_CONSOLE_PPC_BASE ? SUSAMUNE_MOD_BOOT_UPPER_MENU_CODE : 0) |
-        (SusamuneModMenuCodeAddress(hdr)==SUSAMUNE_TRACE_MENU_CODE_CONSOLE_PPC_BASE ? SUSAMUNE_MOD_BOOT_TRACE_MENU_CODE : 0));
+        (primaryMenu ? SUSAMUNE_MOD_BOOT_MENU_CODE : 0) |
+        (primaryMenu==SUSAMUNE_UPPER_MENU_CODE_CONSOLE_PPC_BASE ? SUSAMUNE_MOD_BOOT_UPPER_MENU_CODE : 0) |
+        (primaryMenu==SUSAMUNE_TRACE_MENU_CODE_CONSOLE_PPC_BASE ? SUSAMUNE_MOD_BOOT_TRACE_MENU_CODE : 0) |
+        (lowerMenuSize ? SUSAMUNE_MOD_BOOT_LOWER_MENU_CODE : 0));
 
     if(SusamuneModFileVersion(hdr)==SUSAMUNE_MOD_VERSION_V4)
         ISOAdmitExtraCache(SusamuneModQuickWord((const u8*)hdr+48));

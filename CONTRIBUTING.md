@@ -10,30 +10,33 @@ are investigation history; current source and shared headers define the contract
 2. Run `python setup_venv.py`. Use that virtualenv's Python for all scripts below.
 3. Run `python scripts/developer_check.py`. It reports missing build dependencies
    without modifying the checkout or downloading anything.
-4. Build all three regions, for both environments. From PR27 onward there is one
-   release command; do not copy another `package_prNN.py`.
+4. Build all three regions for Wii and standard Dolphin.
 
 ```text
-python scripts/release_prerelease.py configure --prototype 27
-python scripts/release_prerelease.py build --prototype 27 --target all
-python scripts/release_prerelease.py package --prototype 27 --summary "Safe race starts and draft prompts"
+python scripts/release_prerelease.py build --prototype 80
 ```
 
-Use `--cmake /path/to/cmake` if CMake is not on PATH, and `--jobs N` to choose
-parallelism. Trees are `build/pr27-console` and `build/pr27-emu`; package output
-is create-only. The packager requires `doc/pr27-testing.txt` and
-`doc/pr27-next-steps.txt`. Future prototype numbers use the same command.
-Previous numbered packagers remain archived for reproducing their releases.
+The release command configures `build/pr80-console` and `build/pr80-emu` with
+the same public Timewarp flags. It enables MSGT and leaves private diagnostics
+off. Use `--cmake /path/to/cmake` if needed, `--jobs N` to choose parallelism,
+or `--target console` or `--target emu` to build one platform.
 
-Build receipts hash current sources and verify all protected timer symbols,
-strings, dependencies and hook writes. Any edit after a build invalidates its
-receipt: rebuild before packaging. Never copy an old mod binary to make a
-package pass. Dolphin BPS export is still a separate existing pipeline in
-`scripts/package_timewarp_dolphin.py`; this command packages the Wii release.
+Build receipts record source hashes, the feature profile, and protected timer
+checks. A source change invalidates the receipts. Rebuild before packaging.
 
-Clean regional disc dumps are required for Dolphin export/runtime validation,
-not supplied by this repository. Configure `SMS_ISO` for the region being
-exported. Ship source-free patches, never game ISOs or extracted retail assets.
+For Wii and Dolphin ZIPs in English and Japanese, supply clean regional disc
+dumps. Dolphin packaging applies the patches to temporary copies, verifies the
+changed and unchanged bytes, then removes the copies. Only source-free patches
+go into ZIPs. No disc dumps are needed for compile and host test checks.
+
+```text
+python scripts/release_prerelease.py package --prototype 80 --jp-iso JP.iso --us-iso US.iso --pal-iso PAL.iso
+```
+
+For Wii ZIPs only, use `package --prototype 80 --target console`. Output is
+create-only in `build/pr80-package-release`, or a path set with `--output`.
+The manifest records the verification performed. Verify controller play, timing,
+and online behavior separately before publishing.
 
 ## Make a change
 
@@ -62,6 +65,21 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'scripts'
 python -m unittest scripts.test_live_race_match scripts.test_live_group scripts.test_online_menu_routes
 ```
 
+Run the same host parity gate used before merges with:
+
+```text
+python scripts/run_parity.py --host-only --output build/parity
+```
+
+After building both platforms, also validate each regional manifest and packed
+mod with the parity runner.
+
+```text
+python scripts/run_parity.py --wii-build build/pr80-console --dolphin-build build/pr80-emu --output build/parity-paired
+```
+
+The cross-builds and host checks cover the release profile. A gameplay run is
+still required for hardware timing and presentation.
 The subsystem map names focused suites. Several native fixtures use the bundled
 Windows host compiler and load generated DLLs; they are not portable Linux tests.
 Use a writable TEMP directory. Socket tests need real loopback access. Do not

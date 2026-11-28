@@ -99,7 +99,7 @@ class NativeRecordingTests(unittest.TestCase):
  def test_cancelled_or_wrong_region_reply_never_arms(self):
   self.lib.preparing_set(0);self.assertEqual(self.lib.load(0x474d5350,1,0,1),0)
   self.lib.preparing_set(1);self.assertEqual(self.lib.load(0x474d534a,1,0,1),0);self.assertEqual(self.lib.ready(),0)
- def test_watch_two_and_racing_are_refused_until_supported(self):
+ def test_full_world_backend_declines_visual_only_operations(self):
   self.lib.prepare(1);self.assertEqual(self.lib.load(0x474d5350,1,0,1),0)
   self.lib.prepare(0)
   for observer,secondary in ((0,0),(1,1)):self.assertEqual(self.lib.load(0x474d5350,observer,secondary,1),0)

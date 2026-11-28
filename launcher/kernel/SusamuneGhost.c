@@ -1,5 +1,9 @@
 #include "MoonshineNetLog.h"
 #include "GhostTraceBranchStorage.h"
+#include "GhostTraceReadStorage.h"
+#include "GhostTraceStorage.h"
+#include "susamune/ghost_trace_export.h"
+#include "susamune/ghost_trace_share_file.h"
 #include "susamune/ghost_trace_stream_storage.h"
 /*
 
@@ -104,6 +108,9 @@ enum OperationPhase
 	OP_DELETE_RECLAIM,
 	OP_IMPORTED_DELETE,
     OP_WEB_WAIT, OP_WEB_READ, OP_WEB_VALIDATE
+#if MOONSHINE_GHOST_TRACE
+    , OP_WEB_UPLOAD_CAPABILITY, OP_WEB_UPLOAD_HASH, OP_WEB_UPLOAD_START
+#endif
 };
 
 enum ValidateResult
@@ -190,6 +197,10 @@ static u8 LoadAttemptedBanks;
 static bool ImportDirOpen;
 static u32 ImportCandidateSize;
 static u32 ImportPrefixSize;
+#if MOONSHINE_GHOST_TRACE
+static struct MsTraceSharedFile SharedImport;
+static bool ImportIsTrace;
+#endif
 static struct SusamuneGhostCatalogPage Page;
 static bool DirectoryScan;
 static bool AutoProbe;
@@ -227,6 +238,28 @@ typedef char WebFitsListCache[sizeof(BrowseMemory.session)<=sizeof(ListCache)?1:
 static bool WebCacheOwned;
 static struct GhostAccount WebAccount;
 static struct GhostServiceUpload WebUpload;
+#if MOONSHINE_GHOST_TRACE
+struct TraceUploadWork {
+    FIL file;
+    br_sha256_context sha;
+    unsigned nonce,run,bytes,offset,adler,expectedAdler;
+    unsigned char digest[32];
+    bool open,readFailed;
+};
+struct TraceUploadStage {
+    unsigned char ring[GHOST_SERVICE_UPLOAD_RING_SIZE];
+    struct TraceUploadWork work;
+};
+typedef char TraceUploadStageFits[
+    __builtin_offsetof(struct TraceUploadStage,work)==GHOST_SERVICE_UPLOAD_RING_SIZE &&
+    sizeof(struct TraceUploadStage)+GHOST_SERVICE_WORK_SIZE<=SUSAMUNE_TRANSFER_STAGE_SIZE?1:-1];
+/* The GHOST lease owns this state until the worker retires and we close the file. */
+static struct TraceUploadWork *WebTraceJob;
+#define WebTrace (*WebTraceJob)
+static void WebTraceStart(void);
+static bool WebTraceFeed(void);
+static int WebTraceCloseFile(void);
+#endif
 static bool WebAccountLoaded;
 static u32 WebAccountGeneration;
 static u8 WebAccountBank;
@@ -529,7 +562,7 @@ static bool RecordingSourceValid(const u8 *manifest)
 #if MOONSHINE_GHOST_TRACE
 struct RecordingPinTransaction { u32 sequence,operation;struct MsTraceBranch pin;u8 manifest[256]; };
 #define RECORDING_PIN ((struct RecordingPinTransaction*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_LIBRARY_PIN_OFFSET))
-typedef char RecordingPinFits[MS_TRACE_LIBRARY_PIN_OFFSET+sizeof(struct RecordingPinTransaction)<=MS_TRACE_READ_ARM_OFFSET?1:-1];
+typedef char RecordingPinFits[MS_TRACE_LIBRARY_PIN_OFFSET+sizeof(struct RecordingPinTransaction)<=MS_TRACE_PREVIOUS_ARM_OFFSET?1:-1];
 #endif
 static bool PrepareRecordingPin(const u8 *manifest,u32 generation,u32 checksum,bool saving)
 {
@@ -959,17 +992,9 @@ static void BuildImportPath(char *path, const char *leaf)
 	         leaf);
 }
 
-static u8 FoldAscii(u8 value)
-{
-	return value >= 'A' && value <= 'Z' ? (u8)(value + ('a' - 'A')) : value;
-}
-
 static bool ImportLeafIsValid(const WCHAR *source, char *out)
 {
-	static const char extension[] = SUSAMUNE_GHOST_SHARE_EXTENSION;
 	u32 length = 0;
-	u32 extensionLength = sizeof(extension) - 1u;
-	u32 i;
 	u8 value;
 
 	while (source[length] != 0)
@@ -984,15 +1009,8 @@ static bool ImportLeafIsValid(const WCHAR *source, char *out)
 			return false;
 		out[length++] = (char)value;
 	}
-	if (length <= extensionLength || out[length - 1u] == ' ' ||
-	    out[length - 1u] == '.')
-		return false;
 	out[length] = 0;
-	for (i = 0; i < extensionLength; i++)
-		if (FoldAscii((u8)out[length - extensionLength + i]) !=
-		    FoldAscii((u8)extension[i]))
-			return false;
-	return true;
+	return SusamuneGhostImportKind(out, length) != 0;
 }
 
 static const char *RouteAbbreviation(u8 area)
@@ -1276,9 +1294,10 @@ static void PublishBusy(void)
 	mailbox->response.responseMagic = SUSAMUNE_GHOST_STORAGE_MAGIC;
 	mailbox->response.protocolVersion = SUSAMUNE_GHOST_STORAGE_VERSION;
 	mailbox->response.flags = SUSAMUNE_GHOST_RESPONSE_BUSY;
-	mailbox->response.status = SUSAMUNE_GHOST_STATUS_OK;
+	mailbox->response.status = Request.command == SUSAMUNE_GHOST_CMD_WEB_UPLOAD ? (int)Request.seq : SUSAMUNE_GHOST_STATUS_OK;
 	mailbox->response.payloadSize = 0;
 	mailbox->response.generation = 0;
+	mailbox->response.slot = 0;
 	mailbox->response.profile = Request.profile;
 	sync_after_write((void*)&mailbox->response, 32);
 }
@@ -1289,6 +1308,14 @@ static void FinishRequest(int status, u32 payloadSize, u32 generation)
     MoonshineNetLogIo("ghost",Request.seq,Request.command,payloadSize,read32(HW_TIMER)-RequestStartedTick,status);
 #endif
 	volatile struct SusamuneGhostStorageMailbox *mailbox = GhostBlock();
+#if MOONSHINE_GHOST_TRACE
+    if(WebTraceJob){
+        const int closed=WebTraceCloseFile();
+        if(closed==FR_OK)GhostTraceUploadRemove(WebTrace.nonce,WebTrace.run,Request.profile);
+        else status=SUSAMUNE_GHOST_STATUS_IO(closed);
+        WebTraceJob=NULL;
+    }
+#endif
 	if (Request.command == SUSAMUNE_GHOST_CMD_SAVE && ImportDirOpen)
 	{
 		const int closed = f_closedir(&ImportDir);
@@ -1862,6 +1889,15 @@ static void DispatchRequest(void)
 		FinishRequest(SUSAMUNE_GHOST_STATUS_SLOT_UNSAFE, 0, 0);
 		return;
 	}
+#if MOONSHINE_GHOST_TRACE
+    if(Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD && WebTraceJob){
+        if(!(slot->info.flags&SUSAMUNE_GHOST_SLOT_STREAMED) || slot->activeBank<0 ||
+            (slot->bank[(u8)slot->activeBank].flags&SUSAMUNE_GHOST_ENVELOPE_TOMBSTONE)){
+            FinishRequest(SUSAMUNE_GHOST_STATUS_NOT_FOUND,0,0);return;
+        }
+        WebTraceStart();return;
+    }
+#endif
     if ((slot->info.flags&SUSAMUNE_GHOST_SLOT_STREAMED) &&
         (Request.command==SUSAMUNE_GHOST_CMD_EXPORT || Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD)) {
         FinishRequest(SUSAMUNE_GHOST_STATUS_FORWARD_VERSION,0,0);return;
@@ -2259,8 +2295,21 @@ static void ValidateLoadPass(void)
 		return;
 	}
 	if (Request.command == SUSAMUNE_GHOST_CMD_WEB_UPLOAD) {
-		WebAccountStart(GHOST_ACCOUNT_UPLOAD, payloadSize); return;
+		if (ReadBe32((const u8*)GHOST_PAYLOAD) != SUSAMUNE_GHOST_FILE_MAGIC) {
+			FinishRequest(SUSAMUNE_GHOST_STATUS_FORWARD_VERSION, 0, 0);
+			return;
+		}
+		WebAccountStart(GHOST_ACCOUNT_UPLOAD, payloadSize);
+		return;
 	}
+#if MOONSHINE_GHOST_TRACE
+    if (!imported && Request.command == SUSAMUNE_GHOST_CMD_LOAD &&
+        ReadBe32((const u8*)GHOST_PAYLOAD) == MS_RECORDING_MANIFEST_MAGIC &&
+        !GhostTraceImportSelect(NULL, NULL)) {
+        FinishRequest(SUSAMUNE_GHOST_STATUS_STORAGE_UNAVAILABLE, 0, 0);
+        return;
+    }
+#endif
 	sync_after_write((void*)GHOST_PAYLOAD, payloadSize);
 	FinishRequest(SUSAMUNE_GHOST_STATUS_OK, payloadSize,
 	              imported ? ReadBe32((const u8*)GHOST_PAYLOAD +
@@ -2384,6 +2433,18 @@ static void ImportScanOpenPass(void)
 	Phase = OP_IMPORT_SCAN_NEXT;
 }
 
+static bool ImportSizeValid(const char *leaf, FSIZE_t bytes)
+{
+#if MOONSHINE_GHOST_TRACE
+	if (SusamuneGhostImportKind(leaf, strlen(leaf)) == SUSAMUNE_GHOST_IMPORT_TRACE)
+		return bytes >= 128 && bytes <= MS_TRACE_FILE_LIMIT;
+#else
+	(void)leaf;
+#endif
+	return bytes >= SUSAMUNE_GHOST_FILE_HEADER_SIZE &&
+	       bytes <= SUSAMUNE_GHOST_MAX_FILE_SIZE && bytes <= SUSAMUNE_GHOST_STORAGE_PAYLOAD_SIZE;
+}
+
 static void ImportScanNextPass(void)
 {
 	int ret;
@@ -2415,9 +2476,7 @@ static void ImportScanNextPass(void)
 	memset(&ImportCandidate, 0, sizeof(ImportCandidate));
 	if (!ImportLeafIsValid(ImportEntry.fname, ImportCandidate.leaf))
 		return;
-	if (ImportEntry.fsize < SUSAMUNE_GHOST_FILE_HEADER_SIZE ||
-	    ImportEntry.fsize > SUSAMUNE_GHOST_MAX_FILE_SIZE ||
-	    ImportEntry.fsize > SUSAMUNE_GHOST_STORAGE_PAYLOAD_SIZE)
+	if (!ImportSizeValid(ImportCandidate.leaf, ImportEntry.fsize))
 		return;
 	ImportCandidateSize = (u32)ImportEntry.fsize;
 	Phase = OP_IMPORT_SCAN_FILE_OPEN;
@@ -2444,9 +2503,8 @@ static void ImportScanFileOpenPass(void)
 	}
 	IoFileOpen = true;
 	if (!DirectoryScan) ImportCandidateSize = (u32)f_size(&IoFile);
-	if (ImportCandidateSize < SUSAMUNE_GHOST_FILE_HEADER_SIZE ||
-		ImportCandidateSize > SUSAMUNE_GHOST_MAX_FILE_SIZE ||
-		f_size(&IoFile) != ImportCandidateSize)
+	if (!ImportSizeValid(ImportCandidate.leaf, f_size(&IoFile)) ||
+	    f_size(&IoFile) != ImportCandidateSize)
 	{
 		closeRet = f_close(&IoFile);
 		IoFileOpen = false;
@@ -2459,8 +2517,30 @@ static void ImportScanFileOpenPass(void)
 	}
 	ImportPrefixSize = ImportCandidateSize < SUSAMUNE_GHOST_V3_SAMPLE_DATA_OFFSET
 		? ImportCandidateSize : SUSAMUNE_GHOST_V3_SAMPLE_DATA_OFFSET;
+#if MOONSHINE_GHOST_TRACE
+	ImportIsTrace = SusamuneGhostImportKind(ImportCandidate.leaf, strlen(ImportCandidate.leaf)) ==
+	                SUSAMUNE_GHOST_IMPORT_TRACE;
+	if (ImportIsTrace) ImportPrefixSize = 64;
+#endif
 	Phase = OP_IMPORT_SCAN_FILE_READ;
 }
+
+#if MOONSHINE_GHOST_TRACE
+static int ReadSharedImportFooter(u32 bytes)
+{
+    u8 footer[32];
+    UINT read = 0;
+    memset(&SharedImport, 0, sizeof(SharedImport));
+    int ret = f_lseek(&IoFile, bytes - sizeof(footer));
+    if (ret == FR_OK) ret = f_read(&IoFile, footer, sizeof(footer), &read);
+    if (ret != FR_OK || read != sizeof(footer)) return ret != FR_OK ? ret : FR_DISK_ERR;
+    MsTraceReadSharedFile(&SharedImport, (const u8*)GHOST_PAYLOAD, footer, bytes, GAME_ID);
+    return FR_OK;
+}
+typedef char WebDownloadHashFits[sizeof(br_sha256_context)<=__builtin_offsetof(struct GhostServiceEntry,sha256)?1:-1];
+#define WebDownloadHash ((br_sha256_context*)GHOST_PAYLOAD)
+#define WebDownloadScratch ((void*)(GHOST_PAYLOAD+((sizeof(struct GhostServiceEntry)+31u)&~31u)))
+#endif
 
 static void ImportScanFileReadPass(void)
 {
@@ -2473,8 +2553,102 @@ static void ImportScanFileReadPass(void)
 		FinishIoError(ret != FR_OK ? ret : FR_DISK_ERR);
 		return;
 	}
+#if MOONSHINE_GHOST_TRACE
+	if (ImportIsTrace)
+	{
+		ret = ReadSharedImportFooter(ImportCandidateSize);
+		if (ret != FR_OK) { FinishIoError(ret); return; }
+	}
+#endif
 	Phase = OP_IMPORT_SCAN_FILE_CLOSE;
 }
+
+#if MOONSHINE_GHOST_TRACE
+static void FinishSharedImport(void)
+{
+	if (!SharedImport.nonce)
+	{
+		if (DirectoryScan) Phase = OP_IMPORT_SCAN_NEXT;
+		else FinishRequest(SUSAMUNE_GHOST_STATUS_INVALID_FILE, 0, 0);
+		return;
+	}
+
+	const u32 generation = SharedImport.file.headerHash ^ SharedImport.file.footerHash;
+	const u32 duration = SharedImport.duration ? SharedImport.duration : MsTraceSharedLegacyDuration(ImportCandidate.leaf);
+	u8 *descriptor = (u8*)GHOST_PAYLOAD;
+	unsigned nameLength = strlen(ImportCandidate.leaf) - 5;
+	if (nameLength > 47) nameLength = 47;
+	memset(descriptor, 0, MS_RECORDING_MANIFEST_BYTES);
+	MsRecordingPut(descriptor, MS_RECORDING_MANIFEST_MAGIC);
+	descriptor[5] = MS_RECORDING_MANIFEST_VERSION;
+	descriptor[6] = 1;
+	MsRecordingPut(descriptor + 8, MS_RECORDING_MANIFEST_BYTES);
+	MsRecordingPut(descriptor + 16, SharedImport.nonce);
+	MsRecordingPut(descriptor + 20, SharedImport.run);
+	MsRecordingPut(descriptor + 24, SharedImport.file.capabilities);
+	MsRecordingPut(descriptor + 28, SharedImport.flags);
+	MsRecordingPut(descriptor + 32, GAME_ID);
+	descriptor[37] = GhostRegionId;
+	descriptor[39] = MS_RECORDING_MODE;
+	descriptor[40] = MS_RECORDING_CODEC;
+	descriptor[43] = SUSAMUNE_GHOST_TRANSFORM_INTERVAL_QF;
+	descriptor[44] = SharedImport.file.scene >> 8;
+	descriptor[45] = SharedImport.file.scene;
+	descriptor[46] = SUSAMUNE_GHOST_ROUTE_PARENT_NONE;
+	MsRecordingPut(descriptor + 48, 0xffffffffu);
+	MsRecordingPut(descriptor + 52, SUSAMUNE_GHOST_RESULT_QF_NONE);
+	MsRecordingPut(descriptor + 60, duration ? duration : 1);
+	MsRecordingPut(descriptor + 64, duration ? duration : 1);
+	MsRecordingPut(descriptor + 68, SharedImport.file.chunks);
+	MsRecordingPut(descriptor + 84, SharedImport.nonce);
+	MsRecordingPut(descriptor + 88, SharedImport.run);
+	descriptor[93] = nameLength;
+	descriptor[95] = SUSAMUNE_GHOST_CHECKSUM_CRC32;
+	memcpy(descriptor + 120, ImportCandidate.leaf, nameLength);
+	MsRecordingPut(descriptor + 224, SharedImport.file.bytes);
+	MsRecordingPut(descriptor + 228, SharedImport.file.chunks);
+	MsRecordingPut(descriptor + 232, SharedImport.file.headerHash);
+	MsRecordingPut(descriptor + 236, SharedImport.file.footerHash);
+	MsRecordingPut(descriptor + 240, SharedImport.run);
+	MsRecordingPut(descriptor + 12, MsRecordingCrc(descriptor));
+	FillInfo(&ImportCandidate.info, descriptor, generation, SUSAMUNE_GHOST_SLOT_IMPORTED);
+	ImportCandidate.info.durationQf = duration;
+	if (DirectoryScan)
+	{
+		InsertImportCandidate();
+		Phase = OP_IMPORT_SCAN_NEXT;
+		return;
+	}
+	if (Request.command == SUSAMUNE_GHOST_CMD_LOAD)
+	{
+		char path[GHOST_PATH_SIZE];
+		if (Request.expectedGeneration != generation)
+		{
+			FinishRequest(SUSAMUNE_GHOST_STATUS_INVALID_FILE, 0, 0);
+			return;
+		}
+		BuildImportPath(path, ImportCandidate.leaf);
+		if (!GhostTraceStorageAdmitted() || !GhostTraceImportSelect(path, &SharedImport))
+		{
+			FinishRequest(SUSAMUNE_GHOST_STATUS_STORAGE_UNAVAILABLE, 0, 0);
+			return;
+		}
+		sync_after_write(descriptor, MS_RECORDING_MANIFEST_BYTES);
+		FinishRequest(SUSAMUNE_GHOST_STATUS_OK, MS_RECORDING_MANIFEST_BYTES, generation);
+		return;
+	}
+	if (Request.command == SUSAMUNE_GHOST_CMD_DELETE &&
+	    GhostTraceReadStorageOwns(SharedImport.nonce, SharedImport.run))
+	{
+		FinishRequest(SUSAMUNE_GHOST_STATUS_STORAGE_UNAVAILABLE, 0, 0);
+		return;
+	}
+	ImportedCatalog[0] = ImportCandidate;
+	ImportedCatalogCount = 1;
+	ImportedCatalogReady = true;
+	DispatchRequest();
+}
+#endif
 
 static void ImportScanFileClosePass(void)
 {
@@ -2489,6 +2663,13 @@ static void ImportScanFileClosePass(void)
 		FinishIoError(closeRet);
 		return;
 	}
+#if MOONSHINE_GHOST_TRACE
+	if (ImportIsTrace)
+	{
+		FinishSharedImport();
+		return;
+	}
+#endif
 	validate = ValidateCanonicalHeader(bytes, ImportCandidateSize,
 	                                   SUSAMUNE_GHOST_IMPORTED_PROFILE,
 	                                   true, GAME_ID, GhostRegionId);
@@ -2609,6 +2790,11 @@ static void ImportedDeletePass(void)
 	FinishRequest(SUSAMUNE_GHOST_STATUS_OK, 0, 0);
 }
 
+static __attribute__((noinline)) bool WebCancelled(void)
+{
+    return Retiring || SusamuneTransferCancelled(TW_OWNER_GHOST);
+}
+
 static void WebFail(int status)
 {
     if (IoFileOpen) {
@@ -2636,7 +2822,13 @@ static void WebStart(void)
     WebBytes = 0;
     if (Request.command == SUSAMUNE_GHOST_CMD_WEB_DOWNLOAD) {
         memcpy(&entry, (const void*)GHOST_PAYLOAD, sizeof(entry));
-        if (!entry.bytes || entry.bytes > SUSAMUNE_GHOST_MAX_FILE_SIZE) {
+        unsigned limit = SUSAMUNE_GHOST_MAX_FILE_SIZE;
+        const char *extension = SUSAMUNE_GHOST_SHARE_EXTENSION;
+#if MOONSHINE_GHOST_TRACE
+        ImportIsTrace = GhostServiceTracePath(entry.path);
+        if (ImportIsTrace) { limit = GHOST_SERVICE_MSGT_MAX_BYTES; extension = ".msgt"; }
+#endif
+        if (!entry.bytes || entry.bytes > limit) {
             FinishRequest(SUSAMUNE_GHOST_STATUS_PAYLOAD_TOO_LARGE, 0, 0); return;
         }
         BuildImportDirectory(WebTempPath);
@@ -2648,7 +2840,7 @@ static void WebStart(void)
             WebFinalPath[offset++] = digits[entry.sha256[i] >> 4];
             WebFinalPath[offset++] = digits[entry.sha256[i] & 15];
         }
-        strcpy(WebFinalPath + offset, SUSAMUNE_GHOST_SHARE_EXTENSION);
+        strcpy(WebFinalPath + offset, extension);
         strcat(WebTempPath, "/download.tmp");
         ret = f_stat_char(WebFinalPath, &ImportEntry);
         if (ret == FR_OK) { FinishRequest(SUSAMUNE_GHOST_STATUS_SLOT_OCCUPIED, 0, 0); return; }
@@ -2730,6 +2922,16 @@ static void WebAccountStart(unsigned action,unsigned bytes)
     WebAccount.changed=0;
     WebBytes=0;
     if(!WebCacheOwned){memset(&BrowseMemory,0,sizeof(BrowseMemory));WebCacheOwned=true;}
+#if MOONSHINE_GHOST_TRACE
+    if(WebTraceJob){
+        if(!GhostServiceUploadTrace((void*)GHOST_PAYLOAD,SusamuneTransferStageSize(),GetCurrentTime(),
+            WebTrace.bytes,&WebAccount,BrowseMemory.session,&WebUpload,WebTrace.digest)){
+            ret=WebAccountStore(true);
+            if(ret!=FR_OK){memset(&WebAccount.secret,0,sizeof(WebAccount.secret));FinishIoError(ret);return;}
+            WebFail(GHOST_SERVICE_NETWORK);return;
+        }
+    }else
+#endif
     if(!SusamuneTransferActive() || !GhostServiceAction((void*)GHOST_PAYLOAD,
         SusamuneTransferStageSize(),GetCurrentTime(),action,bytes,&WebAccount,BrowseMemory.session,
         action==GHOST_ACCOUNT_UPLOAD?&WebUpload:NULL)) {
@@ -2738,44 +2940,161 @@ static void WebAccountStart(unsigned action,unsigned bytes)
     Phase=OP_WEB_WAIT;
 }
 
-static void WebWaitPass(void)
+static void WebRelease(void)
+{
+#if TIMEWARP_LIVE_RACING
+    unsigned i;
+    const struct GhostServiceTrace *trace;
+    for(i=0;(trace=GhostServiceTrace(i))!=NULL;++i)MoonshineNetLogWeb(trace);
+#endif
+    GhostServiceRelease();
+}
+#if MOONSHINE_GHOST_TRACE
+static void WebTraceStart(void)
+{
+    int ret=WebAccountLoad();
+    if(ret!=FR_OK){FinishIoError(ret);return;}
+    if(!GhostAccountSecretValid(&WebAccount.secret)){WebFail(GHOST_SERVICE_LINK_REQUIRED);return;}
+    ret=GhostTraceUploadOpen(&WebTrace.file,WebTrace.nonce,WebTrace.run,Request.profile,&WebTrace.expectedAdler);
+    if(ret!=FR_OK){FinishIoError(ret);return;}
+    WebTrace.open=true;
+    WebTrace.bytes=f_size(&WebTrace.file);
+    if(!WebTrace.bytes || WebTrace.bytes>GHOST_SERVICE_MSGT_MAX_BYTES){
+        WebFail(SUSAMUNE_GHOST_STATUS_PAYLOAD_TOO_LARGE);return;
+    }
+    if(!WebCacheOwned){memset(&BrowseMemory,0,sizeof(BrowseMemory));WebCacheOwned=true;}
+    if(!SusamuneTransferActive() ||
+        !GhostServiceCheckTraceUpload((void*)GHOST_PAYLOAD,SusamuneTransferStageSize(),
+            GetCurrentTime(),BrowseMemory.session)){
+        WebFail(GHOST_SERVICE_NETWORK);return;
+    }
+    Phase=OP_WEB_UPLOAD_CAPABILITY;
+}
+static void WebTraceCapabilityPass(void)
+{
+    unsigned bytes=0;
+    int result;
+    if(WebCancelled())GhostServiceCancel();
+    GhostBlock()->response.generation=GhostServiceProgress();
+    sync_after_write((void*)&GhostBlock()->response,32);
+    result=GhostServicePoll(&bytes);
+    if(!result)return;
+    WebRelease();
+    if(result<0 || WebCancelled()){
+        WebFail(result<0?result:GHOST_SERVICE_CANCELLED);return;
+    }
+    br_sha256_init(&WebTrace.sha);
+    WebTrace.adler=1;WebTrace.offset=0;Phase=OP_WEB_UPLOAD_HASH;
+}
+static int WebTraceCloseFile(void)
+{
+    int ret=FR_OK;
+    if(WebTrace.open){
+        ret=f_close(&WebTrace.file);WebTrace.open=false;
+        if(ret!=FR_OK)CloseFailed=true;
+    }
+    return ret;
+}
+static void WebTraceProgress(unsigned phase, unsigned bytes)
+{
+    volatile struct SusamuneGhostStorageResponse *response=&GhostBlock()->response;
+    response->generation=phase;
+    response->payloadSize=bytes;
+    response->slot=WebTrace.bytes;
+    sync_after_write((void*)response,32);
+}
+static void WebTraceHashPass(void)
+{
+    unsigned count=WebTrace.bytes-WebTrace.offset;
+    UINT got=0;
+    void *data=(void*)GHOST_PAYLOAD;
+    if(WebCancelled()){
+        WebFail(GHOST_SERVICE_CANCELLED);return;
+    }
+    if(count>SUSAMUNE_GHOST_STORAGE_CHUNK_SIZE)count=SUSAMUNE_GHOST_STORAGE_CHUNK_SIZE;
+    if(f_read(&WebTrace.file,data,count,&got)!=FR_OK || got!=count){WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE);return;}
+    br_sha256_update(&WebTrace.sha,data,count);
+    WebTrace.adler=MsTraceAdler(WebTrace.adler,data,count);WebTrace.offset+=count;
+    WebTraceProgress(GHOST_WEB_VALIDATE,WebTrace.offset);
+    if(WebTrace.offset!=WebTrace.bytes)return;
+    if(WebTrace.adler!=WebTrace.expectedAdler){WebFail(GHOST_SERVICE_HASH);return;}
+    if(f_lseek(&WebTrace.file,0)!=FR_OK){WebFail(SUSAMUNE_GHOST_STATUS_IO(FR_DISK_ERR));return;}
+    br_sha256_out(&WebTrace.sha,WebTrace.digest);
+    WebTrace.offset=0;WebTrace.readFailed=false;Phase=OP_WEB_UPLOAD_START;
+}
+static void WebTraceUploadStart(void)
+{
+    if(WebCancelled()){
+        WebFail(GHOST_SERVICE_CANCELLED);return;
+    }
+    WebAccountStart(GHOST_ACCOUNT_UPLOAD,0);
+}
+static bool WebTraceFeed(void)
+{
+    unsigned count=WebTrace.bytes-WebTrace.offset,available;
+    void *data;
+    UINT got=0;
+    if(!count || WebTrace.readFailed)return false;
+    available=GhostServiceWriteBuffer(&data);
+    if(count>available)count=available;
+    if(!count)return false;
+    if(f_read(&WebTrace.file,data,count,&got)!=FR_OK || got!=count){
+        WebTrace.readFailed=true;GhostServiceCancel();return true;
+    }
+    GhostServiceWriteAck(count);WebTrace.offset+=count;return true;
+}
+#endif
+static __attribute__((noinline)) void WebWaitPass(void)
 {
     unsigned bytes = 0, count;
     void *data;
     int result;
-    if (Retiring || SusamuneTransferCancelled(TW_OWNER_GHOST)) GhostServiceCancel();
-    if (WebBytes) {
-        count = GhostServiceRead(&data);
-        if (count) {
-            UINT wrote = 0;
-            int ret = f_write(&IoFile, data, count, &wrote);
-            GhostServiceReadAck(count);
-            if (ret != FR_OK || wrote != count) {
-                /* Keep the lease until the worker retires every IOS request. */
-                GhostServiceCancel();
-                WebBytes = 0;
-            }
-            return;
-        }
-    }
-    GhostBlock()->response.generation=GhostServiceProgress();
-    sync_after_write((void*)&GhostBlock()->response,32);
-    result = GhostServicePoll(&bytes);
-    if (!result) return;
-#if TIMEWARP_LIVE_RACING
-    {
-        unsigned i; const struct GhostServiceTrace *trace;
-        for(i=0;(trace=GhostServiceTrace(i))!=NULL;++i)MoonshineNetLogWeb(trace);
-    }
+    if (WebCancelled()) GhostServiceCancel();
+#if MOONSHINE_GHOST_TRACE
+    if(WebTraceJob){
+        unsigned finished;
+        const unsigned sent=GhostServiceUploadBytes(&finished);
+        WebTraceProgress(finished?GHOST_WEB_PUBLISH:
+            sent?GHOST_WEB_UPLOAD:GhostServiceProgress(),sent);
+        if(!WebCancelled() && WebTraceFeed())return;
+    }else
 #endif
-    GhostServiceRelease();
+    {
+        if (WebBytes) {
+            count = GhostServiceRead(&data);
+            if (count) {
+                UINT wrote = 0;
+                int ret = f_write(&IoFile, data, count, &wrote);
+                GhostServiceReadAck(count);
+                if (ret != FR_OK || wrote != count) {
+                    /* Keep the lease until the worker retires every IOS request. */
+                    GhostServiceCancel();
+                    WebBytes = 0;
+                }
+                return;
+            }
+        }
+        GhostBlock()->response.generation=GhostServiceProgress();
+        sync_after_write((void*)&GhostBlock()->response,32);
+    }
+    result = GhostServicePoll(&bytes);
+    // The worker can publish its last ring bytes just before it reports completion.
+    if (!result || (result > 0 && WebBytes && GhostServiceRead(&data))) return;
+    WebRelease();
     if(Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD || Request.command==SUSAMUNE_GHOST_CMD_WEB_ACCOUNT) {
-        if(WebAccount.changed) {
+        if(WebAccount.changed
+#if MOONSHINE_GHOST_TRACE
+            || WebTraceJob
+#endif
+        ) {
             int saved=WebAccountStore(GhostAccountSecretValid(&WebAccount.secret));WebAccount.changed=0;
             if(saved!=FR_OK){memset(&WebAccount.secret,0,sizeof(WebAccount.secret));WebFail(SUSAMUNE_GHOST_STATUS_IO(saved));return;}
         } else if(Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD)memset(&WebAccount.secret,0,sizeof(WebAccount.secret));
     }
-    if (result < 0 || Retiring || SusamuneTransferCancelled(TW_OWNER_GHOST)) {
+#if MOONSHINE_GHOST_TRACE
+    if(WebTraceJob && WebTrace.readFailed){WebFail(SUSAMUNE_GHOST_STATUS_IO(FR_DISK_ERR));return;}
+#endif
+    if (result < 0 || WebCancelled()) {
         WebFail(result < 0 ? result : GHOST_SERVICE_CANCELLED); return;
     }
     if (Request.command == SUSAMUNE_GHOST_CMD_WEB_LIST || Request.command == SUSAMUNE_GHOST_CMD_WEB_ACCOUNT ||
@@ -2794,31 +3113,71 @@ static void WebWaitPass(void)
         IoFileOpen = true;
         if (f_size(&IoFile) != WebBytes) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
     }
+#if MOONSHINE_GHOST_TRACE
+    if (ImportIsTrace) br_sha256_init(WebDownloadHash);
+#endif
     IoOffset = 0; Phase = OP_WEB_READ;
 }
 
-static void WebReadPass(void)
+static __attribute__((noinline)) void WebReadPass(void)
 {
     UINT got = 0;
     unsigned chunk = WebBytes - IoOffset;
     int ret;
     if (chunk > SUSAMUNE_GHOST_STORAGE_CHUNK_SIZE) chunk = SUSAMUNE_GHOST_STORAGE_CHUNK_SIZE;
-    ret = f_read(&IoFile, (void*)(GHOST_PAYLOAD + IoOffset), chunk, &got);
+    void *data = (void*)(GHOST_PAYLOAD + IoOffset);
+#if MOONSHINE_GHOST_TRACE
+    if (ImportIsTrace) {
+        if (WebCancelled()) { WebFail(GHOST_SERVICE_CANCELLED); return; }
+        data = WebDownloadScratch;
+    }
+#endif
+    ret = f_read(&IoFile, data, chunk, &got);
     if (ret != FR_OK || got != chunk) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
+#if MOONSHINE_GHOST_TRACE
+    if (ImportIsTrace) br_sha256_update(WebDownloadHash, data, got);
+#endif
     IoOffset += got;
     if (IoOffset != WebBytes) return;
+#if MOONSHINE_GHOST_TRACE
+    if (ImportIsTrace) {
+        u8 digest[32];
+        const u32 duration=((const struct GhostServiceEntry*)GHOST_PAYLOAD)->durationQf;
+        br_sha256_out(WebDownloadHash,digest);
+        if (memcmp(digest,((const struct GhostServiceEntry*)GHOST_PAYLOAD)->sha256,32)) {
+            WebFail(GHOST_SERVICE_HASH); return;
+        }
+        if (f_lseek(&IoFile,0)!=FR_OK || f_read(&IoFile,(void*)GHOST_PAYLOAD,64,&got)!=FR_OK || got!=64 ||
+            ReadSharedImportFooter(WebBytes)!=FR_OK || !duration || SharedImport.duration!=duration) {
+            WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return;
+        }
+    }
+#endif
     ret = f_close(&IoFile); IoFileOpen = false;
     if (ret != FR_OK) { CloseFailed = true; WebFail(SUSAMUNE_GHOST_STATUS_IO(ret)); return; }
-    ret = BeginCanonicalValidation((const u8*)GHOST_PAYLOAD, WebBytes, SUSAMUNE_GHOST_IMPORTED_PROFILE, true);
-    if (ret != VALIDATE_OK) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
+#if MOONSHINE_GHOST_TRACE
+    if (!ImportIsTrace)
+#endif
+    {
+        ret = BeginCanonicalValidation((const u8*)GHOST_PAYLOAD, WebBytes, SUSAMUNE_GHOST_IMPORTED_PROFILE, true);
+        if (ret != VALIDATE_OK) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
+    }
     Phase = OP_WEB_VALIDATE;
 }
 
 static void WebValidatePass(void)
 {
-    int ret = ContinueCanonicalValidation();
-    if (ret < 0) return;
-    if (ret != VALIDATE_OK) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
+    int ret;
+#if MOONSHINE_GHOST_TRACE
+    if (ImportIsTrace) {
+        if (WebCancelled()) { WebFail(GHOST_SERVICE_CANCELLED); return; }
+    } else
+#endif
+    {
+        ret = ContinueCanonicalValidation();
+        if (ret < 0) return;
+        if (ret != VALIDATE_OK) { WebFail(SUSAMUNE_GHOST_STATUS_INVALID_FILE); return; }
+    }
     ret = f_rename_char(WebTempPath, WebFinalPath);
     if (ret != FR_OK) { WebFail(SUSAMUNE_GHOST_STATUS_IO(ret)); return; }
     ImportedCatalogReady = false;
@@ -2939,6 +3298,27 @@ static void StartRequest(void)
 	if (Request.command != SUSAMUNE_GHOST_CMD_SAVE)
 	{
 		memset(&WebUpload,0,sizeof(WebUpload));
+#if MOONSHINE_GHOST_TRACE
+        if(Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD &&
+            Request.payloadSize==sizeof(struct GhostServiceTraceUpload)){
+            struct GhostServiceTraceUpload upload;
+            struct TraceUploadStage *stage=(void*)GHOST_PAYLOAD;
+            sync_before_read((void*)GHOST_PAYLOAD,sizeof(upload));
+            memcpy(&upload,(const void*)GHOST_PAYLOAD,sizeof(upload));
+            if(!SusamuneTransferActive() ||
+                SusamuneTransferStageSize()<sizeof(*stage)+GHOST_SERVICE_WORK_SIZE ||
+                !Request.expectedGeneration || !upload.nonce ||
+                (upload.run&MS_TRACE_SHARE_RUN_MASK)!=MS_TRACE_SHARE_RUN_PREFIX ||
+                upload.run==MS_TRACE_SHARE_RUN_PREFIX || !GhostServiceDescriptionValid(upload.metadata.description)){
+                FinishRequest(SUSAMUNE_GHOST_STATUS_INVALID_REQUEST,0,0);return;
+            }
+            WebUpload=upload.metadata;
+            WebTraceJob=&stage->work;
+            memset(WebTraceJob,0,sizeof(WebTrace));
+            WebTrace.nonce=upload.nonce;WebTrace.run=upload.run;
+            Request.payloadSize=0;
+        }
+#endif
 		if(Request.command==SUSAMUNE_GHOST_CMD_WEB_UPLOAD && Request.payloadSize==sizeof(WebUpload)) {
 			sync_before_read((void*)GHOST_PAYLOAD,sizeof(WebUpload));
 			memcpy(&WebUpload,(void*)GHOST_PAYLOAD,sizeof(WebUpload));
@@ -2985,6 +3365,12 @@ static void StartRequest(void)
 	Phase = OP_VALIDATE_SAVE;
 }
 
+void SusamuneGhostShutdown(void)
+{
+    if (IoFileOpen && f_close(&IoFile) == FR_OK)
+        IoFileOpen = false;
+}
+
 bool SusamuneGhostQuiescent(void)
 {
 	return Phase == OP_IDLE && !IoFileOpen && !ImportDirOpen && !CloseFailed;
@@ -3025,6 +3411,9 @@ void SusamuneGhostInit(void)
 	GhostSupported = SusamuneCfgStorageAvailable() && GhostRegion != NULL;
 	GhostAckSeq = 0;
     GhostServiceForget();WebCacheOwned=false;
+#if MOONSHINE_GHOST_TRACE
+    WebTraceJob=NULL;
+#endif
 	memset(ListCache, 0, sizeof(ListCache));
 	ScanCaching = false;
 	CatalogReady = false;
@@ -3067,9 +3456,14 @@ void SusamuneGhostService(void)
 		!SusamuneTransferAllows(TW_OWNER_GHOST, Request.seq, 0, Request.command)) return;
 
     if ((Phase == OP_WEB_READ || Phase == OP_WEB_VALIDATE) &&
-        (Retiring || SusamuneTransferCancelled(TW_OWNER_GHOST))) { WebFail(GHOST_SERVICE_CANCELLED); return; }
+        (WebCancelled())) { WebFail(GHOST_SERVICE_CANCELLED); return; }
 	switch (Phase)
 	{
+#if MOONSHINE_GHOST_TRACE
+        case OP_WEB_UPLOAD_CAPABILITY: WebTraceCapabilityPass(); break;
+        case OP_WEB_UPLOAD_HASH: WebTraceHashPass(); break;
+        case OP_WEB_UPLOAD_START: WebTraceUploadStart(); break;
+#endif
         case OP_WEB_WAIT: WebWaitPass(); break;
         case OP_WEB_READ: WebReadPass(); break;
         case OP_WEB_VALIDATE: WebValidatePass(); break;

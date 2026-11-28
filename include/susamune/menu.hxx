@@ -41,6 +41,7 @@ public:
     // actions stay silent until those buttons are released.
     bool suppressesBinds() const;
     void hide();
+    void hideReplayCameraAfterDraw() { mHideAfterDraw = true; }
 
     // Open the Ghosts tab on a save confirmation bound to this exact accepted
     // PB. The caller retains ownership of any action held behind that PB.
@@ -64,6 +65,7 @@ public:
     void drawTextVertical(const char *text, int x, int y, int size,
                           JUtility::TColor top, JUtility::TColor bottom);
     void toast(const char *msg);
+    void drawMovieToast();
     bool hasToast() const { return mToastFrames > 0 && mToastBuf[0] != '\0'; }
 
     // Restore mod settings, binds and layouts, then persist them. IL PBs and
@@ -125,6 +127,7 @@ private:
     int             mFontAscent;  // font metrics, cached: baseline<->top offset
     int             mFontHeight;
     bool            mShown;
+    bool            mHideAfterDraw;
     int             mCurTab;
     int             mNumTabs;
     int             mTabFirst;      // leftmost tab drawn; the strip scrolls by
@@ -135,6 +138,7 @@ private:
     int             mToastFrames;   // frames left before the toast expires
     bool            mSaveWatch;     // a save is in flight; poll for its result
     u8              mCRepeatFrames;
+    bool            mSaveDeferred;
 };
 
 // One instance, constructed once at boot (placement-new into BSS -- no heap).

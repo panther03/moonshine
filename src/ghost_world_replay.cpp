@@ -1,7 +1,7 @@
 #include "susamune/ghost_provenance.h"
 #include "susamune/ghost_world_replay.hxx"
 #include "susamune/ghost_trace_observation.h"
-#include "susamune/ghost_simulation_settings.h"
+#include "susamune/ghost_simulation.hxx"
 
 namespace GhostWorldReplay {
 namespace {
@@ -11,6 +11,23 @@ bool game(unsigned value) {
 bool fail(Replay &r,Error error,unsigned detail=0) {
     if(!r.error){r.error=error;r.detail=detail;}return false;
 }
+bool acceptSettings(Replay &r, const unsigned char *next) {
+    if (!SusamuneGhostSimulationSettingsValid(next)) return fail(r, FORMAT);
+    if (!r.haveSettings) {
+        __builtin_memcpy(r.settings, next, sizeof(r.settings));
+        r.haveSettings = true;
+        return true;
+    }
+
+    // The recorded input and hold records own cadence. Keep the initial settings lease.
+    constexpr unsigned firstTiming = GhostSimulation::GAMEPLAY_SPEED;
+    constexpr unsigned endTiming = GhostSimulation::SLOWDOWN_PRESET + 1;
+    static_assert(endTiming - firstTiming == 2, "replay timing fields must be adjacent");
+    if (__builtin_memcmp(r.settings, next, firstTiming) ||
+        __builtin_memcmp(r.settings + endTiming, next + endTiming, sizeof(r.settings) - endTiming))
+        return fail(r, SETTINGS_CHANGED);
+    return true;
+}
 bool separate(const void *a,unsigned an,const void *b,unsigned bn) {
     const auto x=reinterpret_cast<__UINTPTR_TYPE__>(a),y=reinterpret_cast<__UINTPTR_TYPE__>(b);
     return a&&b&&x+an>=x&&y+bn>=y&&(x+an<=y||y+bn<=x);
@@ -18,10 +35,9 @@ bool separate(const void *a,unsigned an,const void *b,unsigned bn) {
 // Retail can finish setup and perform Mario inside a call that began in state 0.
 bool ready(const Replay &r) { return (r.frame.flags&4u)!=0&&r.frame.directorState!=0xffffffffu; }
 const RandomCall *head(const Replay &r) { return r.randomCount?&r.randomFront:nullptr; }
-unsigned randomBytes(const Replay &r) { return r.randomCapacity*sizeof(RandomCall); }
 // Checked packet spans never advance an offset by more than one capacity.
 unsigned randomOffset(const Replay &r,unsigned at) {
-    const unsigned bytes=randomBytes(r);return at<bytes?at:at-bytes;
+    const unsigned bytes=r.randomCapacityBytes;return at<bytes?at:at-bytes;
 }
 unsigned randomWord(const Replay &r,unsigned at) {
     unsigned value;
@@ -30,7 +46,7 @@ unsigned randomWord(const Replay &r,unsigned at) {
 }
 void writeRandom(Replay &r,unsigned at,const void *data,unsigned bytes) {
     at=randomOffset(r,at);
-    unsigned first=randomBytes(r)-at;if(first>bytes)first=bytes;
+    unsigned first=r.randomCapacityBytes-at;if(first>bytes)first=bytes;
     auto *out=reinterpret_cast<unsigned char*>(r.random);
     __builtin_memcpy(out+at,data,first);
     if(bytes>first)__builtin_memcpy(out,static_cast<const unsigned char*>(data)+first,bytes-first);
@@ -81,6 +97,16 @@ bool closeSourceFrame(Replay &r) {
     }
     return true;
 }
+#if IS_EMULATOR
+bool adjacentCoordinate(float native, float source) {
+    unsigned a,b;
+    __builtin_memcpy(&a,&native,4);
+    __builtin_memcpy(&b,&source,4);
+    if ((a ^ b) >> 31 || (a & 0x7f800000u) == 0x7f800000u ||
+        (b & 0x7f800000u) == 0x7f800000u) return false;
+    return (a>b ? a-b : b-a) <= 1 && __builtin_fabsf(native-source) <= 0.001f;
+}
+#endif
 unsigned visualDifference(const Replay &r,const Trace::Visual &source,const Trace::Visual &actual) {
     unsigned difference=(source.scene!=actual.scene?1u:0u)|(source.directorTick!=actual.directorTick?2u:0u)|
         ((source.flags&actual.flags)!=source.flags?4u:0u)|((source.flags&2u)&&!clockMatches(r,source.qf,actual.qf)?8u:0u);
@@ -104,14 +130,15 @@ unsigned word(const unsigned char *p) {
 bool begin(Replay &r,unsigned version,unsigned sourceGame,unsigned targetGame,unsigned capabilities,
            Mode mode,Movement *movements,unsigned movementCapacity,RandomCall *random,unsigned randomCapacity) {
     r.error=r.detail=0;
+    const unsigned randomCapacityBytes = randomCapacity * sizeof(RandomCall);
     if(!movementCapacity||movementCapacity>kMaxMovements||!randomCapacity||randomCapacity>kMaxRandomCalls||
        !separate(&r,sizeof(r),movements,movementCapacity*sizeof(Movement))||
-       !separate(&r,sizeof(r),random,randomCapacity*sizeof(RandomCall))||
-       !separate(movements,movementCapacity*sizeof(Movement),random,randomCapacity*sizeof(RandomCall)))
+       !separate(&r,sizeof(r),random,randomCapacityBytes)||
+       !separate(movements,movementCapacity*sizeof(Movement),random,randomCapacityBytes))
         return fail(r,ARGUMENT);
     r={};r.game=sourceGame;r.capabilities=capabilities;r.mode=mode;r.missingEvidence=kInitialEvidence;
     r.movieScene=0xffffffffu;
-    r.movements=movements;r.movementCapacity=movementCapacity;r.random=random;r.randomCapacity=randomCapacity;
+    r.movements=movements;r.movementCapacity=movementCapacity;r.random=random;r.randomCapacityBytes=randomCapacityBytes;
     if(version<1||version>3||!game(sourceGame)||!game(targetGame))return fail(r,FORMAT);
     if(sourceGame!=targetGame)return fail(r,REGION);
     if((capabilities&0xff000000u)||(capabilities&kRequiredCapabilities)!=kRequiredCapabilities)return fail(r,CAPABILITY);
@@ -122,7 +149,7 @@ bool attachSpinQueue(Replay &r,GhostSpinObservation::Queue &q) {
     if(r.error||r.haveStage||r.haveFrame||r.running||r.spin)return fail(r,ORDER);
     if(!separate(&r,sizeof(r),&q,sizeof(q))||
        !separate(r.movements,r.movementCapacity*sizeof(Movement),&q,sizeof(q))||
-       !separate(r.random,randomBytes(r),&q,sizeof(q)))return fail(r,ARGUMENT);
+       !separate(r.random,r.randomCapacityBytes,&q,sizeof(q)))return fail(r,ARGUMENT);
     q.count=q.error=q.sequence=q.read=q.frame=q.tick=0;q.mode=GhostSpinObservation::PLAYBACK;
     r.spin=&q;r.spinLastSequence=0;return true;
 }
@@ -138,6 +165,19 @@ FeedResult feed(Replay &r,const Trace::Event &e) {
         const auto &o=e.observation;
         if(!MsTraceObservationValid(o.data,o.bytes)||word(o.data+4)!=o.subtype||
            e.frame!=r.sourceFrame||e.tick!=r.sourceTick){fail(r,FORMAT);return FEED_FAILED;}
+        if(o.subtype==MS_OBSERVE_CONTROL)r.holdReasons=word(o.data+8);
+        if(o.subtype==MS_OBSERVE_PINNA_FIRE_STARTUP) {
+            const unsigned generation=word(o.data+8);
+            auto &state=r.pinnaFireStartup;
+            if(!r.haveStage||!r.haveFrame||r.haveBoundary||(r.frame.flags&6u)!=6u||
+               (r.stage.scene>>8)!=5||r.frame.scene!=r.stage.scene||generation!=r.stage.generation||
+               r.firstReadyGeneration==generation||state.generation==generation) {
+                fail(r,FORMAT);return FEED_FAILED;
+            }
+            state.generation=generation;state.count=word(o.data+12);
+            for(unsigned i=0;i<state.count;++i)
+                state.actors[i]={word(o.data+16+8*i),word(o.data+20+8*i)};
+        }
         return ACCEPTED;
     }
     if(e.type==Trace::STAGE_START) {
@@ -172,13 +212,8 @@ FeedResult feed(Replay &r,const Trace::Event &e) {
     }
     if(!r.haveStage) {
         if(e.type!=Trace::SESSION){fail(r,NO_PRE_STAGE_CAPTURE);return FEED_FAILED;}
-        if(e.frame||e.tick||!e.settings||!SusamuneGhostSimulationSettingsValid(e.settings)) {
-            fail(r,FORMAT);return FEED_FAILED;
-        }
-        if(r.haveSettings&&__builtin_memcmp(r.settings,e.settings,sizeof(r.settings))) {
-            fail(r,SETTINGS_CHANGED);return FEED_FAILED;
-        }
-        __builtin_memcpy(r.settings,e.settings,sizeof(r.settings));r.haveSettings=true;return ACCEPTED;
+        if (e.frame || e.tick) { fail(r, FORMAT); return FEED_FAILED; }
+        return acceptSettings(r, e.settings) ? ACCEPTED : FEED_FAILED;
     }
     if(e.type==Trace::FRAME) {
         if(r.haveFrame) {
@@ -226,9 +261,7 @@ FeedResult feed(Replay &r,const Trace::Event &e) {
     if(e.tick!=r.sourceTick){fail(r,ORDER);return FEED_FAILED;}
     switch(e.type) {
     case Trace::SESSION:
-        if(!e.settings||!SusamuneGhostSimulationSettingsValid(e.settings)){fail(r,FORMAT);return FEED_FAILED;}
-        if(r.haveSettings&&__builtin_memcmp(r.settings,e.settings,sizeof(r.settings))){fail(r,SETTINGS_CHANGED);return FEED_FAILED;}
-        __builtin_memcpy(r.settings,e.settings,sizeof(r.settings));r.haveSettings=true;return ACCEPTED;
+        return acceptSettings(r, e.settings) ? ACCEPTED : FEED_FAILED;
     case Trace::IDENTITY:
         if(e.identity.game!=r.game||e.identity.discIdentity!=r.stage.discIdentity){fail(r,REGION);return FEED_FAILED;}
         return ACCEPTED;
@@ -267,7 +300,7 @@ FeedResult feed(Replay &r,const Trace::Event &e) {
         // Sparse caller tables must never cost more than the old literal queue.
         const bool literal=bytes>rng.count*sizeof(RandomCall)||!rng.callerCount;
         if(literal)bytes=rng.count*sizeof(RandomCall);
-        if(bytes>randomBytes(r)-r.randomUsed) {
+        if(bytes>r.randomCapacityBytes-r.randomUsed) {
             fail(r,CAPACITY,r.randomCount+rng.count);return FEED_FAILED;
         }
         unsigned at=randomOffset(r,r.randomHead+r.randomUsed);
@@ -294,7 +327,10 @@ FeedResult feed(Replay &r,const Trace::Event &e) {
         // Event pointers expire when the checked source chunk is released.
         r.randomUsed+=bytes;
         const bool empty=!r.randomCount;r.randomCount+=rng.count;
-        if(empty)readRandom(r,randomWord(r,r.randomHead+12));
+        if(empty) {
+            r.randomMeta=randomWord(r,r.randomHead+12);
+            readRandom(r,r.randomMeta);
+        }
         return ACCEPTED;
     }
     case Trace::OBSERVATION: {
@@ -354,6 +390,21 @@ bool acceptSkippedMovie(Replay &r) {
        r.movieScene!=r.stage.scene||r.movieRandom||!r.settings[5])return false;
     return missing(r,MOVIE_TIMING);
 }
+bool isolatedPracticeHold(const Replay &r) {
+    constexpr unsigned practice = MS_HOLD_DIRECT | MS_HOLD_PRACTICE;
+    constexpr unsigned menu = MS_HOLD_MENU | MS_HOLD_INPUT;
+    const bool suppressed = (r.boundary.flags & Trace::kInputSuppressed) != 0;
+    // A menu opened during practice pause keeps the recorder's clock stopped.
+    // A menu by itself does not, and other modal holds can change the world.
+    return !r.error && r.sealed && r.initialized && !r.running && !r.pendingStage.generation &&
+        r.holdReasons == (practice | (suppressed ? menu : 0u)) &&
+        (r.frame.flags & 2u) && r.frame.context == 5 && r.frame.directorState == 4 &&
+        r.haveBoundary && (r.boundary.flags & Trace::kInputFrozen) &&
+        r.boundary.valid == 1 && r.haveVisual && (r.visual.flags & 1u) &&
+        (r.mode == EXPERIMENTAL || (r.boundary.sharedKnown && (r.visual.flags & 2u) &&
+         r.haveWorld && r.world.status == GhostWorldWitness::COMPLETE && r.world.scope == GhostWorldWitness::kScope)) &&
+        !r.movementCount && !r.randomCount && (!r.spin || !r.spin->count);
+}
 bool finishSource(Replay &r) {
     if(r.error)return false;
     if(r.ended||r.running)return fail(r,ORDER);
@@ -397,6 +448,9 @@ Advance beginFrame(Replay &r,const NativeFrame &native,FrameView &out) {
         fail(r,NATIVE_STATE,native.directorState);return ADVANCE_FAILED;
     }
     if(head(r)&&head(r)->setup){fail(r,RNG_NOT_CONSUMED,head(r)->frame);return ADVANCE_FAILED;}
+#if IS_EMULATOR
+    bool alignPosition = false;
+#endif
     if(r.haveVisual&&native.visual) {
         const Trace::Visual *expected=&r.visual,*observed=native.visual;
         Trace::Visual migratedSource,migratedActual;
@@ -421,7 +475,19 @@ Advance beginFrame(Replay &r,const NativeFrame &native,FrameView &out) {
             }
         }
         const unsigned difference=visualDifference(r,*expected,*observed);
-        if(difference){fail(r,VISUAL_MISMATCH,difference);return ADVANCE_FAILED;}
+        if(difference) {
+#if IS_EMULATOR
+            // A Wii position can round to an adjacent float on Dolphin at a movement tick.
+            alignPosition = difference==16 && r.mode==EXPERIMENTAL && r.playedFrames &&
+                (expected->flags&3u)==3u && r.frame.directorState==4 && native.world && r.haveWorld &&
+                native.rngSeed && *native.rngSeed == r.frame.rngSeed &&
+                GhostWorldWitness::matches(r.world,*native.world) &&
+                adjacentCoordinate(observed->x,expected->x) && adjacentCoordinate(observed->y,expected->y) &&
+                adjacentCoordinate(observed->z,expected->z);
+            if(!alignPosition)
+#endif
+            {fail(r,VISUAL_MISMATCH,difference);return ADVANCE_FAILED;}
+        }
     } else if(!missing(r,VISUAL_WITNESS))return ADVANCE_FAILED;
     r.worldMatched=false;
     if(r.haveWorld&&native.world) {
@@ -435,8 +501,12 @@ Advance beginFrame(Replay &r,const NativeFrame &native,FrameView &out) {
     }
     if(!spinReady(r,false))return ADVANCE_FAILED;
     if((r.stage.observations&8u)&&r.spin){r.spin->frame=r.sourceFrame;r.spin->tick=r.frameTick;}
+    if(r.frame.flags&2u)r.firstReadyGeneration=r.stage.generation;
     r.running=true;r.pendingInput=true;r.activeTick=r.frameTick;r.consumedMovements=0;
     out={&r.frame,&r.boundary,r.haveVisual?&r.visual:nullptr,r.sourceFrame,r.frameTick,r.movementCount};
+#if IS_EMULATOR
+    out.alignPosition = alignPosition;
+#endif
     return FRAME_STARTED;
 }
 bool movement(Replay &r,unsigned cue,unsigned ordinal,const Movement *&out) {
@@ -468,21 +538,20 @@ bool verifyRandom(Replay &r,unsigned caller,unsigned result,unsigned seed) {
     if(r.running?(expected->setup||expected->frame!=r.sourceFrame||expected->tick!=r.activeTick):!expected->setup)
         return fail(r,RNG_ORDER,expected->tick);
     if(caller!=expected->caller||result!=expected->result||seed!=expected->seed)return fail(r,RNG_MISMATCH,expected->caller);
-    unsigned meta=randomWord(r,r.randomHead+12);
     --r.randomCount;++r.randomCalls;
-    if(++r.randomIndex==(meta&1023u)) {
-        const unsigned bytes=randomPacketBytes(meta);
+    if(++r.randomIndex==(r.randomMeta&1023u)) {
+        const unsigned bytes=randomPacketBytes(r.randomMeta);
         r.randomHead=randomOffset(r,r.randomHead+bytes);r.randomUsed-=bytes;r.randomIndex=0;
-        if(r.randomCount)meta=randomWord(r,r.randomHead+12);
+        if(r.randomCount)r.randomMeta=randomWord(r,r.randomHead+12);
     }
-    if(r.randomCount)readRandom(r,meta);
+    if(r.randomCount)readRandom(r,r.randomMeta);
     return true;
 }
 bool replayFeedback(Replay &r,unsigned caller,unsigned seed,unsigned &value) {
     if(r.error)return false;
     const RandomCall *expected=head(r);
     if(!expected)return fail(r,RNG_UNDERRUN);
-    if(expected->result>1||((randomWord(r,r.randomHead+12)>>10)&127u))return fail(r,RNG_MISMATCH,caller);
+    if(expected->result>1||((r.randomMeta>>10)&127u))return fail(r,RNG_MISMATCH,caller);
     const unsigned recorded=expected->result;
     if(!verifyRandom(r,caller,recorded,seed))return false;
     value=recorded;return true;
@@ -520,7 +589,7 @@ bool replayFloatFeedback(Replay &r,unsigned caller,unsigned seed,unsigned &value
     if(r.error)return false;
     const RandomCall *expected=head(r);
     if(!expected)return fail(r,RNG_UNDERRUN);
-    if((expected->result&0x7fffffffu)>0x49742400u||((randomWord(r,r.randomHead+12)>>10)&127u))
+    if((expected->result&0x7fffffffu)>0x49742400u||((r.randomMeta>>10)&127u))
         return fail(r,RNG_MISMATCH,caller);
     const unsigned recorded=expected->result;
     if(!verifyRandom(r,caller,recorded,seed))return false;

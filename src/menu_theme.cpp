@@ -343,7 +343,7 @@ void shoulder(Menu *menu, bool right) {
 void category(Menu *menu, const char *name, int index, int x, int width, bool selected) {
     using namespace MenuThemeAssets;
     static const Asset icons[] = {
-        TabShine, TabPad, TabMario, TabCoin, TabGhost, TabGlasses, TabPianta, Boat
+        TabShine, TabPad, TabMario, TabGhost, TabCoin, TabGlasses, TabPianta, Boat
     };
     if (selected) {
         for (int inset = 0; inset < 3; ++inset) {

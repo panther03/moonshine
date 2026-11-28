@@ -7,12 +7,14 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
 import unittest
 
-from inspect_rarc_asset import disc_files, decode_yaz0, rarc_files
+from inspect_rarc_asset import disc_files, decode_yaz0, encode_yaz0, rarc_files
+from test_nested_menu_focus import function
 
 ROOT = Path(__file__).resolve().parents[1]
 OPTIONS = None
@@ -41,6 +43,17 @@ class NativeIconTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="native-menu-icon-", dir=ROOT / "build")
         cls.addClassCleanup(cls.temp.cleanup)
         cpp = Path(cls.temp.name) / "fixture.cpp"
+        archive_source = (ROOT / "src/menu_theme_assets.cpp").read_text()
+        archive_state = archive_source[archive_source.index("struct Archive {"):
+            archive_source.index("// Include every file extent")]
+        archive_methods = "\n".join(function(archive_source, name) for name in (
+            "bool range(", "bool openArchive(", "bool guideArchive(",
+            "DrawScope::DrawScope(", "DrawScope::~DrawScope("))
+        archive_methods = archive_methods.replace("Archive &out) {", "Archive &out) { ++scans;")
+        archive_methods = archive_methods.replace("DrawScope::", "MenuThemeAssets::DrawScope::")
+        title_source = (ROOT / "src/menu_subtitle_title.cpp").read_text()
+        title_methods = "\n".join(function(title_source, name) for name in (
+            "void restoreLayout(", "void copy("))
         cpp.write_text(r'''
 #include "susamune/menu_native_icon.h"
 using namespace MenuNativeIcon;
@@ -80,10 +93,66 @@ API bool tables(const Byte*p,Word n,Word outputSize){
  Decoder d={workspace.value,readInput,0,0,0,0,0,outputSize,0,n,0,workspace.value.input,false};
  return d.tables();
 }
+#include "susamune/menu_theme_assets.hxx"
+constexpr u32 kGuideOffset=0x5ae00;
+u32 scans;
+bool gSetupThread;
+bool OSIsThreadTerminated(bool *ready){return *ready;}
+''' + archive_state + archive_methods + r'''
+static bool lookup(u32 *header) {
+ Archive temporary;
+ Archive &archive=sCacheDrawArchive?sDrawArchive:temporary;
+ return guideArchive(reinterpret_cast<const u8*>(header),archive);
+}
+static void guide(u32 *h) {
+ h[0]=0x52415243;h[1]=144;h[2]=32;h[3]=80;h[4]=32;
+ h[8]=1;h[9]=32;h[10]=1;h[11]=48;h[12]=1;h[13]=68;
+ h[23]=16;
+}
+API u32 scanGuide(unsigned shown,unsigned ready,unsigned repeats) {
+ scans=0;gSetupThread=ready;
+ u32 first[36]={},second[36]={};guide(first);guide(second);
+ {
+  MenuThemeAssets::DrawScope scope(shown);
+  for(unsigned i=0;i<repeats;++i)if(!lookup(first))return ~0u;
+  if(!lookup(second))return ~0u;
+ }
+ if(!lookup(second))return ~0u;
+ return scans;
+}
+API bool rejectGuideAndRecheck() {
+ scans=0;gSetupThread=true;
+ u32 h[36]={};guide(h);h[23]=33;
+ {
+  MenuThemeAssets::DrawScope scope(true);
+  if(lookup(h)||lookup(h)||scans!=1)return false;
+ }
+ h[23]=16;
+ {
+  MenuThemeAssets::DrawScope scope(true);
+  return lookup(h)&&lookup(h)&&scans==2;
+ }
+}
+#include "susamune/menu_subtitle_title.hxx"
+static const unsigned char *decodedTitle;
+class JKRDecomp {
+public:
+ static void decodeSZS(unsigned char *, unsigned char *out, unsigned size, unsigned skip) {
+  if (skip || size != MenuSubtitleTitle::Bytes) return;
+  for (unsigned i=0;i<size;++i) out[i]=decodedTitle[i];
+ }
+};
+namespace MenuSubtitleTitle {
+''' + title_methods + r'''
+}
+API void subtitleTitle(const unsigned char *decoded, unsigned char *out, unsigned char *scratch) {
+ decodedTitle=decoded;
+ MenuSubtitleTitle::copy(out,scratch);
+}
 ''')
         dll = cpp.with_suffix(".dll")
         command = [str(ROOT / "toolchain/clang++.exe"), "--target=x86_64-pc-windows-msvc",
-                   "-shared", "-nostdlib", "-fuse-ld=lld", "-Wl,/noentry", "-fno-builtin",
+                   "-shared", "-nostdlib", "-fuse-ld=lld", "-Wl,/noentry", "-fno-builtin", "-fno-exceptions",
                    "-O2", "-I", str(ROOT / "include"), str(cpp), "-o", str(dll)]
         result = subprocess.run(command, capture_output=True, text=True,
                                 env={**os.environ, "TEMP": cls.temp.name, "TMP": cls.temp.name})
@@ -105,6 +174,11 @@ API bool tables(const Byte*p,Word n,Word outputSize){
         cls.lib.title.restype = C.c_bool
         cls.lib.tables.argtypes = [C.c_char_p, C.c_uint, C.c_uint]
         cls.lib.tables.restype = C.c_bool
+        cls.lib.scanGuide.argtypes = [C.c_uint] * 3
+        cls.lib.scanGuide.restype = C.c_uint
+        cls.lib.rejectGuideAndRecheck.restype = C.c_bool
+        cls.lib.subtitleTitle.argtypes = [C.c_char_p, C.c_void_p, C.c_void_p]
+        cls.lib.subtitleTitle.restype = None
 
     def extract(self, source, capacity=2080, fail=0xffffffff):
         out = C.create_string_buffer(b"\x69" * (2080 + 64))
@@ -115,6 +189,41 @@ API bool tables(const Byte*p,Word n,Word outputSize){
         if not ok:
             self.assertEqual(out.raw[32:2112], b"\x69" * 2080)
         return ok, out.raw[32:2112]
+
+    def test_guidebook_scans_once_per_image_in_a_draw(self):
+        self.assertEqual(self.lib.scanGuide(1, 1, 12), 3)
+        self.assertEqual(self.lib.scanGuide(0, 1, 12), 14)
+        self.assertEqual(self.lib.scanGuide(1, 0, 12), 14)
+
+    def test_invalid_guidebook_is_rechecked_on_the_next_draw(self):
+        self.assertTrue(self.lib.rejectGuideAndRecheck())
+
+    def test_packed_artwork_matches_the_original_texture_bytes(self):
+        assets = (
+            ("menu_icon_frames", "packed", r"0x([0-9a-f]{2})", 16, 1536,
+             "3e10dacede11a50f27ce3e68f9cccdf643422d9f7c889c6c687ab340af78671c"),
+            ("menu_subtitle_title", "runs", r"[0-9]+", 10, 4640,
+             "1037e43b465fd7e81824b20c61c72378b3c113c948e24d8c35ed4328d8de945a"),
+        )
+        for filename, array, pattern, radix, size, digest in assets:
+            with self.subTest(filename=filename):
+                source = (ROOT / "src" / (filename + ".cpp")).read_text()
+                values = source.split(f"{array}[] = {{", 1)[1].split("};", 1)[0]
+                packed = bytes(int(n, radix) for n in re.findall(pattern, values))
+                raw = decode_yaz0(packed)
+                self.assertEqual(len(raw), size)
+                self.assertEqual(encode_yaz0(raw), packed)
+                if filename == "menu_subtitle_title":
+                    guard = b"\x69" * 32
+                    output = C.create_string_buffer(guard + b"\0" * size + guard)
+                    scratch = C.create_string_buffer(guard + b"\0" * size + guard)
+                    self.lib.subtitleTitle(raw, C.byref(output, 32), C.byref(scratch, 32))
+                    for guarded in (output, scratch):
+                        self.assertEqual(guarded.raw[:32], guard)
+                        self.assertEqual(guarded.raw[32 + size:64 + size], guard)
+                    self.assertEqual(scratch.raw[32:32 + size], raw)
+                    raw = output.raw[32:32 + size]
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
 
     def test_bad_yaz0_and_metadata_fail_without_publication(self):
         header = b"Yaz0" + struct.pack(">I", 0x10000) + bytes(8)

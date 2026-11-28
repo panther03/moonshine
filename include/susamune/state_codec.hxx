@@ -59,6 +59,11 @@ Result compress(void *workspace, unsigned int workspaceBytes,
                 const WriteSpan *output, unsigned int outputCount = 2,
                 bool compact = false, bool quick = false, ZeroRange zero = {});
 
+// A final capacity rescue. Produces the same self-contained zlib format.
+Result compressDenseDeflate(void *workspace, unsigned int workspaceBytes,
+                const ReadSpan *source, unsigned int sourceCount,
+                const WriteSpan *output, unsigned int outputCount, ZeroRange zero = {});
+
 typedef bool (*QuickBlock)(void *context, const ReadSpan (&encoded)[2]);
 // Each callback borrows the canonical 8-byte block header and its payload.
 // The frame header is implicit; compressedBytes includes it. The callback may

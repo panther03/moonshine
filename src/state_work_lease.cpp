@@ -18,6 +18,7 @@ void update() {
 }
 
 bool quiet() { return sPhase == IDLE; }
+bool codecInUse() { return sPhase == LEGACY_WORK || sPhase == SHARED_WORK; }
 unsigned int epoch() { return sPhase == SHARED_WORK ? sToken.epoch : 0; }
 
 Guard::Guard(bool needed) : mHeld(needed ? 0 : 2) {

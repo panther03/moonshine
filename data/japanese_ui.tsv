@@ -11,7 +11,7 @@ Shows the selected ghost input, or two controllers for comparison.	選択ゴー�
 Shows the timing of Mario's last wall kick.	直前の壁キックのタイミングを表示。
 Shows when a restart has been queued.	再開の予約を表示。
 Skip payload checks for this boot's RAM states. Off restores full checks.	今回のRAMステートの検証を省略。オフで全検証に戻ります。
-Skips supported pre-rendered movies.	対応するムービーをスキップ。
+The last option also skips the one-time FLUDD theft movie. Secret FLUDD is separate.	最後の設定はポンプを取られるムービーも省略。ヒミツのポンプ設定とは別。
 Skips the Shine-get animation.	シャイン取得演出をスキップ。
 Skips the boot logos on the next launch.	次回起動時のロゴをスキップ。
 Skips the stage-opening camera sequence.	ステージ開始のカメラ演出をスキップ。
@@ -33,7 +33,9 @@ Starting Wii network	Wiiの通信を開始中
 Starting network	通信を開始中
 Statistics overview	統計の概要
 Stats are read only	統計は閲覧専用です
-Still trying - check codes	接続試行中 - コードを確認
+Still trying - match builds and codes	版・コードを確認
+Match builds and codes. Check firewall.	版・コードを確認
+Guest build mismatch. Match builds.	ゲストの版違い
 Stop	停止
 Stop watching	観戦を終了
 Stops Z opening the retail debug-style menu.	Zメニューの機能を無効化します。
@@ -47,8 +49,9 @@ Sunshine timer editor	ゲーム内タイマーの編集
 Switch Records between this region and all regions.	記録をこのリージョン・全リージョンで切替。
 Symmetric NAT - direct play fails	対称NAT - 直接対戦不可
 TAS PRACTICE	TAS練習
-TAS ghosts cannot earn ordinary PB credit.	TASゴーストは通常の自己ベストになりません。
+TAS ghosts cannot earn ordinary PB credit.	TASは通常PBの対象外。
 TIME image	TIMEの画像
+Take control at this frame. Starts paused.	このコマから一時停止状態で操作を引き継ぎます。
 Take over here	ここから操作
 Takeover paused - Step or Resume gameplay in Practice	引継ぎ停止中 - 練習でコマ送り・再開
 Target missed - streak 0{SLASH}3	目標未達 - 連続0{SLASH}3
@@ -77,12 +80,27 @@ Tracks and displays attempts for the current practice.	現在の練習の試行�
 Turns any stage exit into a restart of that area.	エリアを出ると同じエリアを再開。
 Two-player online prototype	2人オンライン試作版
 UPLOAD GHOST	ゴーストを公開
+Preparing upload...	公開ファイルを準備中...
+Starting Wii network...	Wiiの通信を開始中...
+Starting network...	通信を開始中...
+Finding Delfino Ghosts...	Delfino Ghostsを検索中...
+Connecting to Delfino Ghosts...	Delfino Ghostsに接続中...
+Securing connection...	安全な接続を確立中...
+Checking ghost data...	ゴーストデータを確認中...
+Uploading ghost...	ゴーストを送信中...
+Publishing ghost...	ゴーストを公開中...
+Ghost published on Delfino Ghosts	Delfino Ghostsに公開しました
+Cancelling upload...	アップロードを中止中...
+Upload cancelled	アップロードを中止しました
+Upload already submitted	アップロードは送信済みです
+Could not clear upload staging	一時ファイルを削除できませんでした
 Unknown game version	不明なゲーム版
 Unlink this Wii	このWiiの連携を解除
 Until leaving level	ステージを出るまで
 Upload refused; check ghost or account limits	アップロード拒否。ゴーストや上限を確認
+Delfino Ghosts needs MSGT support	Delfino Ghosts側のMSGT対応が必要です
 Use	使用
-Use M:SS.mmm, or leave blank	M:SS.mmm形式、または空欄
+Use M:SS.mmm or blank (max 99:59.994)	M:SS.mmm形式、または空欄 (最大99:59.994)
 Use printable characters	表示可能な文字を使用してください
 Uses Mario's Shine celebration outfit.	シャイン記念の衣装を使用。
 Uses compact route names in the recent-IL display.	最近のIL表示でルート名を短縮。
@@ -157,10 +175,10 @@ waiting for IP	IPを待機中
 {A} Type   {B} Delete   {Y} Saved codes   START Enter	{A} 入力 {B} 消去 {Y} 保存コード START 決定
 {A} Use playlist   {B} Back	{A} リストを使用 {B} 戻る
 {A} Watch / Take over    {X} Stop Watch	{A} 観戦・引継ぎ {X} 観戦終了
+{A} Take over    {X} Stop replay	{A} 引継ぎ {X} 終了
 {C} L/R Tier   {A} Details   {B} Back	{C} 左右 等級 {A} 詳細 {B} 戻る
 {C} Select   {X} Delete Gold   {B} Summary   START Close	{C} 選択 {X} ベスト削除 {B} 概要 START 閉じる
 {X} Back to Online	{X} オンラインに戻る
-{Z} Upload to Delfino Ghosts	{Z} Delfino Ghostsに公開
 Opponent is banning	相手が除外中
 Opponent is choosing	相手が選択中
 Opponent left	相手が退出しました
@@ -243,7 +261,7 @@ Ready when you are	準備ができたら開始
 Receiving the host's playlist	ホストのリストを受信中
 Recent sections	最近の区間
 Reconnecting...	再接続中...
-Recorded follows the captured view in Watch. Free keeps camera control.	観戦時のカメラをフリーカメラか、記録時のカメラ・固定にします。
+Recorded follows the captured view in Watch. Free keeps camera control.	記録カメラは当時の視点。フリーは自分で操作。
 Red fish	赤い魚
 Release and press A again for a fresh jump.	Aを離して押し直すと新たにジャンプ。
 Remove this guest? They cannot rejoin until you enter their code again.	退出させますか？再招待にはコードの再入力が必要です。
@@ -279,7 +297,6 @@ Save TAS keeps everything together on SD.	TASを保存すると記録全体をSD
 Save failed	保存できませんでした
 Save latest	最新を保存
 Save or dismiss the ghost first	先にゴーストを保存・破棄してください
-Saved and imported ghosts available for racing or watching.	保存・取込したゴーストと競走・観戦可能。
 Saved codes	保存したコード
 Saved ghost (pinned)	保存済みゴースト (固定)
 Saved playlist %d	保存リスト%d
@@ -328,7 +345,7 @@ Show TIME label	TIME表記を表示
 Show breakdown	内訳を表示
 Show history	履歴を表示
 Show opponent	相手を表示
-Show or remove Plaza's pipe pineapple. Changes the current game flag; marks this attempt assisted.	シレナビーチ入り口のパイナップルを消したり再生したりできます。使用した試行は補助あり扱い。
+Show or remove Plaza's pipe pineapple. Changes the current game flag; marks this attempt assisted.	シレナ入口のパイナップルを表示・非表示。変更すると補助あり。
 Show score bar	スコアを表示
 Show the collision colours and surface types.	当たり判定の色と地形の種類を表示。
 Show the recorded route while watching. Cosmetic only; no effect when racing.	観戦中に経路を表示。見た目のみで競走に影響なし。
@@ -374,16 +391,15 @@ Episode	エピソード
 Episode %d	エピソード%d
 Events / QFT freezes	イベント・QFT一時停止
 Events share the QFT freeze toggles. Visual options only change this history.	イベントはQFT一時停止と共通。表示設定は履歴のみ。
-Experimental repeatable course patterns.	コースのパターン固定。実験機能です。
+Choose repeatable bird and fish patterns.	鳥や魚の動きのパターンを選択します。
 Explore together. Race setup starts a new match.	一緒に自由探索。レース設定で対戦を開始。
 FAILURE BANNER	連続成功の失敗通知
 FRAME BY FRAME	コマ送り
 FRAME CONTROLS	コマ送り操作
 FREE CAMERA	フリーカメラ
 Failure banner appearance	失敗通知の見た目
-Fast RAM loads (test)	高速RAM読込 (実験)
 Feature toggles	機能の切替
-Find .smsghost files copied into your SD import folder.	SDの取込フォルダーにある.smsghostを検索。
+Find MSGT files in your SD import folder.	取込フォルダーのMSGTを検索。
 Find Timer and splits in Runs or Display.	タイマーとスプリットは走行・表示から開けます。
 Finish breakdown	終了時の内訳
 Finish breakdown editor	終了時の内訳を編集
@@ -424,8 +440,7 @@ Getting your address...	自分のアドレスを取得中...
 Ghost description	ゴーストの説明
 Ghost ready - restart to race	準備完了 - 再開するとゴーストと競走
 Ghost storage is full	ゴーストの保存先がいっぱいです
-Ghost visuals	ゴーストの表示
-Ghosts: Ghost inputs: Both ghosts for Watch2.	ゴースト→入力で、2体観戦時は両方を選択。
+Use Pause and Step during Watch.	再生中も停止・コマ送り可。
 Gold deleted	区間ベストを削除しました
 Gold deleted (session only)	区間ベストを削除 (今回のみ)
 Golds	区間ベスト
@@ -525,6 +540,7 @@ Online score bar	オンラインのスコア表示
 Open IL list	IL一覧を開く
 Open TAS keeps the full saved recording.	TASを開くと記録全体を読み込みます。
 Open the timeline to choose a moment, or take over at the current position.	場面を選ぶか、現在位置で操作を引継ぎ。
+Return to file select to save or set PBs.	セーブ・PBはファイル選択後。
 Opens search on the top Settings, ILs and System pages.	設定・IL・システムのトップで検索を開きます。
 Opponent display	相手の表示
 Opponent inputs	相手の入力
@@ -554,7 +570,6 @@ Opponent inputs	相手の入力
 (blank = any finish)	(空欄ならタイム不問)
 (empty - add levels below)	(空き - 下からステージを追加)
 3 per IL	ILごとに3戦
-A saved ghost. Select to Race or Watch; use Personal page to browse more.	保存済みゴーストと競走・観戦。個人一覧で探せます。
 A: keep. B: discard. Z: reset selected option.	Aで保存、Bで破棄、Zで選択項目を初期化。
 ADD LEVELS	ステージを追加
 APPEARANCE	見た目
@@ -576,16 +591,14 @@ Allows completed ILs to update their saved PB.	完走したILの自己ベスト�
 Allows pausing during normally locked moments.	通常ポーズできない場面でもポーズ可能。
 Also works while watching ghosts.	ゴースト観戦中も使えます。
 Always uses this RAM state; selected save/load slots stay unchanged.	選択スロットを変えず、このRAMステートを使用。
-An imported file. Select to Race or Watch; use Imported page to browse more.	取込済みゴーストと競走・観戦。取込一覧で探せます。
 Any finish	タイム不問
 Any finish counts	完走すれば成功
-Appearance, recorded inputs and the camera used while watching.	ゴーストの見た目・記録入力・観戦カメラ。
 Apply	適用
 Apply next setup	次の設定を適用
 Arm race	レースを準備
 Armed	準備済み
 Assisted - round void	補助あり - ラウンド無効
-Assisted ghosts are marked TAS; pauses are cut.	補助使用はTAS表記。停止時間は省かれます。
+Assisted ghosts are marked TAS; pauses are cut.	補助付きはTAS表示。停止時間は省略。
 Automatic online	オンラインで自動
 Available	利用可能
 B: return to the room and enter guest codes	Bで部屋に戻り、ゲストのコードを入力
@@ -601,7 +614,6 @@ Best of 5	5戦3勝先取
 Blooper race	イカレース
 Both players choose Ready to start.	両者が準備完了を選ぶと開始。
 Browse	一覧
-Browse Delfino Ghosts online, or scan .smsghost files copied onto your SD.	サイトのゴーストやSDの.smsghostを探。
 Browse every achievement and its unlock requirements.	全実績と解除条件を確認。
 C-stick left/right adjusts the space between metadata rows.	Cスティック左右で情報の行間を調整。
 C-stick left/right changes groups. Shortcuts accept up to four buttons.	C左右でグループ変更。最大4ボタンを登録可能。
@@ -627,7 +639,6 @@ Choose Mario's optional costume pieces.	マリオの追加衣装を選びます�
 Choose Original or custom colours for each outfit part.	服の各部を元の色かカスタム色に設定。
 Choose a guest code slot	ゲストの入力欄を選択
 Choose a name, then create or join a room.	名前を決め、部屋を作成・参加。
-Choose a personal saved ghost to upload	アップロードする個人ゴーストを選択
 Choose an IL	ILを選択
 Choose an action group to set or clear its shortcuts.	操作グループを選び、キーを設定・解除。
 Choose an item. Its toggle and appearance are on the same page.	項目を選ぶと、表示と見た目を一緒に設定可能。
@@ -641,7 +652,6 @@ Chooses Shadow Mario, Piantissimo or Mario as the ghost model.	ニセマリオ�
 Chooses how enemy damage volumes are drawn.	敵のダメージ判定の表示方法を選択。
 Chooses raw controller data or Mario-processed input.	生の入力かマリオ処理後の入力を表示。
 Chooses short, long or custom field labels.	情報名を短縮・通常・カスタムから選択。
-Chooses when a newly accepted PB ghost is saved to the SD.	自己ベストのゴーストをSDに保存する時期を設定。
 Chooses when the bottom-left QFT is shown.	左下のQFTの表示条件を設定。
 Chooses when the main Sunshine timer is shown.	ゲーム内タイマーの表示条件を設定。
 Chooses whether a restart races the last attempt or success.	再開時に直前の試行か成功ゴーストと競走。
@@ -671,6 +681,7 @@ Controls when Mario's sunglasses are visible.	サングラスの表示条件を�
 Cosmetic stage, Shine and music changes.	ステージ・シャイン・音楽の見た目設定。
 Could not connect to Delfino Ghosts	Delfino Ghostsに接続できませんでした
 Could not find Delfino Ghosts; retry	サイトが見つかりません。再試行してください
+{L} Retry  {Y} Level  {B} Back	{L} 再試行 {SLASH} {Y} ステージ {SLASH} {B} 戻る
 Could not start	開始できませんでした
 Create or join a room	部屋を作成・参加
 Create or join a room first	先に部屋を作成・参加してください
@@ -1152,6 +1163,8 @@ Ghost saved	ゴーストを保存しました
 Ghost loaded	ゴーストを読み込みました
 Ghost deleted	ゴーストを削除しました
 Ghost exported to share folder	shareフォルダへ書き出しました
+Exporting MSGT %u%%	MSGT書き出し中 %u%%
+Verifying exported MSGT...	書き出したMSGTを確認中...
 Export filename already exists	同名の書出ファイルがあります
 Imported ghosts refreshed	取込ゴーストを更新しました
 Ghost changed; confirm save again	ゴーストが変わりました。再確認してください
@@ -1197,17 +1210,10 @@ Selected ghost	選択中のゴースト
 Saved ghost	保存済みゴースト
 Watch %d loading	観戦%d 読込中
 Watching %d (%d/%d)	観戦%d (%d/%d)
-Imported %02d (pinned)	取込%02d（固定）
-Slot %02d (pinned)	枠%02d（固定）
-PERSONAL %d/45  %lu:%02lu / 10h	個人 %d/45 %lu:%02lu / 10h
-IMPORTED %d/12  %lu:%02lu	取込 %d/12 %lu:%02lu
 %02d (unsafe)	%02d（危険）
-%02d (empty)	%02d（空き）
 What should this ghost do?	このゴーストで何をしますか？
-{A} Race   {Y} Watch   {X} Watch 2	{A} レース {Y} 観戦 {X} 2体観戦
 Discard unsaved PB ghost?	未保存のPBゴーストを破棄しますか？
 The selected ghost action will destroy it.	この操作で未保存のゴーストが失われます。
-{A} Discard & continue    {B} Cancel	{A} 破棄して続行 {B} キャンセル
 Loading visual ghost 2 of 2...	観戦ゴースト2/2を読込中...
 Loading visual ghost 1 of 2...	観戦ゴースト1/2を読込中...
 Loading visual ghost...	観戦ゴーストを読込中...
@@ -1215,11 +1221,8 @@ Recording is paused while Watch prepares	観賞の準備中は録画を停止。
 Delete imported file from SD?	SDの取込ファイルを削除しますか？
 Delete ghost from SD?	SDのゴーストを削除しますか？
 Save %s?	「%s」を保存？
-Personal slot %02d	個人枠 %02d
 Saving protected PB ghost...	保護PBゴーストを保存中...
 Preparing protected PB save...	保護PBの保存を準備中...
-Slot %02d: %s	枠%02d：%s
-{C} Up/Down Choose  {X} Delete  {B} Back	{C} 上下:選択 {X} 削除 {B} 戻る
 {B} Back to PB protection	{B} PB保護へ戻る
 {A} Choose ghost 2  {C} L{SLASH}R Section  {B} Back	{A} ゴースト2選択 {C} 左右:区間 {B} 戻る
 {A} Change  {C} L{SLASH}R Section  {Y} Rescan	{A} 変更 {C} 左右:区間 {Y} 再検索
@@ -1241,7 +1244,6 @@ Warping to ghost watch - B/Start exits	観戦へワープ中 - B/STARTで終了
 Ghost watch canceled	ゴースト観戦を中止しました
 Ghost 2 changed or could not load	ゴースト2を読み込めません
 Loading ghost 2 of 2...	ゴースト2/2を読込中...
-Choose a different ghost for marker 2	別のゴースト2を選んでください
 Choose a saved, validated ghost	検証済みゴーストを選んでください
 Choose a different second ghost	別の2体目を選んでください
 Library ghost unpinned	ライブラリ固定を解除しました
@@ -1254,7 +1256,6 @@ No ghost recording to save	保存するゴースト記録がありません
 Imported files are already shareable	取込ファイルはそのまま共有できます
 Select a personal ghost to export	書き出す個人ゴーストを選んでください
 Select a saved ghost to export	書き出す保存ゴーストを選んでください
-Exporting .smsghost...	.smsghostを書出中...
 
 # Ghost recorder/observer messages.
 Ghost: segment capacity reached	ゴースト：区間上限です
@@ -1278,11 +1279,12 @@ Observer stopped: route load failed	ルート読込失敗で観戦終了
 Ghost observer finished	ゴースト観戦が完了しました
 
 # Savestate and small gameplay overlays.
-Can't save during stage loading	ロード中はステート保存できません
+Can't save during stage loading	ロード中は保存不可
 Savestate unavailable	ステートを利用できません
 Savestate is too large	ステートが大きすぎます
 Savestate saved	ステートを保存しました
-Can't load during stage loading	ロード中はステート読込できません
+Can't load during stage loading	ロード中は読込不可
+Can't use savestates during movies	ムービー中は保存・読込不可
 Savestate is from another build	別ビルドのステートです
 Savestate is from another region	別リージョンのステートです
 Savestate belongs to another area	別エリアのステートです
@@ -1503,6 +1505,12 @@ Honey Skip	ハニースキップ
 Ricco Enter	リコ突入
 Bianco II Enter	ビアンコII突入
 Sirena Enter	シレナ突入
+Pinna Enter	ピンナ突入
+Start location	開始位置
+End the Stageloader session first	先にステージローダーを終了
+{A} Keep  {B} Back  {X} Switch picker	{A} 決定  {B} 戻る  {X} 切替
+{A} Keep  {B} Back  {C} Select	{A} 決定  {B} 戻る  {C} 選択
+{A} Start  {Z} Start location  {Y} Stats  {X} Delete	{A} 開始  {Z} 開始位置  {Y} 統計  {X} 削除
 Noki Enter	マーレ突入
 Corona Enter	コロナ突入
 Ricco 2 Reds	リコ2 赤コイン
@@ -1811,7 +1819,6 @@ Practice helpers, counters and menu rules.	練習補助、カウンター、メ�
 Find and fix every setting that can stop an IL PB.	ILのPB登録を妨げる設定を確認可能。
 Changes this option for practice or presentation.	練習や表示に関する設定を変更。
 Shows route splits during supported ILs.	対応するILで区間タイムを表示。
-Show recorded inputs; Both ghosts compares both tracks in Watch2.	記録入力を表示。「両方」で2体を比較。
 Shows or hides the selected ghost while racing or watching.	レース中や観賞中のゴースト表示を切り替えます。
 Changes how transparent the ghost looks in the stage.	ゴーストの透明度を変更。
 Save your latest recording as a new personal ghost.	直前の録画を新しいゴーストとして保存。
@@ -1963,7 +1970,7 @@ World rules	ステージのルール
 General patterns	共通パターン
 Boss fights	ボス戦
 Ricco Harbor	リコハーバー
-Birds and fish (testing)	鳥・魚（試験機能）
+Birds and fish	鳥と魚
 HUD and displays	HUD・各種表示
 Timer and splits	タイマー・区間タイム
 QFT freezes	QFTのフリーズ
@@ -2270,6 +2277,7 @@ Pinna unlock	ピンナ開放
 Yoshi unlock	ヨッシー開放
 {A} Keep  {B} Back  {C} Select Plaza state	{A} 決定 {B} 戻る {C} プラザの状態を選択
 {A} Start  {Z} Plaza state  {Y} Stats  {X} Delete	{A} 開始 {Z} プラザの状態 {Y} 統計 {X} 削除
+{A} Start  START Pos.  {Z} State  {Y} Stats  {X} Delete	{A} 開始  START 位置  {Z} 広場の状態  {Y} 統計  {X} 削除
 
 {A} Ready / Cancel ready    {B} Online setup	{A} 準備・取消 {B} 部屋へ
 IL chosen - everyone choose Ready below.	IL決定。全員が下の「準備完了」を選択。
@@ -2310,11 +2318,16 @@ Scrub recording	TASをタイムラインから編集
 Gameplay speed	ゲームプレイの速度変更
 Slowdown preset	低速切替用の速度指定
 Sirena pineapple	シレナ入り口パイナップル
+Ghost options	ゴースト設定
+Appearance, playback and recording options.	ゴーストの見た目、再生、記録を設定します。
+Ghost recording off	ゴーストの記録はオフです
+Ghost recording	ゴーストの記録
+Record new attempts. Turning this off stops the current recording.	プレイを記録します。オフにすると現在の記録を中止します。
 Ghost path	ゴーストの軌跡表示
 Ghost camera	観戦時のカメラ表示
 Menu sounds	メニューの操作音
 Sunshine sounds when moving through menus and changing options.	MoonShineメニューの操作音を切り替えます。
-Original guidebook or your own colours, with a live preview.	Zメニューのような背景にするか、自分好みの背景に編集します。
+Original guidebook or your own colours, with a live preview.	ガイドブック風か自分で配色。プレビュー付き。
 Decimal separator	小数点区切り記号
 Value gap	間隔
 Collision viewer	地形の当たり判定表示
@@ -2340,3 +2353,46 @@ Menu language	メニューの言語
 Switch between English and Japanese menus for this session.	プレイ中のメニューを英語と日本語で切り替えます。
 Hiragana	ひらがな
 Katakana	カタカナ
+Field order	表示順
+C-stick left or right moves the selected field.	Cスティック左右で項目を移動。
+Swim jump display	水面ジャンプ表示
+Swim %uf	水面 %uf
+Loading zone viewer	ロード範囲表示
+Show stage and cutscene trigger boundaries.	ロードやデモの開始範囲を表示。
+Noclip	すり抜け移動
+Rename playlist	リスト名変更
+Stick move / L-R height / A resume / B back	スティック 移動 / L・R 高さ / A 再開 / B 戻る
+Timer precision	タイマーの表示桁数
+3 decimals	小数3桁
+2 decimals	小数2桁
+Both timers drop the last digit in two-decimal mode.	小数2桁では両方のタイマーの最後の桁を切り捨てます。
+Decimal places	小数点以下の桁数
+Choose decimal places for numeric metadata. Default uses each field's original precision.	数値の小数点以下の桁数を設定します。標準では項目ごとの桁数を使います。
+{A} Race    {Y} Watch	{A} レース {Y} 再生
+Preparing race ghost...	レース用ゴーストを準備中...
+Ghost exceeds race capacity	レースに使える容量を超えています
+Reading ghost 1 of 2...	ゴースト1/2を読込中...
+Reading ghost 2 of 2...	ゴースト2/2を読込中...
+Ghost pair exceeds comparison capacity	比較に使える容量を超えています
+These ghost routes cannot be compared	この2つのルートは比較できません
+Visual comparison	ゴースト比較
+Preparing two ghost tracks...	比較用ゴーストを準備中...
+Could not prepare ghost comparison	ゴースト比較を開始できませんでした
+Choose a saved personal ghost	保存済みの自分のゴーストを選んでください
+Save the PB ghost before comparing	比較前にPBゴーストを保存してください
+Could not compare these ghosts	このゴーストは比較できません
+{A} Race    {Y} Watch    {X} Watch 2	{A} レース {Y} 再生 {X} 比較
+{Y} Watch    {X} Watch 2	{Y} 再生 {X} 比較
+R Split Z Time {LEFT} Rewind B+Start	R 区間 / Z 経過 / {LEFT} 巻戻し / B＋START
+Stageloader delta	ステージローダーのタイム差
+Compare cumulative shine times with the playlist PB.	各シャイン取得時の累計タイムを、同じプレイリストの自己ベストと比較します。
+6f or later	6F以降
+Behind	遅れ
+Tied	同タイム
+Ahead	先行
+0f	0F
+1f	1F
+2f	2F
+3f	3F
+4f	4F
+5f	5F

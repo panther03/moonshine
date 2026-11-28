@@ -3,6 +3,10 @@
 
 #include "global.h"
 
+struct SusamuneModHeader;
+int SusamuneKernelModFileValid(const struct SusamuneModHeader *, unsigned int gameId, unsigned int size);
+
+
 #define VI_NTSC				0
 #define VI_PAL				1
 #define VI_MPAL				2

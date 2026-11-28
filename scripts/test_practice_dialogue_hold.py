@@ -126,8 +126,10 @@ __declspec(dllexport) u32 get(u32 key){switch(key){
         self.assertEqual([self.lib.hooks(i) for i in range(4)],[0,0,0,1])
         init = function_source(SOURCE,"void init()")
         self.assertIn("sTalkHookReady = installVtableEntry(reinterpret_cast<u32 *>(kTalkVtable + 0x20u)",init)
-        for name in ("bool requestPauseToggle(", "bool requestStep(", "bool requestRecordFrom("):
-            self.assertIn("!available()",function_source(SOURCE,name))
+        for name in ("bool requestPauseToggle(", "bool requestStep("):
+            self.assertIn("!manualStepAvailable()",function_source(SOURCE,name))
+        self.assertIn("available()",function_source(SOURCE,"bool manualStepAvailable("))
+        self.assertIn("!available()",function_source(SOURCE,"bool requestRecordFrom("))
         stage = function_source(SOURCE,"bool stageReady()")
         self.assertIn("RetailInput::stageDirector() == gpMarDirector",stage)
         self.assertIn("gpMarDirector->_260 != 0",stage)

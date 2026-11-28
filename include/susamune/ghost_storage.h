@@ -64,6 +64,8 @@ struct SusamuneGhostStorageEnvelope {
 // Page navigation may reuse checked metadata; explicit refreshes always scan.
 // Optional protocol-5 request hint, valid only with CMD_LIST.
 #define SUSAMUNE_GHOST_REQUEST_CACHED_LIST 0x00000001u
+// Local Dolphin account control, never submitted to the Wii mailbox.
+#define SUSAMUNE_GHOST_REQUEST_CANCEL_UPLOAD 0x00000002u
 // Source compatibility for earlier callers; protocol 5 uses slot as a page offset.
 #define SUSAMUNE_GHOST_CMD_IMPORT SUSAMUNE_GHOST_CMD_IMPORT_SCAN
 
@@ -74,6 +76,27 @@ struct SusamuneGhostStorageEnvelope {
 #define SUSAMUNE_GHOST_IMPORT_DIRECTORY "import"
 #define SUSAMUNE_GHOST_SHARE_EXTENSION ".smsghost"
 #define SUSAMUNE_GHOST_IMPORT_LEAF_SIZE 96u
+#define SUSAMUNE_GHOST_IMPORT_LEGACY 1u
+#define SUSAMUNE_GHOST_IMPORT_TRACE 2u
+static inline unsigned SusamuneGhostImportKind(const char *name, unsigned length) {
+    const char *extension = SUSAMUNE_GHOST_SHARE_EXTENSION;
+    unsigned kind = SUSAMUNE_GHOST_IMPORT_LEGACY, bytes = sizeof(SUSAMUNE_GHOST_SHARE_EXTENSION) - 1u;
+    unsigned i;
+#if MOONSHINE_GHOST_TRACE
+    if (length > 5 && name[length - 5] == '.') {
+        extension = ".msgt";
+        kind = SUSAMUNE_GHOST_IMPORT_TRACE;
+        bytes = 5;
+    }
+#endif
+    if (length <= bytes) return 0;
+    for (i = 0; i < bytes; ++i) {
+        unsigned c = (unsigned char)name[length - bytes + i];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != (unsigned char)extension[i]) return 0;
+    }
+    return kind;
+}
 
 #define SUSAMUNE_GHOST_RESPONSE_READY 0x0001u
 #define SUSAMUNE_GHOST_RESPONSE_BUSY  0x0002u
@@ -111,6 +134,9 @@ struct SusamuneGhostStorageRequest {
     unsigned int expectedGeneration;
 };
 
+// During upload, BUSY responses may carry the active request sequence in
+// status, a GhostServicePhase in generation, and current/total bytes in
+// payloadSize/slot. Terminal responses keep their normal meanings.
 struct SusamuneGhostStorageResponse {
     unsigned int responseMagic;
     unsigned short protocolVersion;

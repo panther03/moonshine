@@ -51,8 +51,10 @@ Error prepare(Plan &, const Trace::Input &, MirrorPolicy = CAPTURED_SHARED,
 // Zero-initialize Borrow once. One borrow covers a boundary and its MOVE calls.
 Error begin(Borrow &, const Targets &, Owner, Guard);
 Error apply(Borrow &, const Plan &, Controls);
-// Initial setup may initialize canonical E4/E8 counters once. Frame borrowing
-// never restores E2/E4/E8 over the native simulation.
+// A practice hold restores the pre-read mode after direct(), just as capture does.
+// This is only allowed after applying a matching frozen boundary.
+Error finishPracticeHold(Borrow &);
+// Ordinary frame borrowing never restores E2/E4/E8 over the native simulation.
 // BUSY permits retry; STALE abandons the backup without dereferencing old targets.
 Error restore(Borrow &);
 // PADStatus, rumble, ports, reset bookkeeping and persistent actions are never targets.

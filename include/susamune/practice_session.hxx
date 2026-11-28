@@ -47,6 +47,7 @@ void resetGameplaySpeed();
 // Surround only the main loop's borrowed-state pause, after freeze is decided.
 void beginFrozenDirector(bool frozen);
 void endFrozenDirector();
+void drawReplayHold();
 bool freezeRequested();
 bool ownsGameplayInput();
 // Call after restoring the real director state, before gameplay observers.

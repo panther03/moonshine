@@ -85,203 +85,83 @@ typedef struct _CISO_t {
 static uint16_t ciso_block_map[CISO_MAP_SIZE];
 static bool ISO_IsCISO = false;	// Set to 1 for CISO mode.
 
-/**
- * Read directly from the ISO file.
- * CISO mapping is done here.
- * @param Buffer Output buffer.
- * @param Length Data length.
- * @param Offset ISO file offset. (Must have ISOShift64 added!)
- */
-static inline void ISOReadDirectRaw(void *Buffer, u32 Length, u64 Offset64)
+static bool ISOSeekFile(u64 offset)
 {
-	if(ISOFileOpen == 0)
-		return;
+	if (wiiVCInternal)
+		return offset <= 0xFFFFFFFFu && WDVD_FST_LSeek((u32)offset) == offset;
+#ifdef USE_NAND
+	return IOS_Seek(fd, offset, 0) >= 0;
+#else
+	return f_lseek(&GameFile, offset) == FR_OK && f_tell(&GameFile) == offset;
+#endif
+}
 
-	UINT read;
+static bool ISOReadFile(void *buffer, u32 length)
+{
+	if (wiiVCInternal)
+	{
+		sync_before_read(buffer, length);
+		return WDVD_FST_Read(buffer, length) == (s32)length;
+	}
+#ifdef USE_NAND
+	return IOS_Read(fd, buffer, length) == (s32)length;
+#else
+	UINT read = 0;
+	return f_read(&GameFile, buffer, length, &read) == FR_OK && read == length;
+#endif
+}
+
+/* The physical cursor is reusable only after a complete read. */
+static bool ISOReadDirectRaw(void *buffer, u32 length, u64 offset)
+{
+	const u64 end = offset + length;
+	if (!ISOFileOpen)
+		return false;
 	if (!ISO_IsCISO)
 	{
-		// Standard ISO/GCM file.
-		if(LastOffset64 != Offset64)
-		{
-			if(wiiVCInternal)
-				WDVD_FST_LSeek( Offset64 );
-			else
-#ifdef USE_NAND
-				IOS_Seek(fd, Offset64, 0);
-#else
-				f_lseek( &GameFile, Offset64 );
-#endif
-		}
-		if(wiiVCInternal)
-		{
-			sync_before_read( Buffer, Length );
-			read = WDVD_FST_Read( Buffer, Length );
-		}
-		else
-#ifdef USE_NAND
-			IOS_Read(fd, Buffer, Length);
-#else
-			f_read( &GameFile, Buffer, Length, &read );
-#endif
+		if ((LastOffset64 != offset && !ISOSeekFile(offset)) || !ISOReadFile(buffer, length))
+			goto failed;
 	}
 	else
 	{
-		// CISO. Handle individual blocks.
-		// TODO: LastOffset64 optimization?
-		u8 *ptr8 = (u8*)Buffer;
-
-		// Check if we're not starting on a block boundary.
-		const u32 blockStartOffset = (u32)(Offset64 % CISO_BLOCK_SIZE);
-		if (blockStartOffset != 0)
+		u8 *out = (u8 *)buffer;
+		while (length)
 		{
-			// Not a block boundary.
-			// Read the end of the block.
-			u32 read_sz = CISO_BLOCK_SIZE - blockStartOffset;
-			if (Length < read_sz)
-				read_sz = Length;
-
-			// Get the physical block number first.
-			const u32 blockStart = Offset64 / CISO_BLOCK_SIZE;
-			if (blockStart >= CISO_MAP_SIZE)
-			{
-				// Out of range.
-				return;
-			}
-
-			const u16 physBlockStartIdx = ciso_block_map[blockStart];
-			if (physBlockStartIdx == 0xFFFF)
-			{
-				// Empty block.
-				memset(ptr8, 0, read_sz);
-			}
-			else
-			{
-				// Seek to the physical block address.
-				const u32 physBlockStartAddr = CISO_HEADER_SIZE + ((u32)physBlockStartIdx * CISO_BLOCK_SIZE);
-				if(wiiVCInternal)
-				{
-					WDVD_FST_LSeek( physBlockStartAddr + blockStartOffset );
-					sync_before_read( ptr8, read_sz );
-					read = WDVD_FST_Read( ptr8, read_sz );
-				}
-				else
-				{
-					f_lseek(&GameFile, physBlockStartAddr + blockStartOffset);
-					// Read read_sz bytes.
-					f_read(&GameFile, ptr8, read_sz, &read);
-				}
-				if (read != read_sz)
-				{
-					// Error reading the data.
-					return;
-				}
-			}
-
-			// Starting block read.
-			Length -= read_sz;
-			ptr8 += read_sz;
-			Offset64 += read_sz;
-		}
-
-		// Read entire blocks.
-		for (; Length >= CISO_BLOCK_SIZE;
-		    Length -= CISO_BLOCK_SIZE, ptr8 += CISO_BLOCK_SIZE,
-		    Offset64 += CISO_BLOCK_SIZE)
-		{
-			const u32 blockIdx = (u32)(Offset64 / CISO_BLOCK_SIZE);
-			if (blockIdx >= CISO_MAP_SIZE)
-			{
-				// Out of range.
-				return;
-			}
-
-			const u16 physBlockIdx = ciso_block_map[blockIdx];
-			if (physBlockIdx == 0xFFFF)
-			{
-				// Empty block.
-				memset(ptr8, 0, CISO_BLOCK_SIZE);
-			}
-			else
-			{
-				// Seek to the physical block address.
-				const u32 physBlockAddr = CISO_HEADER_SIZE + ((u32)physBlockIdx * CISO_BLOCK_SIZE);
-				if(wiiVCInternal)
-				{
-					WDVD_FST_LSeek( physBlockAddr );
-					sync_before_read( ptr8, CISO_BLOCK_SIZE );
-					read = WDVD_FST_Read( ptr8, CISO_BLOCK_SIZE );
-				}
-				else
-				{
-					f_lseek(&GameFile, physBlockAddr);
-					// Read one block worth of data.
-					f_read(&GameFile, ptr8, CISO_BLOCK_SIZE, &read);
-				}
-				if (read != CISO_BLOCK_SIZE)
-				{
-					// Error reading the data.
-					return;
-				}
-			}
-		}
-
-		// Check if we still have data left. (not a full block)
-		if (Length > 0) {
-			// Not a full block.
-
-			// Get the physical block number first.
-			const u32 blockEnd = (u32)(Offset64 / CISO_BLOCK_SIZE);
-			if (blockEnd >= CISO_MAP_SIZE)
-			{
-				// Out of range.
-				return;
-			}
-
-			const u16 physBlockEndIdx = ciso_block_map[blockEnd];
-			if (physBlockEndIdx == 0xFFFF)
-			{
-				// Empty block.
-				memset(ptr8, 0, Length);
-			}
-			else
-			{
-				// Seek to the physical block address.
-				const u32 physBlockEndAddr = CISO_HEADER_SIZE + ((u32)physBlockEndIdx * CISO_BLOCK_SIZE);
-				if(wiiVCInternal)
-				{
-					WDVD_FST_LSeek( physBlockEndAddr );
-					sync_before_read( ptr8, Length );
-					read = WDVD_FST_Read( ptr8, Length );
-				}
-				else
-				{
-					f_lseek(&GameFile, physBlockEndAddr);
-					// Read Length bytes.
-					f_read(&GameFile, ptr8, Length, &read);
-				}
-				if (read != Length)
-				{
-					// Error reading the data.
-					return;
-				}
-			}
-
-			Offset64 += Length;
+			const u64 block = offset / CISO_BLOCK_SIZE;
+			const u32 within = offset % CISO_BLOCK_SIZE;
+			u32 count = CISO_BLOCK_SIZE - within;
+			if (count > length)
+				count = length;
+			if (block >= CISO_MAP_SIZE)
+				goto failed;
+			const u16 physical = ciso_block_map[block];
+			if (physical == 0xFFFF)
+				memset(out, 0, count);
+			else if (!ISOSeekFile(CISO_HEADER_SIZE + (u32)physical * CISO_BLOCK_SIZE + within) ||
+			         !ISOReadFile(out, count))
+				goto failed;
+			out += count;
+			offset += count;
+			length -= count;
 		}
 	}
-
-	LastOffset64 = Offset64 + Length;
-	//refresh read timeout
+	LastOffset64 = end;
 	USBReadTimer = read32(HW_TIMER);
+	return true;
+
+failed:
+	// A partial read can leave the file cursor anywhere inside the request.
+	LastOffset64 = ~0ULL;
+	return false;
 }
 #if MOONSHINE_LOADING_DIAGNOSTICS
 static volatile u32 ReadTiming[3];
 void ISOReadTiming(u32 *out){unsigned i;for(i=0;i<3;++i)out[i]=ReadTiming[i];}
-static inline void ISOReadDirect(void *buffer,u32 bytes,u64 offset){
-    const u32 began=read32(HW_TIMER);u32 elapsed;
-    ISOReadDirectRaw(buffer,bytes,offset);
-    elapsed=read32(HW_TIMER)-began;
-    ++ReadTiming[0];ReadTiming[1]+=bytes;ReadTiming[2]+=elapsed;
+static inline bool ISOReadDirect(void *buffer,u32 bytes,u64 offset){
+    const u32 began=read32(HW_TIMER);
+    const bool ok=ISOReadDirectRaw(buffer,bytes,offset);
+    ++ReadTiming[0];ReadTiming[1]+=bytes;ReadTiming[2]+=read32(HW_TIMER)-began;
+    return ok;
 }
 #else
 #define ISOReadDirect ISOReadDirectRaw
@@ -342,7 +222,11 @@ bool ISOInit()
 
 	/* Check for CISO format. */
 	CISO_t *tmp_ciso = (CISO_t*)malloca(0x8000, 0x20);
-	ISOReadDirect(tmp_ciso, 0x8000, 0);
+	if (!tmp_ciso || !ISOReadDirect(tmp_ciso, 0x8000, 0))
+	{
+		free(tmp_ciso);
+		goto failed;
+	}
 	if (tmp_ciso->magic == CISO_MAGIC)
 	{
 		// Only CISOs with 2 MB block sizes are supported.
@@ -388,11 +272,13 @@ bool ISOInit()
 	free(tmp_ciso);
 
 	/* Set Low Mem */
-	ISOReadDirect(isoTmpBuf, 0x20, 0x0 + ISOShift64);
+	if (!ISOReadDirect(isoTmpBuf, 0x20, ISOShift64))
+		goto failed;
 	memcpy((void*)0x0, isoTmpBuf, 0x20);
 	sync_after_write((void*)0x0, 0x20); //used by game so sync it
 	/* Get BI2.bin region code */
-	ISOReadDirect(isoTmpBuf, sizeof(BI2region), 0x458 + ISOShift64);
+	if (!ISOReadDirect(isoTmpBuf, sizeof(BI2region), 0x458 + ISOShift64))
+		goto failed;
 	memcpy(&BI2region, isoTmpBuf, sizeof(BI2region));
 	/* Reset Cache */
 	CacheInited = 0;
@@ -400,12 +286,17 @@ bool ISOInit()
 	if ((read32(0) == 0x474E4845) && (read32(4) == 0x35640000))
 	{
 		u32 DatelName[2];
-		ISOReadDirect(isoTmpBuf, 2 * sizeof(u32), 0x19848 + ISOShift64);
+		if (!ISOReadDirect(isoTmpBuf, 2 * sizeof(u32), 0x19848 + ISOShift64))
+			goto failed;
 		memcpy(DatelName, isoTmpBuf, 2 * sizeof(u32));
 		if ((DatelName[0] == 0x20446174) && ((DatelName[1] >> 16) == 0x656C))
 			Datel = true;
 	}
 	return true;
+
+failed:
+	ISOClose();
+	return false;
 }
 
 void ISOClose()
@@ -537,39 +428,20 @@ void ISOSeek(u32 Offset)
 	if(ISOFileOpen == 0)
 		return;
 
-	const u64 Offset64 = (u64)Offset + ISOShift64;
-	if(LastOffset64 != Offset64)
+	const u64 offset = (u64)Offset + ISOShift64;
+	if (LastOffset64 == offset)
+		return;
+	LastOffset64 = ~0ULL;
+	u64 physical = offset;
+	if (ISO_IsCISO)
 	{
-		if (ISO_IsCISO)
-		{
-			const u32 blockIdx = (u32)(Offset64 / CISO_BLOCK_SIZE);
-			if (blockIdx >= CISO_MAP_SIZE)
-				return;
-
-			const u16 physBlockIdx = ciso_block_map[blockIdx];
-			if (physBlockIdx == 0xFFFF)
-				return;
-
-			const u32 blockOffset = (u32)(Offset64 % CISO_BLOCK_SIZE);
-			const u32 physAddr = CISO_HEADER_SIZE + ((u32)physBlockIdx * CISO_BLOCK_SIZE) + blockOffset;
-			if(wiiVCInternal)
-				WDVD_FST_LSeek( physAddr );
-			else
-				f_lseek( &GameFile, physAddr );
-		}
-		else
-		{
-			if(wiiVCInternal)
-				WDVD_FST_LSeek( Offset64 );
-			else
-#ifdef USE_NAND
-				IOS_Seek(fd, Offset64, 0);
-#else
-				f_lseek( &GameFile, Offset64 );
-#endif
-		}
-		LastOffset64 = Offset64;
+		const u64 block = offset / CISO_BLOCK_SIZE;
+		if (block >= CISO_MAP_SIZE || ciso_block_map[block] == 0xFFFF)
+			return;
+		physical = CISO_HEADER_SIZE + (u32)ciso_block_map[block] * CISO_BLOCK_SIZE + offset % CISO_BLOCK_SIZE;
 	}
+	if (ISOSeekFile(physical))
+		LastOffset64 = offset;
 }
 
 const u8 *ISORead(u32* Length, u32 Offset)
@@ -582,8 +454,10 @@ const u8 *ISORead(u32* Length, u32 Offset)
 		const u32 limit = GetDIBufferLimit();
 		if (*Length > limit)
 			*Length = limit;
-		ISOReadDirect(DI_READ_BUFFER, *Length, Offset64);
-		return DI_READ_BUFFER;
+		if (ISOReadDirect(DI_READ_BUFFER, *Length, Offset64))
+			return DI_READ_BUFFER;
+		*Length = 0;
+		return NULL;
 	}
 	if (*Length == 0)
 		return DI_READ_BUFFER;
@@ -636,15 +510,22 @@ const u8 *ISORead(u32* Length, u32 Offset)
 		if (ISOCacheOverlap(DC[i].Data, DC[i].Size, destination, cacheLength))
 			DC[i].Size = 0;
 
-	u32 pos = TempCacheCount;
-	TempCacheCount++;
-	if (CacheEntryCount < TempCacheCount) CacheEntryCount = TempCacheCount;
+	if (!ISOReadDirect(destination, cacheLength, Offset64 - cachePrefix))
+	{
+		// A speculative prefix/read-ahead may fail past EOF; retry only the requested bytes.
+		const u32 limit = GetDIBufferLimit();
+		if (*Length > limit)
+			*Length = limit;
+		if (ISOReadDirect(DI_READ_BUFFER, *Length, Offset64))
+			return DI_READ_BUFFER;
+		*Length = 0;
+		return NULL;
+	}
 
+	const u32 pos = TempCacheCount++;
+	if (CacheEntryCount < TempCacheCount) CacheEntryCount = TempCacheCount;
 	DC[pos].Data = destination;
 	DC[pos].Offset = cacheOffset;
 	DC[pos].Size = cacheLength;
-
-	ISOReadDirect(DC[pos].Data, cacheLength, Offset64 - cachePrefix);
-
-	return DC[pos].Data + cachePrefix;
+	return destination + cachePrefix;
 }

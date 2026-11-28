@@ -1,4 +1,5 @@
 #include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/ghost_trace.hxx"
 #include "susamune/ghost_simulation.hxx"
 #include "susamune/movement_timing_display.hxx"
@@ -67,6 +68,13 @@ bool grounded(u32 state) {
 }
 
 void perform(TMario *mario, u32 cue, JDrama::TGraphics *graphics) {
+    // The comparison runners submit their own models. Keep retail's camera,
+    // buffer setup and intro movement, but omit the local player's model entry.
+    constexpr u32 modelEntry = 0x200u;
+    if ((cue & modelEntry) && mario == gpMarioOriginal && GhostComparisonNative::displaying()) {
+        cue &= ~modelEntry;
+        if (!cue) return;
+    }
     GhostWorldRuntime::movement(mario, cue);
     GhostSimulation::observeMovement(mario, cue);
     GhostTrace::movement(mario, cue);

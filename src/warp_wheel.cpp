@@ -10,6 +10,7 @@
 // =====================================================================
 
 #include "susamune/warp_wheel.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/menu_theme.hxx"
 #include "susamune/menu_palette.hxx"
 
@@ -905,6 +906,7 @@ enum SelectorResult {
     SELECTOR_NONE,
     SELECTOR_REDIRECTED,
     SELECTOR_BLOCKED,
+    SELECTOR_WAITING,
 };
 
 SelectorResult applyTransitionSelector() {
@@ -939,7 +941,23 @@ SelectorResult applyTransitionSelector() {
         if (gMenu) gMenu->toast("Save PB ghost before chart warp");
         return SELECTOR_BLOCKED;
     }
+    const bool recordRedirect = sTailPending && GhostRecording::enabled();
     if (!restartCommand) cancelExplicitPractice();
+    if (recordRedirect) {
+        // Exit Area guessed Plaza before the held chart chose the real start.
+        GhostRecording::cancelArmed();
+        const unsigned scene = (unsigned(selected.area) << 8) | selected.episode;
+        if (GhostDeparture::begin(scene, true) == GhostRecording::DEPART_WAIT) {
+            sDest = selected;
+            sTailPending = true;
+            if (parentRestart && !sOverrideSource) {
+                sOverrideSource = true;
+                sSource = selected;
+            }
+            return SELECTOR_WAITING;
+        }
+        if (GhostDeparture::finish() && gMenu) gMenu->toast(GhostRecording::statusText());
+    }
     applyDest(selected);
     if (parentRestart) overrideSourceForDefaultSpawn(selected);
     return SELECTOR_REDIRECTED;
@@ -1076,6 +1094,12 @@ void restartFullAfterSave() {
     sSaveIdleFrames = 0;
 }
 
+void cancelUnstartedWatchWarp(u8 area, u8 episode, u8 parent) {
+    if (sArmed && !sTailPending && sOverrideSource &&
+        sDest.area == area && sDest.episode == episode && sDest.gameInt3 == parent)
+        cancelPending(false);
+}
+
 bool readyForOnlineRace() {
     return gpMarDirector && gpApplication.mDirector == gpMarDirector && gpMarDirector->_260 &&
         (gpMarDirector->mCurState == TMarDirector::STATE_NORMAL ||
@@ -1091,18 +1115,24 @@ bool readyForOnlineRace() {
         (!gpCardManager || gpCardManager->getLastStatus() != CARD_ERROR_BUSY);
 }
 
-bool readyForStorageMaintenance(u8 heldDirectorState) {
+bool readyForStorageMaintenance(u8 heldDirectorState, bool allowFileSelectFade) {
     // The overlay supplies the state saved before borrowing state 12.
     if (!gpMarDirector || (gpMarDirector->mCurState != heldDirectorState &&
         gpMarDirector->mCurState != TMarDirector::STATE_STAGE_EXIT_2)) return false;
-    return gpMarDirector && gpApplication.mDirector == gpMarDirector && gpMarDirector->_260 &&
+    // Warm the first capture while the loaded file-select screen fades in.
+    const auto *fader = gpApplication.mFader;
+    const bool fileSelectFade = allowFileSelectFade &&
+        gpMarDirector->mAreaID == TGameSequence::AREA_OPTION &&
+        gpMarDirector->mCurState == TMarDirector::STATE_NORMAL;
+    return gpApplication.mDirector == gpMarDirector && gpMarDirector->_260 &&
         (heldDirectorState == TMarDirector::STATE_NORMAL ||
          heldDirectorState == TMarDirector::STATE_SAVE_CARD ||
          (heldDirectorState == TMarDirector::STATE_PAUSE_MENU &&
           gpMarDirector->mPauseMenu &&
           (gpMarDirector->mPauseMenu->mState == TPauseMenu2::MENU_OPEN ||
            gpMarDirector->mPauseMenu->mState == TPauseMenu2::MENU_SAVING))) &&
-        gpApplication.mFader && gpApplication.mFader->mFadeStatus == TSMSFader::FADE_OFF &&
+        fader && (fader->mFadeStatus == TSMSFader::FADE_OFF ||
+                  (fileSelectFade && fader->mFadeStatus == TSMSFader::FADE_IN)) &&
         !sArmed && !sTailPending && !sPendingTitleExit && !sHoldNaturalDeparture &&
         sDeferredRestart == DEFERRED_RESTART_NONE &&
         sHeldSessionDeparture == HELD_SESSION_DEPARTURE_NONE &&
@@ -1220,7 +1250,6 @@ s32 onDirected(s32 appState) {
 
     if (sTailPending) {
         if(GhostDeparture::finish()&&gMenu)gMenu->toast(GhostRecording::statusText());
-        sTailPending = false;
         const bool applyExitSelector = sExitSelectorPending;
         sExitSelectorPending = false;
         // Resolve the held chart while the source route flags are still live.
@@ -1230,6 +1259,8 @@ s32 onDirected(s32 appState) {
                 !gSettings.getBool(SETTING_DISABLE_WARPS)
             ? applyTransitionSelector()
             : SELECTOR_NONE;
+        if (selector == SELECTOR_WAITING) return 0;
+        sTailPending = false;
         if (selector != SELECTOR_REDIRECTED) applyDest(sDest);
         if (sOverrideSource) {
             overrideSourceForDefaultSpawn(sSource);
@@ -1557,13 +1588,15 @@ void drawWheelTile(const s16 *points, int count, bool selected) {
     }
 }
 
-s8    sRoot = -1;  // -1 while the root wheel is up
+enum WheelPage { kSirenaRoot = 4, kHotelRoot = 7, kHotelFromSirena = kNumSlots };
+
+s8    sRoot = -1;  // kHotelFromSirena returns to Sirena on B.
 bool  sSubMode;
 
 // Index into kWheels for the wheel on screen; -1 means the episodes of
 // kRoot[sRoot].episodeArea, which are generated rather than stored.
 s8 currentWheel() {
-    const Root &root = kRoot[sRoot];
+    const Root &root = kRoot[sRoot == kHotelFromSirena ? kHotelRoot : sRoot];
     return (sSubMode && root.subWheel >= 0) ? root.subWheel : root.mainWheel;
 }
 
@@ -1600,6 +1633,8 @@ const char *slotLabel(int i, char *episodeLabel) {
     if (sRoot < 0) {
         return PackedText::at(kRootLabels, i);
     }
+    if (sRoot == kSirenaRoot && i == kCentreSlot)
+        return PackedText::at(kRootLabels, kHotelRoot);
     const Wheel *wheel = currentWheelData();
     if (wheel) {
         const Slot *slot = findSlot(wheel, i);
@@ -1941,6 +1976,7 @@ u8 guardExitArea(u8 nextState) {
     if (nextState != kPauseTitle && nextState != kPauseExitArea)
         return nextState;
 
+    GhostComparisonNative::stop();
     if (StageLoader::departureResultPending()) {
         sHeldSessionDeparture = nextState == kPauseExitArea
             ? HELD_SESSION_DEPARTURE_EXIT_AREA
@@ -2138,13 +2174,15 @@ void update(TMarioGamePad *pad) {
         if (sRoot < 0) {
             close();
         } else {
-            sRoot = -1;
+            sRoot = sRoot == kHotelFromSirena ? kSirenaRoot : -1;
         }
     } else if (pressed & JUTGamePad::X) {
-        sSubMode = !sSubMode;
+        if (sRoot != kHotelFromSirena) sSubMode = !sSubMode;
     } else if (pressed & JUTGamePad::A) {
         if (sRoot < 0) {
             sRoot = (s8)slot;
+        } else if (sRoot == kSirenaRoot && slot == kCentreSlot) {
+            sRoot = kHotelFromSirena;
         } else {
             LevelWarp::Dest dest;
             if (slotDest(slot, &dest)) {

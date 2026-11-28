@@ -16,8 +16,25 @@ __declspec(dllexport) int exportGuards(){for(unsigned i=0;i<32;++i)if(exportMemo
 __declspec(dllexport) void named(const char*name,const void*p,unsigned n){int i=lookup(name);if(i<0)i=testCount++;strcpy(testFiles[i].path,name);testFiles[i].bytes=p;testFiles[i].size=n;testFiles[i].live=1;testFiles[i].writable=0;}
 __declspec(dllexport) const void* namedBytes(const char*name,unsigned*n){int i=lookup(name);if(i<0){*n=0;return 0;}*n=testFiles[i].size;return testFiles[i].bytes;}
 __declspec(dllexport) void damage(const char*name,unsigned offset){int i=lookup(name);if(i>=0&&offset<testFiles[i].size)((unsigned char*)testFiles[i].bytes)[offset]^=1;}
+__declspec(dllexport) unsigned readCountForExport(){return readCalls;}
 __declspec(dllexport) unsigned exportPhase(){return EXPORT_WRITER->response.phase;}
+__declspec(dllexport) int traceUploadOpen(unsigned nonce,unsigned run,unsigned profile){
+ FIL f;unsigned checksum;int result=GhostTraceUploadOpen(&f,nonce,run,profile,&checksum);
+ if(result==FR_OK)f_close(&f);
+ return result;
+}
 __declspec(dllexport) unsigned exportStatus(){return EXPORT_WRITER->response.status;}
+__declspec(dllexport) int importRequest(unsigned op,unsigned generation,const char *leaf){
+ if(op==SUSAMUNE_GHOST_CMD_IMPORT_SCAN)SusamuneGhostInit();
+ struct SusamuneGhostStorageRequest *q=&testMailbox.request;
+ memset(q,0,32);q->requestMagic=SUSAMUNE_GHOST_STORAGE_MAGIC;q->protocolVersion=SUSAMUNE_GHOST_STORAGE_VERSION;
+ q->command=op;q->profile=SUSAMUNE_GHOST_IMPORTED_PROFILE;q->expectedGeneration=generation;q->requestSeq=GhostAckSeq+1;
+ if(leaf){q->payloadSize=SUSAMUNE_GHOST_IMPORT_LEAF_SIZE;memset(testPayload,0,q->payloadSize);strcpy((char*)testPayload,leaf);}
+ for(unsigned i=0;i<2000&&SusamuneGhostPending();++i)SusamuneGhostService();
+ return SusamuneGhostPending()?-2000:testMailbox.response.status;
+}
+__declspec(dllexport) unsigned importGeneration(void){return Page.count==1?Page.entries[0].info.generation:0;}
+__declspec(dllexport) unsigned importDuration(void){return Page.count==1?Page.entries[0].info.durationQf:0;}
 __declspec(dllexport) void rawExport(unsigned operation,unsigned nonce,unsigned run,const void*data,unsigned bytes,unsigned flags){
  struct TraceExportWriter*w=EXPORT_WRITER;struct MsTraceExportRequest*q=&testExportBox.request;struct MsTraceExportTransfer*b=&testExportBox.transfer;
  unsigned sequence=q->sequence+1;*q=(struct MsTraceExportRequest){MS_TRACE_EXPORT_MAGIC,MS_TRACE_EXPORT_VERSION,WRITER->response.nonce,sequence,operation,nonce,run,GAME_ID};
@@ -55,9 +72,12 @@ API void flatName(unsigned area,unsigned episode,unsigned parent,unsigned varian
  auto*p=job.exportName;MsTracePut(p,MS_TRACE_EXPORT_NAME_MAGIC);MsTracePut(p+4,area);MsTracePut(p+8,episode);
  MsTracePut(p+12,parent);MsTracePut(p+16,variant);MsTracePut(p+20,qf);MsTracePut(p+24,0);MsTracePut(p+28,MsTraceHash(2166136261u,p,28));
 }
+API void flatRetain(){job.workspaceBytes=sizeof(workspace);}
 API unsigned flatPump(unsigned budget){return GhostTraceFlat::poll(job,budget);}
-API unsigned flatGet(unsigned key){auto s=GhostTraceFlat::status(job);switch(key){case 0:return s.phase;case 1:return s.error;case 2:return s.detail;case 3:return s.bytes;case 4:return s.chunks;case 5:return s.runFlags;case 6:return s.pending;case 7:return s.published;case 8:return s.cleanupError;case 9:return job.copyAt;case 10:return job.cursor.fileOffset;case 11:return job.cursor.fileEnd;case 12:return output.operation;case 13:return output.sequence;case 14:return GhostArena::available(output.arena);case 15:return sizeof(job);case 16:return output.adler;}return 0;}
+API unsigned flatGet(unsigned key){auto s=GhostTraceFlat::status(job);switch(key){case 0:return s.phase;case 1:return s.error;case 2:return s.detail;case 3:return s.bytes;case 4:return s.chunks;case 5:return s.runFlags;case 6:return s.pending;case 7:return s.published;case 8:return s.cleanupError;case 9:return job.copyAt;case 10:return job.cursor.fileOffset;case 11:return job.cursor.fileEnd;case 12:return output.operation;case 13:return output.sequence;case 14:return GhostArena::available(output.arena);case 15:return sizeof(job);case 16:return output.adler;case 17:return transport.channels[1].operation;case 18:return job.totalBytes;case 19:return job.encoded.bytes;}return 0;}
 API int outputClose(){return GhostTraceExportIo::close(output);}
+API int discardUpload(unsigned nonce,unsigned run){return GhostTraceExportIo::discardUpload(output,nonce,run,0x474d534a);}
+API unsigned outputPoll(){return GhostTraceExportIo::poll(output);}
 API unsigned outputPin(){auto*e=GhostArena::find(output.arena,output.lease,GhostArena::WORKSPACE);return e?e->pending:0;}
 API void badExportAck(){auto*c=&output;auto*r=const_cast<MsTraceExportResponse*>(&c->hooks.mailbox->response);*r={MS_TRACE_EXPORT_MAGIC,MS_TRACE_EXPORT_VERSION,c->bootNonce,c->sequence,0,MS_TRACE_EXPORT_OPEN,c->bytes+c->pendingBytes+1,c->pendingAdler};}
 API int flatCancel(){return GhostTraceFlat::cancel(job);}
@@ -86,7 +106,11 @@ class FlatTests(unittest.TestCase):
   oldcompile=native.compile_run;oldwriter=storage.writer_source;native.compile_run=lambda command:None;storage.writer_source=lambda *args:writer_source(P)
   try:native.build_backend(d);native.build_driver(d)
   finally:native.compile_run=oldcompile;storage.writer_source=oldwriter
-  p=d/'backend.c';p.write_text(p.read_text()+ARM)
+  p=d/'backend.c'
+  catalog=(P/'launcher/kernel/SusamuneGhost.c').read_text().replace('#include "GhostCanonical.inc"',(P/'launcher/kernel/GhostCanonical.inc').read_text())
+  catalog=re.sub(r'^#include .*$', '', catalog, flags=re.M)
+  catalog=catalog.replace('#define RECORDING_PIN ((struct RecordingPinTransaction*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_LIBRARY_PIN_OFFSET))','static struct RecordingPinTransaction recordingPin;\n#define RECORDING_PIN (&recordingPin)')
+  p.write_text(p.read_text()+catalog+ARM)
   oldcompile(['C:/msys64/mingw64/bin/gcc.exe','-shared','-O2','-std=gnu99','-fno-builtin','-static','-DMOONSHINE_GHOST_TRACE=1','-I',str(P/'include'),'-I',str(ROOT/'include'),'-I',str(ROOT/'include/susamune'),str(p),str(ROOT/'launcher/kernel/GhostTraceCompression.c'),'-o',str(d/'backend.dll')])
   p=d/'driver.cpp';p.write_text(p.read_text()+PPC.replace('BOOT_PLACEHOLDER',str(BOOT)+'u'))
   sources=[P/'src/ghost_trace_stream.cpp',ROOT/'src/ghost_trace_reader.cpp',ROOT/'src/ghost_arena.cpp',ROOT/'src/ghost_trace_io.cpp',ROOT/'src/ghost_trace_decode.cpp',ROOT/'src/ghost_world_witness.cpp',P/'src/ghost_trace_branch_io.cpp',P/'src/ghost_trace_logical.cpp',P/'src/ghost_trace_export_io.cpp',P/'src/ghost_trace_flat.cpp']
@@ -95,6 +119,10 @@ class FlatTests(unittest.TestCase):
   for lib in (cls.arm,cls.ppc):cls.addClassCleanup(lambda lib=lib:C.windll.kernel32.FreeLibrary(C.c_void_p(lib._handle)))
   for name in ('nativePointer','mailboxBytes','exportPointer'):getattr(cls.arm,name).argtypes=[C.c_uint];getattr(cls.arm,name).restype=C.c_void_p
   cls.arm.received.argtypes=[C.c_uint];cls.arm.received.restype=C.c_void_p;cls.arm.named.argtypes=[C.c_char_p,C.c_void_p,C.c_uint];cls.arm.namedBytes.argtypes=[C.c_char_p,C.POINTER(C.c_uint)];cls.arm.namedBytes.restype=C.c_void_p;cls.arm.damage.argtypes=[C.c_char_p,C.c_uint];cls.arm.rawExport.argtypes=[C.c_uint,C.c_uint,C.c_uint,C.c_void_p,C.c_uint,C.c_uint]
+  cls.arm.importRequest.argtypes=[C.c_uint,C.c_uint,C.c_char_p]
+  cls.arm.importGeneration.restype=C.c_uint
+  cls.arm.request.argtypes=[C.c_uint,C.c_void_p,C.c_void_p]
+  cls.arm.readResponse.argtypes=[C.c_uint];cls.arm.readResponse.restype=C.POINTER(C.c_uint)
   cls.ppc.setup.argtypes=[C.c_void_p]*9;cls.ppc.flatSetup.argtypes=[C.c_void_p]*4;cls.ppc.flatStart.argtypes=[C.c_uint]*5;cls.ppc.pack.argtypes=[C.c_void_p,C.c_uint,C.c_void_p,C.c_uint];cls.ppc.adlerReplace.argtypes=[C.c_uint,C.c_void_p,C.c_void_p,C.c_uint];cls.ppc.adlerReplace.restype=C.c_uint
  def setUp(self):
   self.keep=[];self.arm.readReset();self.arm.nativeInit();self.arm.exportReset();self.assertTrue(self.ppc.setup(self.arm.mailboxBytes(0),self.arm.mailboxBytes(1),*(self.arm.nativePointer(i) for i in range(4)),self.arm.received(0x13408000),self.arm.nativePointer(5),self.arm.nativePointer(4)));self.assertTrue(self.ppc.flatSetup(*(self.arm.exportPointer(i) for i in range(4))))
@@ -124,6 +152,7 @@ class FlatTests(unittest.TestCase):
  def test_compressed_blocks_are_copied_exactly_and_file_is_self_contained(self):
   root,tail,rs,ts=self.graph();self.start(1);self.finish();self.assertEqual(self.ppc.flatGet(7),1)
   out=self.get(self.name(RUN,OUT,public=True));self.assertIsNotNone(out);self.assertEqual(struct.unpack_from('>I',out,36)[0]&0x23,0x23);self.assertEqual(struct.unpack_from('>I',out,40)[0],0x50525631)
+  self.assertEqual(self.ppc.flatGet(18),len(out))
   expected=bytearray();sequence=0
   for data,spans in ((root,rs[:1]),(tail,ts)):
    for start,end,*_ in spans:
@@ -176,6 +205,51 @@ class FlatTests(unittest.TestCase):
   checksum=struct.unpack_from('=I',C.string_at(self.arm.exportPointer(2),128),92)[0]
   name=f'/Moonshine data/ghosts/share/jp/p0/2026_09_06_RH4_43376[{checksum:08X}].msgt'
   data=self.get(name);self.assertIsNotNone(data);self.assertEqual(zlib.adler32(data),checksum)
+ def test_named_export_imports_and_opens_through_real_storage(self):
+  run=0x40000001
+  self.graph();self.assertTrue(self.ppc.flatStart(NONCE,2,OUT,run,3))
+  self.ppc.flatName(3,3,255,0xffffffff,5200);self.finish();self.assertEqual(self.ppc.flatGet(7),1)
+  checksum=struct.unpack_from('=I',C.string_at(self.arm.exportPointer(2),128),92)[0]
+  data=self.get(f'/Moonshine data/ghosts/share/jp/p0/2026_09_06_RH4_43376[{checksum:08X}].msgt')
+  self.assertIsNotNone(data);self.assertEqual(struct.unpack_from('>II',data,len(data)-12),(0x4d535431,5200))
+  self.add('/Moonshine data/ghosts/import/Renamed.MSGT',data)
+  self.assertEqual(self.arm.importRequest(6,0,None),0);self.assertEqual(self.arm.importDuration(),5200)
+  self.assertEqual(self.arm.importRequest(2,self.arm.importGeneration(),b'Renamed.MSGT'),0)
+  self.assertIsNone(self.get(self.name(run,OUT)))
+  response=self.arm.readResponse(0)
+  request=(C.c_uint*8)(0x4d535244,1,BOOT,response[3]+1,1,OUT,run,1)
+  buffer=(C.c_uint*8)(0,0,0,37,0,0,0,0)
+  self.arm.request(0,request,buffer);self.arm.readStep(20)
+  self.assertEqual(response[4],0);self.assertEqual(response[6],len(data))
+  request[3]+=1;request[4]=3
+  self.arm.request(0,request,buffer);self.arm.readStep(20);self.assertEqual(response[4],0)
+  self.arm.damage(b'/Moonshine data/ghosts/import/Renamed.MSGT',len(data)-8)
+  request[3]+=1;request[4]=1
+  self.arm.request(0,request,buffer);self.arm.readStep(20);self.assertEqual(response[4],4)
+ def test_upload_export_is_private_complete_and_bound_to_identity(self):
+  run=0x40000001
+  self.graph();self.assertTrue(self.ppc.flatStart(NONCE,2,OUT,run,6))
+  self.ppc.flatName(3,3,255,0xffffffff,5200);self.finish()
+  self.assertEqual(self.ppc.flatGet(7),1)
+  data=self.get('/Moonshine data/ghosts/.web-upload.part');self.assertIsNotNone(data)
+  self.assertEqual(struct.unpack_from('>II',data,len(data)-12),(0x4d535431,5200))
+  self.assertEqual(self.arm.traceUploadOpen(OUT,run,0),0)
+  self.assertNotEqual(self.arm.traceUploadOpen(OUT,run,1),0)
+  self.assertNotEqual(self.arm.traceUploadOpen(OUT,run+1,0),0)
+  self.assertNotEqual(self.arm.traceUploadOpen(NONCE,run,0),0)
+  self.assertIsNone(self.get(self.name(run,OUT)))
+  self.assertIsNone(self.get(self.name(run,OUT,public=True)))
+ def test_late_abort_removes_only_staged_private_upload(self):
+  run=0x40000001;path='/Moonshine data/ghosts/.web-upload.part'
+  self.graph();self.assertTrue(self.ppc.flatStart(NONCE,2,OUT,run,6))
+  self.ppc.flatName(3,3,255,0xffffffff,5200);self.finish()
+  self.assertEqual(self.ppc.flatGet(7),1);self.assertIsNotNone(self.get(path))
+  self.assertFalse(self.ppc.discardUpload(OUT,run+1))
+  self.assertTrue(self.ppc.discardUpload(OUT,run));self.assertEqual(self.ppc.outputPoll(),2)
+  self.arm.readStep(20);self.assertEqual(self.ppc.outputPoll(),5)
+  self.assertIsNone(self.get(path));self.assertIsNotNone(self.get(self.name(2)))
+  self.assertNotEqual(self.arm.traceUploadOpen(OUT,run,0),0)
+  self.assertEqual(self.ppc.flatGet(14),0x5000)
  def test_invalid_named_export_metadata_never_publishes(self):
   self.graph();self.start(3);self.ppc.flatName(0xff,0,255,0xffffffff,100);self.finish();self.assertEqual(self.ppc.flatGet(7),0)
  def test_export_summary_keeps_tas_evidence_from_the_recorded_stream(self):
@@ -226,6 +300,77 @@ class FlatTests(unittest.TestCase):
   root,rs=capture(1,[prefix,frame(20)]);tail,ts=capture(2,[boundary(1,prefix)+frame(2)])
   self.add(self.name(1),root);self.add(self.name(2),tail);self.add(f'/Moonshine data/ghosts/recordings/ref_{NONCE:08X}_00000002_464F524B_00000001_00000001.msgb',map_record(2,1,root,rs[0]))
   self.start();self.finish();out=self.get(self.name(RUN,OUT));self.assertIsNotNone(out);self.assertEqual(self.ppc.flatGet(7),1);self.assertGreater(len(out),0x70000)
+ def start_pipelined_copy(self):
+  raw=frame(1)+b''.join(files.record(1,1,bytes([i])*60000,99) for i in range(8))
+  source,_=capture(2,[raw]);self.add(self.name(2),source)
+  self.start()
+  for _ in range(1000):
+   self.tick()
+   if self.ppc.flatGet(12)==2 and self.ppc.flatGet(17)==2:break
+  self.assertEqual((self.ppc.flatGet(12),self.ppc.flatGet(17)),(2,2))
+  self.assertTrue(self.ppc.outputPin())
+  return raw,source
+ def test_copy_posts_next_read_before_append_ack(self):
+  raw,_=self.start_pipelined_copy()
+  self.finish()
+  out=self.get(self.name(RUN,OUT))
+  self.assertTrue(self.ppc.flatGet(7))
+  self.assertEqual(out[96:-32],raw)
+  self.assertEqual(self.ppc.flatGet(18),len(out))
+ def test_cancel_pipelined_copy_releases_both_leases_and_preserves_source(self):
+  raw,source=self.start_pipelined_copy()
+  self.ppc.flatCancel()
+  self.finish()
+  self.assertFalse(self.ppc.flatGet(7))
+  self.assertIsNone(self.get(self.name(RUN,OUT)))
+  self.assertIsNone(self.get(self.name(RUN,OUT,'part')))
+  self.assertEqual(self.get(self.name(2)),source)
+  self.assertTrue(self.ppc.flatSetup(*(self.arm.exportPointer(i) for i in range(4))))
+  self.assertTrue(self.ppc.flatStart(NONCE,2,OUT,RUN+1,0))
+  self.finish()
+  self.assertTrue(self.ppc.flatGet(7))
+  self.assertEqual(self.get(self.name(RUN+1,OUT))[96:-32],raw)
+ def test_validated_encoded_chunks_export_without_a_second_reader(self):
+  self.graph()
+  self.start()
+  self.ppc.flatRetain()
+  saw_cache=False
+  for _ in range(1000):
+   if not self.ppc.flatGet(6):break
+   self.tick()
+   saw_cache|=bool(self.ppc.flatGet(19))
+   self.assertEqual(self.ppc.flatGet(17),0)
+  self.assertTrue(saw_cache)
+  output=self.get(self.name(RUN,OUT))
+  self.assertTrue(self.ppc.flatGet(7))
+  self.assertEqual(len(output),self.ppc.flatGet(18))
+ def test_oversized_encoded_chunk_falls_back_to_a_verified_reread(self):
+  raw=frame(1)+b''.join(files.record(1,1,bytes([i])*60000,99) for i in range(8))
+  source,_=capture(2,[raw]);self.add(self.name(2),source)
+  self.start()
+  self.ppc.flatRetain()
+  saw_reader=False
+  for _ in range(1000):
+   if not self.ppc.flatGet(6):break
+   self.tick()
+   self.assertEqual(self.ppc.flatGet(19),0)
+   saw_reader|=self.ppc.flatGet(17)==2
+  self.assertTrue(saw_reader)
+  self.assertTrue(self.ppc.flatGet(7))
+  self.assertEqual(self.get(self.name(RUN,OUT))[96:-32],raw)
+ def test_cancel_cached_copy_releases_its_borrow_and_preserves_source(self):
+  raw=frame(1)+b''.join(files.record(1,1,bytes([i])*24000,99) for i in range(4))
+  source,_=capture(2,[raw]);self.add(self.name(2),source)
+  self.start()
+  self.ppc.flatRetain()
+  for _ in range(1000):
+   self.tick()
+   if self.ppc.flatGet(19) and self.ppc.outputPin():break
+  self.assertTrue(self.ppc.flatGet(19) and self.ppc.outputPin())
+  self.ppc.flatCancel();self.finish()
+  self.assertFalse(self.ppc.flatGet(7))
+  self.assertIsNone(self.get(self.name(RUN,OUT,'part')))
+  self.assertEqual(self.get(self.name(2)),source)
  def test_header_replacement_adler_matches_complete_rehash(self):
   for n in (96,1000,65536,131123):
    old=bytes((i*17)&255 for i in range(64));new=bytes((i*9+3)&255 for i in range(64));tail=bytes((i*11)&255 for i in range(n-64))

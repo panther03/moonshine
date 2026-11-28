@@ -15,7 +15,7 @@ PRE=r'''
 #include "susamune/ghost_trace_observation.h"
 static MsTracePrepareMailbox localPrepare;
 static bool admitted=true,memoryReady=true,normalReady=true,worldBusy=false,online=false,paused=false,camera=false,tas=false,setup=true;
-static unsigned speed,ticks=100,stores;static bool fastForward;
+static unsigned speed,ticks=100,stores;static bool fastForward,fileSelectIncoming;
 static bool actionsFastForwardActive(){return fastForward;}
 struct TMarDirector {enum {STATE_NORMAL=4,STATE_PAUSE_MENU=5,STATE_STAGE_EXIT_2=12};unsigned _260=1,mCurState=4;};
 static TMarDirector director;static unsigned gSetupThread;
@@ -23,8 +23,11 @@ namespace GhostMemory {bool admitted(){return ::admitted;}bool ready(){return me
 namespace RetailInput {const TMarDirector*stageDirector(){return &director;}}
 namespace GhostWorldRuntime {bool busy(){return worldBusy;}}
 namespace GhostTraceFlat {bool active(){return false;}}
-namespace LevelWarp {bool readyForOnlineRace(){return normalReady&&(director.mCurState==4||director.mCurState==5||director.mCurState==11);}
-bool readyForStorageMaintenance(unsigned char held){return normalReady&&(director.mCurState==held||director.mCurState==12)&&(held==4||held==5||held==11);}}
+namespace LevelWarp {
+bool readyForStorageMaintenance(unsigned char held,bool allowFileSelectFade=false){
+ return (normalReady||(allowFileSelectFade&&fileSelectIncoming&&director.mCurState==4))&&
+        (director.mCurState==held||director.mCurState==12)&&(held==4||held==5||held==11);
+}}
 namespace PracticeSession {bool paused(){return ::paused;}bool freeCamera(){return camera;}bool recording(){return tas;}bool replaying(){return false;}}
 namespace LiveRace {struct Status{bool active;};Status status(){return {online};}}
 namespace GhostTraceHooks {unsigned capabilities(){return 0xb00;}}
@@ -43,7 +46,7 @@ static State s;static bool bootReady=true;bool forkBlocksCapture(){return false;
 POST=r'''
 }
 #define API extern "C" __declspec(dllexport)
-API void reset(){GhostTrace::mandatory=false;localPrepare={};GhostTrace::s={};GhostTrace::s.response.nonce=1234;GhostTrace::s.ordinary=true;admitted=memoryReady=normalReady=setup=true;worldBusy=online=paused=camera=tas=false;speed=stores=0;fastForward=false;director._260=1;director.mCurState=4;}
+API void reset(){GhostTrace::mandatory=false;localPrepare={};GhostTrace::s={};GhostTrace::s.response.nonce=1234;GhostTrace::s.ordinary=true;admitted=memoryReady=normalReady=setup=true;worldBusy=online=paused=camera=tas=false;speed=stores=0;fastForward=fileSelectIncoming=false;director._260=1;director.mCurState=4;}
 API void stalePair(){localPrepare.request={MS_TRACE_PREPARE_MAGIC,MS_TRACE_PREPARE_VERSION,1234,101,MS_PREP_FILE,0x80000001,0xffffff,0};localPrepare.response={MS_TRACE_PREPARE_MAGIC,MS_TRACE_PREPARE_VERSION,1234,101,MS_PREP_READY,0,0x80000001,101};ticks=100;}
 API void changeNonce(){GhostTrace::s.response.nonce=5678;}
 API unsigned discard(){return GhostTrace::discardOperation();}
@@ -55,11 +58,13 @@ API void ack(unsigned phase,unsigned status,unsigned run){localPrepare.response=
 API unsigned request(unsigned field){return reinterpret_cast<unsigned*>(&localPrepare.request)[field];}
 API unsigned permit(unsigned field){return reinterpret_cast<unsigned*>(&localPrepare.permit)[field];}
 API void publish(int allow){GhostTrace::preparePermit(allow!=0);}
+API void publishActive(unsigned held){GhostTrace::preparePermit(true,held,0,false);}
 API void publishMetadata(unsigned held,unsigned reasons,unsigned frozen){GhostTrace::preparePermit(false,held,reasons,frozen!=0);}
 API void metadataOwner(){GhostTrace::mandatory=true;localPrepare.response.phase=MS_PREP_LINKING;}
 API void revoke(){GhostTrace::revokePreparation();}
 API void unsafe(unsigned reason){switch(reason){case 0:normalReady=false;break;case 1:worldBusy=true;break;case 2:online=true;break;case 3:paused=true;break;case 4:camera=true;break;case 5:tas=true;break;case 6:setup=false;break;case 7:speed=50;break;case 8:GhostTrace::s.used[0]=0x40001;break;case 9:fastForward=true;break;case 10:director.mCurState=9;break;case 11:director._260=0;break;}}
 API void state(unsigned value){director.mCurState=value;}
+API void fileSelectFade(){normalReady=false;fileSelectIncoming=true;}
 API void dropAram(){memoryReady=false;}
 API unsigned stored(){return stores;}
 API void ackOwner(unsigned phase,unsigned status,unsigned run,unsigned owner){localPrepare.response={MS_TRACE_PREPARE_MAGIC,localPrepare.request.version,1234,localPrepare.request.sequence,phase,status,run,owner};}
@@ -86,6 +91,18 @@ class PrepareClientTests(unittest.TestCase):
  def hello(self):
   self.lib.advertise();self.assertEqual(self.lib.next(0),0);self.assertEqual(self.lib.request(4),1)
   self.lib.ack(0,0,0);self.assertEqual(self.lib.next(0),1)
+ def test_failed_preparation_releases_old_handle_then_requests_fresh_identity(self):
+  self.hello();old,new=0x80000001,0x80000002
+  self.assertEqual(self.lib.next(old),1)
+  self.lib.ack(7,2,old)
+  self.assertEqual(self.lib.next(old),3)
+  self.assertEqual(self.lib.next(new),1)
+  self.assertEqual((self.lib.request(4),self.lib.request(5)),(3,old))
+  self.lib.ack(8,0,old)
+  self.assertEqual(self.lib.next(new),1)
+  self.assertEqual((self.lib.request(4),self.lib.request(5)),(2,new))
+  self.lib.ack(6,0,new)
+  self.assertEqual(self.lib.next(new),2)
  def test_required_metadata_progresses_under_menu_and_frame_advance_holds(self):
   for reason in (4,64):
    self.setUp();self.hello();self.lib.metadataOwner();self.lib.state(12)
@@ -128,7 +145,7 @@ class PrepareClientTests(unittest.TestCase):
   self.assertEqual(self.lib.next(run),2)
   self.lib.publish(1);self.assertEqual(self.lib.permit(4),1)
  def test_unknown_status_flag_and_version1_retire_flag_fail_closed(self):
-  for version,flag in ((1,0x100),(2,0x200)):
+  for version,flag in ((1,0x100),(2,0x200),(3,0x400)):
    self.setUp();self.lib.advertiseVersion(version);self.lib.next(0);self.lib.ack(0,0,0);self.lib.next(0)
    self.lib.statusFlag(flag);self.assertEqual(self.lib.next(0x80000001),0)
    self.assertEqual(self.lib.discard(),3)
@@ -174,12 +191,52 @@ class PrepareClientTests(unittest.TestCase):
   for reason in range(12):
    self.setUp();self.hello();self.lib.next(0x80000001);self.lib.ack(1,0,0x80000001);self.lib.publish(1);self.assertEqual(self.lib.permit(4),1)
    self.lib.unsafe(reason);self.lib.publish(1);self.assertEqual(self.lib.permit(4),0,reason)
+ def test_required_publication_advances_during_live_slowdown(self):
+  self.hello();self.lib.next(0x80000001);self.lib.ack(6,0,0x80000001);self.lib.metadataOwner()
+  self.lib.unsafe(7);self.lib.publishActive(4)
+  self.assertEqual(self.lib.permit(4),2)
+  self.lib.unsafe(9);self.lib.publishActive(4)
+  self.assertEqual(self.lib.permit(4),0)
+ def test_prepare_spare_during_stable_practice_only(self):
+  for reason in (3,7):
+   self.setUp();self.hello();self.lib.next(0x80000001);self.lib.ack(1,0,0x80000001)
+   self.lib.unsafe(reason);self.lib.publishActive(4);self.assertEqual(self.lib.permit(4),4)
+   self.lib.state(12);self.lib.publishMetadata(4,64,1);self.assertEqual(self.lib.permit(4),4)
+   self.lib.publishMetadata(4,8,1);self.assertEqual(self.lib.permit(4),0)
+   self.lib.revoke();self.assertEqual(self.lib.permit(4),0)
+   self.lib.unsafe(2);self.lib.publishMetadata(4,64,1);self.assertEqual(self.lib.permit(4),0)
  def test_safe_save_and_retail_pause_windows_are_eligible_but_intros_and_exits_are_not(self):
   self.hello();self.lib.next(0x80000001);self.lib.ack(1,0,0x80000001)
   for state in (4,5,11):
    self.lib.state(state);self.lib.publish(1);self.assertEqual(self.lib.permit(4),1,state)
   for state in (0,1,2,3,9,12):
    self.lib.state(state);self.lib.publish(1);self.assertEqual(self.lib.permit(4),0,state)
+ def test_delayed_wii_writer_can_prepare_during_file_select_fade(self):
+  from test_ghost_trace_prepare import WarmWriterTests
+  writer=WarmWriterTests()
+  self.addCleanup(writer.doClassCleanups)
+  writer.setUpClass()
+  writer.setUp()
+  self.hello();run=0x80000001;self.lib.next(run);self.lib.ack(1,0,run)
+  writer.request(run=run)
+
+  def advance_writer():
+   self.lib.publish(1)
+   writer.lib.warmPermit(self.lib.permit(4),0)
+   writer.lib.warmBackground(1)
+
+  self.lib.unsafe(0)
+  for _ in range(12):advance_writer()
+  self.assertIsNone(writer.file(run))
+  self.lib.fileSelectFade()
+  self.lib.state(0)
+  for _ in range(12):advance_writer()
+  self.assertIsNone(writer.file(run))
+  self.lib.state(4)
+  for _ in range(12):advance_writer()
+  self.assertEqual(writer.response()[4:7],[6,0,run])
+  self.assertEqual(len(writer.file(run)),64)
+
  def test_cleanup_states_publish_only_safe_offline_grants(self):
   for phase in (7,8):
    self.setUp();self.hello();self.lib.next(0x80000001);self.lib.ack(phase,0,0x80000001)

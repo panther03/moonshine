@@ -138,7 +138,8 @@ static const char roomFirst[] = "Create or join a room first";
 static const char hintHost[] = "Send your code, enter theirs";
 static const char hintJoin[] = "Enter the host's code, send yours";
 static const char hintSymmetric[] = "Symmetric NAT - direct play fails";
-static const char hintBlocked[] = "Check both codes; a firewall may block play";
+static const char hintBlocked[] = "Match builds and codes. Check firewall.";
+static const char incompatibleGuest[] = "Guest build mismatch. Match builds.";
 static const char empty[] = "";
 static const char scoreFormat[] = "Online  %u - %u   Best of %u";
 static const char setScoreFormat[] = "Set %u - %u  |  IL %u - %u";
@@ -154,7 +155,7 @@ static const char setLost[] = "Set lost - host sets up next";
 #pragma clang section rodata="" data="" bss=""
 namespace Text2 {
 static const char reconnecting[] = "Reconnecting...";
-static const char stillTrying[] = "Still trying - check codes";
+static const char stillTrying[] = "Still trying - match builds and codes";
 static const char opponentFormat[] = "Opponent: %lu:%02lu.%02lu";
 }
 // Prototype 19 state; the fixed Runtime layout above stays unchanged.
@@ -406,10 +407,17 @@ bool canReplaceSetup() {
     return s.phase == MATCH_DONE || s.phase == ROAMING ||
         (!x.matchStarted && (s.phase == WAIT_READY || s.phase == DRAFTING));
 }
+bool replacingUnstartedSetup() {
+    return !x.matchStarted && (s.phase == WAIT_READY || s.phase == DRAFTING ||
+        (!s.connected && s.phase == ROAMING));
+}
 bool canConfigureRace() {
     if (!s.active || !s.hosting) return false;
-    // The first handshake publishes current options; no match exists to replace yet.
-    if (!sGroup.active && !s.round && s.phase == NO_MATCH) return true;
+    if (!sGroup.active && !s.connected) {
+        // Publish edits from the empty room when the guest connects again.
+        if (!s.round && s.phase == NO_MATCH) return true;
+        return s.round != ~0u && replacingUnstartedSetup();
+    }
     if (x.networkRetry) return false;
     if (sGroup.active) return LiveGroupRules::canConfigure(sGroup.rules);
     return s.connected && canReplaceSetup() && !s.startNeeded &&
@@ -567,8 +575,10 @@ void serviceGroup(u32 now) {
 }
 __attribute__((noinline)) void receivedControlBody(const MSRHeader &header, const void *data, unsigned bytes) {
     const u8 *body = static_cast<const u8 *>(data);
-#if MOONSHINE_MEMORY_TELEMETRY
+#if MOONSHINE_MEMORY_TELEMETRY && MOONSHINE_GHOST_TRACE_CONTROL
     if (header.kind == MSR_READY && GhostTrace::receive(s.session, data, bytes)) return;
+#endif
+#if MOONSHINE_MEMORY_TELEMETRY
     if (header.kind == MSR_READY && MemoryCapture::receive(s.session, data, bytes)) return;
 #endif
     if (!s.hosting && header.kind == MSR_READY && bytes == 28 && body[0] == LiveGroup::Welcome) {
@@ -616,8 +626,9 @@ __attribute__((noinline)) void receivedControlBody(const MSRHeader &header, cons
     if (!decodeConfig(body, bytes, proposed)) return;
     if (header.kind == MSR_READY && (body[0] == OFFER || body[0] == NEW_MATCH) && !s.hosting) {
         const bool newMatch = body[0] == NEW_MATCH;
+        // A new link can leave unacknowledged setup generations behind.
         if (!header.round || (newMatch ?
-            !(canReplaceSetup() && header.round == s.round + 1u) :
+            !((s.phase == WAIT_OFFER || canReplaceSetup()) && header.round > s.round) :
             !((s.phase == WAIT_OFFER && header.round == 1) ||
               (s.phase == ROUND_DONE && header.round == s.round + 1u)))) return;
         if (!newMatch && s.phase != WAIT_OFFER && !sameConfig(proposed)) return;
@@ -734,7 +745,8 @@ void serviceRace() {
         u8 body[16]; const unsigned bytes = configPayload(body, NEW_MATCH);
         // Keep the round generation monotonic across matches to reject stale results.
         if (Session::sendReliable(s.session, MSR_READY, body, bytes, s.round + 1u)) {
-            ++s.round; x.lastOffer = NEW_MATCH; s.localWins = s.peerWins = 0; s.newMatchNeeded = false;
+            ++s.round; x.lastOffer = NEW_MATCH; s.localWins = s.peerWins = 0;
+            s.newMatchNeeded = s.offerNeeded = false;
             x.matchStarted = x.draftResend = s.hostEnded = false;
             s.draft = {}; s.choiceNeeded = s.choiceSent = false;
             resetRound();
@@ -856,6 +868,8 @@ void acceptConnection() {
         x.reconnecting = false;
         return;
     }
+    unsigned length = 0; while (length < 16 && connection.remoteName[length]) ++length;
+    LiveGhost::setName(connection.remoteName, length);
     if (x.reconnecting) {
         // Same room, same round: resend what may have been lost with the old link.
         x.reconnecting = false;
@@ -877,13 +891,23 @@ void acceptConnection() {
     else s.phase = WAIT_OFFER;
     s.offerNeeded = s.hosting;
     s.message = s.hosting ? (sOptions.freeRoam ? Text::freeRoam : sOptions.draft ? Text::draftBegin : Text::ready) : Text::waitingIl;
-    unsigned length = 0; while (length < 16 && connection.remoteName[length]) ++length;
-    LiveGhost::setName(connection.remoteName, length);
 }
 bool startSession(u32 now) {
     if (sGroup.active && !s.hosting) {
         LiveGhost::resetAll();
         memset(sGroupSceneKnown, 0, sizeof(sGroupSceneKnown));
+    } else if (!sGroup.active && x.reconnecting) {
+        // The new link may restart the peer's pose sequence and sender clock.
+        LiveGhost::reset();
+        s.peerSceneKnown = false;
+        if (s.hosting && sInvites.count == 1) {
+            auto &peer = sInvites.slots[0].punch.peers[0];
+            if (peer.state == LiveP2P::OPEN) {
+                // A formerly open invitation must permit a same-IP NAT port change again.
+                peer.state = LiveP2P::PUNCHING;
+                peer.sent = false;
+            }
+        }
     }
     Session::Config config = {};
     memcpy(config.name, sOptions.name, 16);
@@ -1008,7 +1032,7 @@ const Options &options() { return sOptions; }
 bool configure(const Options &options) {
     if (!validOptions(options)) return false;
     const bool applyNow = s.active && (sGroup.active ? sGroup.rules.round == 0 :
-        !x.matchStarted && (s.phase == WAIT_READY || s.phase == DRAFTING));
+        replacingUnstartedSetup());
     if (s.active) {
         if (!canConfigureRace()) return false;
         if (options.players != sOptions.players) return false;
@@ -1284,8 +1308,9 @@ void update() {
         (!s.stunStarted && now - s.openedMs > 30000u)) {
         // A transport restart must not destroy the room, invitations or scores.
         LiveStun::cancel(); LiveTransport::stop();
+        x.reconnecting = x.reconnecting || s.connected || x.matchStarted;
         s.connected = s.stunStarted = s.localReady = s.peerReady = s.startPrepared = s.groupReadySent = false;
-        x.stunKeepalive = false; x.networkRetry = x.reconnecting = true; x.retryMs = now;
+        x.stunKeepalive = false; x.networkRetry = true; x.retryMs = now;
         d.net = NET_FAILED; d.trouble = true; s.message = Text2::reconnecting; return;
     }
     if (!s.stunStarted) {
@@ -1306,6 +1331,8 @@ void update() {
              (sGroup.active && sGroup.host ? LiveGroup::receive(sGroup, packet.endpoint, packet.data, packet.bytes, now) :
                 (s.started && Session::receivePacket(s.session, packet.endpoint, packet.data, packet.bytes, now)))))
             ++s.diagnostics.accepted;
+        else if (s.hosting && !s.connected && !x.reconnecting)
+            LiveInvites::noteIncompatibleHello(sInvites, packet.endpoint, packet.data, packet.bytes);
     }
     if (!s.addressed) {
         const LiveStun::Result &stun = LiveStun::result();
@@ -1444,7 +1471,9 @@ Status status() {
             LiveP2P::encode(local, code)) LiveP2P::format(code, out.localCode);
         if (s.friendKnown && LiveP2P::encode(s.friendCode, code)) LiveP2P::format(code, out.friendCode);
         const bool symmetric = LiveStun::result().verdict == LiveStun::DIFFERENT_MAPPING;
-        out.hint = s.unreachable ? (symmetric ? Text::hintSymmetric : Text::hintBlocked) :
+        const bool mismatch = sInvites.incompatibleMask && !out.connected &&
+            !x.reconnecting && !x.networkRetry && connection.state != Session::ACCEPTING;
+        out.hint = mismatch ? Text::incompatibleGuest : s.unreachable ? (symmetric ? Text::hintSymmetric : Text::hintBlocked) :
             symmetric ? Text::hintSymmetric : s.hosting ? Text::hintHost : Text::hintJoin;
     }
     out.race = s.message ? s.message : Text::empty;

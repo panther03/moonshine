@@ -21,6 +21,7 @@ class Tests(unittest.TestCase):
 #include <cstring>
 #include "Dolphin/types.h"
 #include "susamune/dolphin_http.hxx"
+#include "susamune/dolphin_trace.hxx"
 #include "susamune/dolphin_storage_api.hxx"
 #include "susamune/dolphin_entropy.hxx"
 #include "susamune/dolphin_dns.hxx"
@@ -36,6 +37,8 @@ static u32 milliseconds;
 static u64 OSGetTime(){return u64(milliseconds)*40500ull;}
 static unsigned char tlsWork[DOLPHIN_HTTPS_WORK_CAPACITY];
 static DolphinHttpsInfo tlsInfo;
+static unsigned bodySent;
+extern "C" unsigned MoonshineHttpsBodySent(const void *){return bodySent;}
 static LiveTransport::Status net;
 static LiveRace::Status room;
 static DolphinNetwork::DnsResult dns;
@@ -54,6 +57,7 @@ static const DolphinHttpsApi api={DOLPHIN_HTTPS_MAGIC,2,sizeof(DolphinHttpsApi),
 namespace DolphinHttps{const DolphinHttpsApi *api(){return missingApi?nullptr:&::api;}}
 namespace DolphinEntropy{
  bool begin(){++seedCalls;return true;}
+ bool cancel(){return !entropyPending;}
  void update(){}
  int take(void *out){if(entropyPending)return 1;memset(out,1,32);return seedResult;}
 }
@@ -88,6 +92,14 @@ static const DolphinStorageHost *host=[](){callbacks.milliseconds=nowMs;callback
 extern "C" {
 __declspec(dllexport) void reset(){DolphinHttp::initialized=false;DolphinHttp::s={};tlsInfo={};net={};net.state=TW_LIVE_IDLE;room={};dns={};tcp=DolphinTcp::CLOSED;milliseconds=0;seedResult=0;stepResult=1;initCalls=beginCalls=stopCalls=resolveCalls=seedCalls=starts=entropyPending=sendBytes=recvBytes=0;missingApi=false;}
 __declspec(dllexport) int begin(){static unsigned char out[256];return DolphinHttp::begin("/test",nullptr,out,sizeof(out));}
+__declspec(dllexport) int put(){static unsigned char out[256],body[100];DolphinHttpsRequest req={"PUT","",body,sizeof(body)};return DolphinHttp::begin("/test",&req,out,sizeof(out));}
+__declspec(dllexport) void setBodySent(unsigned bytes){bodySent=bytes;}
+__declspec(dllexport) int large(unsigned cap,unsigned displacement,bool post){
+ DolphinHttpsRequest req{};
+ req.method="POST";req.headers="";
+ auto *end=reinterpret_cast<unsigned char *>(DolphinTrace::kImageBase+DolphinTrace::kImageCapacity);
+ return DolphinHttp::begin("/test",post?&req:nullptr,end-cap+displacement,cap);
+}
 __declspec(dllexport) void step(){DolphinHttp::update();}
 __declspec(dllexport) int take(DolphinHttpsInfo *p){return DolphinHttp::take(p);}
 __declspec(dllexport) void cancel(){DolphinHttp::cancel();}
@@ -106,15 +118,46 @@ __declspec(dllexport) int count(int key){switch(key){case 0:return seedCalls;cas
   self.lib.set(4,2);self.lib.step();self.lib.set(5,2);self.lib.step()
  def finish(self):
   self.lib.set(6,0);self.lib.step();i=Info();self.assertEqual(self.lib.take(C.byref(i)),0);self.assertEqual(i.status,200)
+ def test_pending_put_reports_body_progress_without_overwriting_reply_size(self):
+  self.assertTrue(self.lib.put());self.lib.step();self.lib.step()
+  self.lib.set(4,2);self.lib.step();self.lib.set(5,2);self.lib.step()
+  i=Info()
+  for sent in (0,10,77,100):
+   self.lib.setBodySent(sent)
+   self.assertEqual(self.lib.take(C.byref(i)),1)
+   self.assertEqual(i.used,sent)
+  self.lib.set(6,0);self.lib.step()
+  self.assertEqual(self.lib.take(C.byref(i)),0)
+  self.assertEqual(i.used,12)
  def test_reuse_and_reopen(self):
   self.connect();self.finish();self.assertEqual(self.lib.count(0),1)
   self.assertTrue(self.lib.begin());self.finish();self.assertEqual(self.lib.count(0),1)
   self.assertTrue(self.lib.close());self.connect();self.finish();self.assertEqual(self.lib.count(0),2)
+ def test_large_get_requires_exact_trace_tail_and_limit(self):
+  cap=0x7a0000
+  self.assertFalse(self.lib.large(cap+1,0,False))
+  self.assertFalse(self.lib.large(cap,1,False))
+  self.assertFalse(self.lib.large(cap,0,True))
+  self.assertTrue(self.lib.large(cap,0,False))
  def test_cancel_waits_for_seed_write_completion(self):
   self.lib.set(1,1);self.assertTrue(self.lib.begin());self.lib.step();self.lib.cancel();self.lib.step()
   i=Info();self.assertEqual(self.lib.take(C.byref(i)),1);self.assertFalse(self.lib.begin())
   self.lib.set(1,0);self.lib.step();self.assertEqual(self.lib.take(C.byref(i)),-26)
   self.assertEqual(self.lib.count(1),0);self.assertTrue(self.lib.close())
+ def test_seed_timeout_waits_for_active_job_but_leaves_transport_unopened(self):
+  self.lib.set(1,1);self.assertTrue(self.lib.begin());self.lib.step()
+  self.lib.set(0,46000);self.lib.step();info=Info()
+  self.assertEqual(self.lib.take(C.byref(info)),1)
+  self.lib.set(1,0);self.lib.step()
+  self.assertEqual(self.lib.take(C.byref(info)),-27)
+  self.assertEqual(self.lib.count(1),0);self.assertEqual(self.lib.count(2),0)
+ def test_cancel_seed_before_an_active_card_job_finishes_immediately(self):
+  self.assertTrue(self.lib.begin());self.lib.cancel();self.lib.step()
+  info=Info();self.assertEqual(self.lib.take(C.byref(info)),-26)
+  self.assertTrue(self.lib.close());self.assertEqual(self.lib.count(1),0)
+ def test_core_does_not_request_native_card_jobs_without_backend(self):
+  for path in ("src/dolphin_http.cpp","src/dolphin_ghost_account.cpp"):
+   self.assertIn("DolphinFiles::available() && p && p->begin", (ROOT/path).read_text())
  def test_missing_or_corrupt_seed_never_opens_network(self):
   self.lib.set(2,-23);self.assertTrue(self.lib.begin());self.lib.step();i=Info()
   self.assertEqual(self.lib.take(C.byref(i)),-23);self.assertEqual(self.lib.count(1),0);self.assertEqual(self.lib.count(2),0)

@@ -106,6 +106,8 @@ void capture(MoonshineLayoutPayload *out) {
     MarioColors::stageInto(&out->mario);
     FluddColors::stageInto(&out->fludd);
     gCreationExtras.stagePracticeDisplaysInto(&out->practiceDisplays);
+    out->extraHud = *MOONSHINE_HUD_STYLES_LIVE;
+    out->swimDisplay = gSettings.overlayEnabled(SETTING_SWIM_DISPLAY);
 }
 
 bool apply(const MoonshineLayoutPayload &layout) {
@@ -139,6 +141,11 @@ bool apply(const MoonshineLayoutPayload &layout) {
     MarioColors::adopt(&layout.mario);
     FluddColors::adopt(&layout.fludd);
     gCreationExtras.adoptPracticeDisplays(&layout.practiceDisplays);
+    if (MoonshineHudStylesValid(&layout.extraHud)) {
+        *MOONSHINE_HUD_STYLES_LIVE = layout.extraHud;
+        if (layout.swimDisplay <= 1 && gSettings.overlayEnabled(SETTING_SWIM_DISPLAY) != bool(layout.swimDisplay))
+            gSettings.cycle(SETTING_SWIM_DISPLAY, 1);
+    }
     gSettings.markDirty();
     if (gMenu) gMenu->scheduleSettingsSave();
     return true;

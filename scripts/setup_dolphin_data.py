@@ -10,16 +10,38 @@ import time
 
 REGIONS = {"jp": (1, b"GMSJ", "JPN"), "us": (2, b"GMSE", "USA"), "pal": (3, b"GMSP", "EUR")}
 BLOCK = 8192
+CARD_BLOCK_LIMIT = 2043
+GCI_HEADER = 64
+MAX_GCI_SIZE = GCI_HEADER + CARD_BLOCK_LIMIT * BLOCK
 SEED_NAME = b"ms_tls_seed"
 
 
-def identity(data: bytes):
-    if len(data) < 64:
+def identity(data: bytes, *, file_length: int | None = None):
+    if len(data) < GCI_HEADER:
         raise ValueError("Truncated GCI header")
+    size = len(data) if file_length is None else file_length
     blocks = struct.unpack_from(">H", data, 56)[0]
-    if not 0 < blocks <= 2043 or len(data) != 64 + blocks * BLOCK:
+    if not 0 < blocks <= CARD_BLOCK_LIMIT or size != GCI_HEADER + blocks * BLOCK:
         raise ValueError("Invalid GCI length")
     return data[:6], data[8:40].split(b"\0", 1)[0]
+
+
+def read_gci_bytes(path: Path):
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not GCI_HEADER < size <= MAX_GCI_SIZE:
+            raise ValueError("Invalid GCI length: " + str(path))
+        raw = stream.read(size + 1)
+    if len(raw) != size:
+        raise ValueError("GCI changed while being read: " + str(path))
+    return raw
+
+
+def gci_block_count(path: Path):
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        identity(stream.read(GCI_HEADER), file_length=size)
+    return (size - GCI_HEADER) // BLOCK
 
 
 def private_write(path: Path, data: bytes):
@@ -82,7 +104,7 @@ def prepare(data: Path, source: Path | None = None):
         target.mkdir(parents=True, exist_ok=True)
         existing = {}
         for path in target.glob("*.gci"):
-            raw = path.read_bytes()
+            raw = read_gci_bytes(path)
             key = identity(raw)
             if key in existing:
                 raise ValueError("Duplicate GCI identity in " + str(target))
@@ -97,7 +119,7 @@ def prepare(data: Path, source: Path | None = None):
             if (origin / "Card B").is_dir():
                 origin /= "Card B"
             for path in origin.glob("*.gci"):
-                raw = path.read_bytes()
+                raw = read_gci_bytes(path)
                 key = identity(raw)
                 if key[0] != game + b"SU":
                     continue

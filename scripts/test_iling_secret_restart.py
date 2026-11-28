@@ -90,11 +90,12 @@ namespace SplitStats{void onILAttemptEnded(){splitEntry=-1;}
 void onILAttemptStarted(int e,bool ok){splitEntry=e;splitEligible=ok;}
 void invalidateAttempt(){splitEligible=false;}}
 namespace FinishBreakdown{void invalidate(){}}
-void restorePlazaSetupState(){}bool isPlazaEntry(int){return false;}
+void restorePlazaSetupState(){}bool isPlazaEntry(int){return false;}bool customStartChanged(int){return false;}
 void applyPlazaOverlay(int){}
 u8 liveGlobalAssistReasons(){return 0;}u8 liveRejectionCause(){return REJECT_PRACTICE;}
 void servicePBSave(){}bool pbRecordingEnabled(){return true;}
 void startPbFanfare(){}
+bool sCardSaveGuardInstalled=true;
 bool secretAttemptUsedFludd(){return false;}void captureGhostRace(int){}
 void invalidateForAssist(u8){sRecordsEligible=false;}
 static LevelWarp::Dest sOnlineStart;static bool sOnlineStartValid;
@@ -111,13 +112,13 @@ void recordResult(int,s32);
                      "entryForStartScene", "entryForChildMode", "entryForResult",
                      "readOverlayFlag", "writeOverlayFlag", "applyOverlayFlag",
                      "restoreOverlayFlags", "applyEntryOverlay", "restorePlazaStoryFlags",
-                     "clearAttempt", "clearAttemptForRetry", "armAttempt",
+                     "temporaryProgressionActive", "clearAttempt", "clearAttemptForRetry", "armAttempt",
                      "beginAttemptScene", "beforeStageSetup"):
             code += function(source, name)
         result = function(source, 'recordResult')
         online = result[result.index('#if TIMEWARP_LIVE_RACING'):result.index('#endif') + len('#endif')]
         code += 'void recordResult(int entry,s32 qf){resultEntry=entry;++results;\n' + online + '\n}\n'
-        code += "namespace ILing {\n"
+        code += "namespace ILing {\nbool consumeSelectedTransition(s32 &){return false;}\n"
         for name in ("captureSavestate", "restoreSavestate", "onSavestateLoaded", "update"):
             code += function(source, name)
         code += r'''
@@ -137,13 +138,16 @@ director={1,TMarDirector::STATE_NORMAL,0};gQFTTimer={1,false};
 recordEntry=splitEntry=resultEntry=-1;results=splitEligible=0;
 onlineEntry=onlineResult=onlineEligible=-1;sOnlineStartValid=false;
 }
-API void select(int e,int completed){
-gpApplication.mCurrentScene={kEntries[e].start.area,kEntries[e].start.episode,0};
+API void selectEpisode(int e,int completed,int episode){
+LevelWarp::Dest start=kEntries[e].start;
+if(episode>=0)start={parentOrSelf(start.area),u8(episode),u8(episode)};
+gpApplication.mCurrentScene={start.area,start.episode,0};
 for(int i=0;i<0x40100;++i)flags.values[i]=completed;
-armAttempt(kEntries[e],e);applyEntryOverlay(e);beforeStageSetup();
+armAttempt(kEntries[e],e,&start);applyEntryOverlay(e);beforeStageSetup();
 // setupObjects/setMario consumed the overlay, as in ILing::update's carry path.
 restoreOverlayFlags();++gQFTTimer.serial;ILing::update();
 }
+API void select(int e,int completed){selectEpisode(e,completed,-1);}
 API void child(int e){gpApplication.mCurrentScene={kEntries[e].start.area,kEntries[e].start.episode,0};}
 API void save(int slot){ILing::captureSavestate(slots[slot]);}
 API void load(int slot){ILing::restoreSavestate(slots[slot]);}
@@ -159,7 +163,7 @@ API int value(int i){switch(i){
 case 0:return sRunning;case 1:return sRecordsEligible;case 2:return sSelectedEntry;
 case 3:return sSecretOnly;case 4:return recordEntry;case 5:return splitEntry;
 case 6:return splitEligible;case 7:return resultEntry;case 8:return results;
-case 9:return sOverlayCount;default:return -999;}}
+case 9:return sOverlayCount;case 10:return sAttemptStart.gameInt3;default:return -999;}}
 API int flag(int e){return flags.getFlag(0x10000u+kEntries[e].result);}
 '''
         path = Path(cls.temp.name) / "secret_restart.cpp"
@@ -208,6 +212,25 @@ API int flag(int e){return flags.getFlag(0x10000u+kEntries[e].result);}
                 self.assertEqual([self.lib.value(i) for i in (0, 1, 2, 7, 8)],
                                  [0, 0, entry, entry, 1])
                 self.assert_reset_identity(entry, is_secret)
+
+    def test_bonus_shine_finish_keeps_selected_splits_and_episode_on_reset(self):
+        for slot in (29, 59, 69, *range(100, 108)):
+            entry = self.by_slot[slot]
+            for episode in (-1, 1, 3, 7):
+                self.lib.reset(); self.lib.selectEpisode(entry, 0, episode)
+                start = self.lib.value(10)
+                self.lib.finish(entry)
+                self.assertEqual([self.lib.value(i) for i in (0, 1, 2, 7, 8)],
+                                 [0, 0, entry, entry, 1])
+                self.assert_reset_identity(entry, False)
+                self.assertEqual(self.lib.value(10), start)
+
+    def test_bonus_retry_does_not_follow_a_warp_to_another_episode(self):
+        entry = self.by_slot[100]
+        self.lib.selectEpisode(entry, 0, 3); self.lib.finish(entry)
+        self.lib.child(self.by_slot[0]); self.lib.reload()
+        self.assertNotEqual(self.lib.value(2), entry)
+        self.assertNotEqual(self.lib.value(5), entry)
 
     def test_three_slots_and_second_capture_keep_their_own_mode(self):
         secret, red = self.pairs[0]

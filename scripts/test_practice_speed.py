@@ -59,6 +59,7 @@ struct CPolarSubCamera {s16 mAngleYaw;} camera;
 static CPolarSubCamera *gpCamera=&camera;
 static s16 retailHistory[60];
 namespace Ghost {bool observerActive(){return observer;}}
+namespace ReplaySession {bool blocksResults(){return false;}}
 namespace GhostFludd {bool hoverEmitted(){return false;}}
 static unsigned sActivePbProfile;enum{SUSAMUNE_HOVERLESS_PROFILE=1};
 bool mem1(const void *ptr,u32){return ptr!=nullptr;}
@@ -444,14 +445,17 @@ extern "C" __declspec(dllexport) unsigned state(unsigned index) {
 
     def test_extension_surrounds_original_before_direct_without_changing_its_owner(self):
         main = (ROOT / "src/main.cpp").read_text()
-        for argument in ("false", "practiceModal"):
-            self.assertIn("PracticeSession::prepareGameplaySpeed();\n" +
-                          ("        " if argument == "false" else "    ") +
-                          "PracticeSession::beforeDirect(" + argument + ");\n" +
-                          ("        " if argument == "false" else "    ") +
-                          "PracticeSession::seekBeforeDirect();\n" +
-                          ("        " if argument == "false" else "    ") +
-                          "PracticeSession::applyGameplaySpeed();", main)
+        for argument in ("false", "practiceModal || comparisonViewing"):
+            indent = "        " if argument == "false" else "    "
+            sequence = f"PracticeSession::prepareGameplaySpeed();\n{indent}"
+            sequence += f"PracticeSession::beforeDirect({argument});\n{indent}PracticeSession::seekBeforeDirect();"
+            self.assertIn(sequence, main)
+            end = main.index(sequence) + len(sequence)
+            owns_speed = "GhostWorldRuntime::active() || comparisonViewing" + ("" if argument == "false" else " || noclip")
+            guard = f"if ({owns_speed}) PracticeSession::resetGameplaySpeed();\n{indent}"
+            guard += "else PracticeSession::applyGameplaySpeed();"
+            apply = main.index("PracticeSession::applyGameplaySpeed();", end)
+            self.assertIn(guard, main[end:apply + len("PracticeSession::applyGameplaySpeed();")])
         production = ROOT / "src/practice_session.cpp"
         for name in ("void beforeDirect(bool modalOwnsInput)", "void beforeStageSetup()",
                      "void onSavestateLoaded()", "void releaseForDeparture()"):

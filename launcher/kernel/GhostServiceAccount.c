@@ -27,7 +27,7 @@ static int prepare(struct GhostAccountWork *w,const char *method,
     strcpy(w->headers,binary?"Content-Type: application/octet-stream\r\n":"Content-Type: application/json\r\n");
     if(access){strcat(w->headers,"Authorization: Bearer ");strcat(w->headers,access);strcat(w->headers,"\r\n");}
     if(key){strcat(w->headers,"Idempotency-Key: ");strcat(w->headers,key);strcat(w->headers,"\r\n");}
-    w->request.method=method;w->request.headers=w->headers;w->request.body=body;w->request.bytes=bytes;
+    w->request.method=method;w->request.headers=w->headers;w->request.body=body;w->request.bytes=bytes;w->request.readBody=NULL;
     return 1;
 }
 static int response(struct GhostAccountWork *w,int transport,unsigned used,unsigned status) {
@@ -65,9 +65,18 @@ static void decimal(char *out,unsigned value) {
 }
 enum AccountStep { ACCOUNT_DONE, ACCOUNT_CODE, ACCOUNT_TOKEN, ACCOUNT_REVOKE,
     ACCOUNT_REFRESH, ACCOUNT_METADATA, ACCOUNT_CONTENT, ACCOUNT_PUBLISH };
-int GhostAccountBegin(struct GhostAccount *a,struct GhostAccountWork *w,struct GhostAccountFlow *f,
-    unsigned op,unsigned now,const void *ghost,unsigned bytes) {
+static void digestHex(char hash[65],const unsigned char digest[32]) {
+    static const char hex[]="0123456789abcdef";
+    unsigned i;
+    for(i=0;i<32;++i){hash[i*2]=hex[digest[i]>>4];hash[i*2+1]=hex[digest[i]&15];}
+    hash[64]=0;
+}
+int GhostAccountBeginHashed(struct GhostAccount *a,struct GhostAccountWork *w,struct GhostAccountFlow *f,
+    unsigned op,unsigned now,const void *ghost,unsigned bytes,unsigned format,
+    const unsigned char hash[32],GhostTlsBodyRead readBody) {
     memset(f,0,sizeof(*f));f->now=now;f->ghost=ghost;f->bytes=bytes;
+    f->format=format;f->readBody=readBody;
+    if(hash)digestHex(f->hash,hash);
     if(op==GHOST_ACCOUNT_STATUS)return 0;
     if(op==GHOST_ACCOUNT_UNLINK) {
         if(a->secret.refresh[0]){jsonToken(w->body,"token",a->secret.refresh);f->step=ACCOUNT_REVOKE;
@@ -89,10 +98,17 @@ int GhostAccountBegin(struct GhostAccount *a,struct GhostAccountWork *w,struct G
         return prepare(w,"POST","/device/token",NULL,w->body,strlen(w->body),0,NULL);
     }
     if(op!=GHOST_ACCOUNT_UPLOAD || !GhostAccountSecretValid(&a->secret))return GHOST_SERVICE_LINK_REQUIRED;
-    if(!GhostServiceDescriptionValid(w->upload.description) || !ghost || !bytes)return GHOST_SERVICE_UPLOAD_REJECTED;
+    if(!GhostServiceDescriptionValid(w->upload.description) || (!ghost && !readBody) || !bytes ||
+        format>GHOST_SERVICE_FORMAT_MSGT || (readBody && !hash) ||
+        (format==GHOST_SERVICE_FORMAT_MSGT && bytes>GHOST_SERVICE_MSGT_MAX_BYTES))
+        return GHOST_SERVICE_UPLOAD_REJECTED;
     /* The backend durably clears the old token before starting a rotation. */
     jsonToken(w->body,"refresh_token",a->secret.refresh);memset(&a->secret,0,sizeof(a->secret));a->changed=1;
     f->step=ACCOUNT_REFRESH;return prepare(w,"POST","/device/refresh",NULL,w->body,strlen(w->body),0,NULL);
+}
+int GhostAccountBegin(struct GhostAccount *a,struct GhostAccountWork *w,struct GhostAccountFlow *f,
+    unsigned op,unsigned now,const void *ghost,unsigned bytes) {
+    return GhostAccountBeginHashed(a,w,f,op,now,ghost,bytes,GHOST_SERVICE_FORMAT_SGHF,NULL,NULL);
 }
 int GhostAccountNext(struct GhostAccount *a,struct GhostAccountWork *w,struct GhostAccountFlow *f,
     int transport,unsigned used,unsigned status) {
@@ -115,12 +131,16 @@ int GhostAccountNext(struct GhostAccount *a,struct GhostAccountWork *w,struct Gh
         a->nextPoll=f->now+a->interval;break;
     case ACCOUNT_TOKEN:r=tokens(a,j);break;
     case ACCOUNT_REFRESH: {
-        br_sha256_context sha;unsigned char digest[32];static const char hex[]="0123456789abcdef";
         if((r=tokens(a,j)))break;
-        br_sha256_init(&sha);br_sha256_update(&sha,f->ghost,f->bytes);br_sha256_out(&sha,digest);
-        for(n=0;n<32;++n){f->hash[n*2]=hex[digest[n]>>4];f->hash[n*2+1]=hex[digest[n]&15];}f->hash[64]=0;
+        if(!f->hash[0]){
+            br_sha256_context sha;unsigned char digest[32];
+            br_sha256_init(&sha);br_sha256_update(&sha,f->ghost,f->bytes);br_sha256_out(&sha,digest);
+            digestHex(f->hash,digest);
+        }
         strcpy(w->body,"{\"byte_length\":");decimal(w->body,f->bytes);strcat(w->body,",\"sha256\":\"");strcat(w->body,f->hash);
-        strcat(w->body,"\",\"filename\":\"moonshine.smsghost\",\"tas_declared\":null");
+        strcat(w->body,f->format==GHOST_SERVICE_FORMAT_MSGT?
+            "\",\"filename\":\"moonshine.msgt\",\"tas_declared\":null":
+            "\",\"filename\":\"moonshine.smsghost\",\"tas_declared\":null");
         if(w->upload.description[0]) {
             char *p;unsigned encoded;
             /* Escaped ASCII is at most 2x; kana UTF-8 is 1.5x. */
@@ -138,7 +158,9 @@ int GhostAccountNext(struct GhostAccount *a,struct GhostAccountWork *w,struct Gh
         for(n=0;n<36;++n)if(!((f->uploadId[n]>='0'&&f->uploadId[n]<='9')||(f->uploadId[n]>='a'&&f->uploadId[n]<='f')||f->uploadId[n]=='-')){r=GHOST_SERVICE_RESPONSE;break;}
         if(r)break;
         strcpy(suffix,"/uploads/");strcat(suffix,f->uploadId);strcat(suffix,"/content");f->step=ACCOUNT_CONTENT;
-        return prepare(w,"PUT",suffix,a->secret.access,f->ghost,f->bytes,1,NULL);
+        prepare(w,"PUT",suffix,a->secret.access,f->ghost,f->bytes,1,NULL);
+        w->request.readBody=f->readBody;
+        return 1;
     case ACCOUNT_CONTENT:
         strcpy(suffix,"/uploads/");strcat(suffix,f->uploadId);strcat(suffix,"/publish");f->step=ACCOUNT_PUBLISH;
         return prepare(w,"POST",suffix,a->secret.access,NULL,0,0,NULL);
@@ -147,12 +169,17 @@ int GhostAccountNext(struct GhostAccount *a,struct GhostAccountWork *w,struct Gh
     }
     f->step=ACCOUNT_DONE;return r;
 }
-int GhostAccountRun(struct GhostAccount *a,struct GhostAccountWork *w,unsigned op,
-    unsigned now,const void *ghost,unsigned bytes,GhostAccountHttp http) {
-    struct GhostAccountFlow f;int r=GhostAccountBegin(a,w,&f,op,now,ghost,bytes);
+int GhostAccountRunHashed(struct GhostAccount *a,struct GhostAccountWork *w,unsigned op,
+    unsigned now,const void *ghost,unsigned bytes,unsigned format,const unsigned char hash[32],
+    GhostTlsBodyRead readBody,GhostAccountHttp http) {
+    struct GhostAccountFlow f;int r=GhostAccountBeginHashed(a,w,&f,op,now,ghost,bytes,format,hash,readBody);
     while(r==1){unsigned used=0,status=0;
         r=http(w->path,&w->request,w->response,w->capacity,&used,&status);
         r=GhostAccountNext(a,w,&f,r,used,status);
     }
     return r;
+}
+int GhostAccountRun(struct GhostAccount *a,struct GhostAccountWork *w,unsigned op,
+    unsigned now,const void *ghost,unsigned bytes,GhostAccountHttp http) {
+    return GhostAccountRunHashed(a,w,op,now,ghost,bytes,GHOST_SERVICE_FORMAT_SGHF,NULL,NULL,http);
 }

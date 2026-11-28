@@ -23,7 +23,6 @@ typedef char TraceReadersFit[sizeof(struct TraceReaders)<=MS_TRACE_READ_ARM_BYTE
 #define READERS ((struct TraceReaders*)(MS_TRACE_CONTROL_PHYS+MS_TRACE_READ_ARM_OFFSET))
 #define READ_MAILBOX(i) ((volatile struct MsTraceReadMailbox*)MS_TRACE_READ_MAILBOX_PHYS(i))
 static unsigned initialized;
-static const char readPath[] __attribute__((section(".text.trace_names")))="%s" MOONSHINE_RECORDINGS_DIR "/trace_%08X_%08X.msgt";
 
 __attribute__((weak)) int GhostTraceReadStorageWindow(unsigned channel,unsigned nonce,unsigned lease,
                                                      struct GhostTraceReadWindow *window) {
@@ -91,11 +90,16 @@ static int readAt(struct TraceReader *s,unsigned offset,void *data,unsigned byte
 static unsigned openReader(struct TraceReader *s,const struct MsTraceReadRequest *q) {
     unsigned char *h=READERS->header;unsigned capabilities,version;int n;
     static const unsigned games[]={0x474d534au,0x474d5345u,0x474d5350u};
+    const struct MsTraceSharedFile *imported = NULL;
+    const char *path = GhostTraceImportSource(q->fileNonce, q->run, games[q->region-1], &imported);
     if(!closeReader(s))return MS_TRACE_READ_IO;
     if(!SusamuneCfgStorageAvailable() || strlen(SusamuneCfgStoragePrefix())>sizeof(READERS->path)-40)return MS_TRACE_READ_IO;
-    n=_sprintf(READERS->path,readPath,SusamuneCfgStoragePrefix(),q->fileNonce,q->run);
-    if(n<0 || (unsigned)n>=sizeof(READERS->path))return MS_TRACE_READ_PROTOCOL;
-    if(f_open_char(&s->file,READERS->path,FA_READ|FA_OPEN_EXISTING)!=FR_OK)return MS_TRACE_READ_IO;
+    if (!path) {
+        n=_sprintf(READERS->path,GhostTraceCompletedPathFormat,SusamuneCfgStoragePrefix(),q->fileNonce,q->run);
+        if(n<0 || (unsigned)n>=sizeof(READERS->path))return MS_TRACE_READ_PROTOCOL;
+        path=READERS->path;
+    }
+    if(f_open_char(&s->file,path,FA_READ|FA_OPEN_EXISTING)!=FR_OK)return MS_TRACE_READ_IO;
     s->active=1;s->fileNonce=q->fileNonce;s->run=q->run;s->region=q->region;
     if(f_size(&s->file)<96 || f_size(&s->file)>MS_TRACE_FILE_LIMIT)return MS_TRACE_READ_FILE;
     s->fileSize=(unsigned)f_size(&s->file);
@@ -105,10 +109,12 @@ static unsigned openReader(struct TraceReader *s,const struct MsTraceReadRequest
         word(h+12)!=games[q->region-1] || word(h+16)!=q->fileNonce || word(h+20)!=q->run ||
         (capabilities&0xff000000u) || word(h+32)!=MS_TRACE_BUFFER_BYTES ||
         word(h+60)!=MsTraceHash(2166136261u,h,60))return MS_TRACE_READ_FILE;
+    if(imported && (s->fileSize != imported->file.bytes || word(h+60) != imported->file.headerHash))return MS_TRACE_READ_FILE;
     if(!GhostTraceChildDependencyValid(h,q->fileNonce,q->run,games[q->region-1]))return MS_TRACE_READ_FILE;
     if(!readAt(s,s->fileSize-32,h,32))return MS_TRACE_READ_IO;
     if(word(h)!=0x444f4e45u || word(h+4)!=q->run || word(h+12)!=s->fileSize-32 ||
         word(h+16)!=capabilities || word(h+8)>(s->fileSize-96)/32)return MS_TRACE_READ_FILE;
+    if(imported && MsTraceHash(2166136261u,h,32)!=imported->file.footerHash)return MS_TRACE_READ_FILE;
     return MS_TRACE_READ_OK;
 }
 static int destination(unsigned channel,const struct MsTraceReadBuffer *b) {

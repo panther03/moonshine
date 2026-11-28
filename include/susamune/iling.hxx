@@ -32,6 +32,12 @@ bool choosesPlazaState(int entry);
 const char *plazaStateName(int choice);
 int selectedEpisode(int entry);
 void setEpisode(int entry, int episode);
+int startChoiceCount(int entry);
+int startChoice(int entry);
+const char *startChoiceName(int entry, int choice);
+void setStartChoice(int entry, int choice);
+// Zero preserves the legacy playlist identity.
+u32 selectedStartKey(int entry);
 void resetEpisodeChoices();
 void adoptEpisodes(const volatile SusamuneILEpisodesCfg *cfg);
 void stageEpisodes(volatile SusamuneILEpisodesCfg *cfg);

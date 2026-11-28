@@ -1,4 +1,5 @@
 #pragma once
+#include "susamune/ghost_trace_observation.h"
 namespace GhostWorldWitness {
 enum { kSchema=1, kWireBytes=20, kMaxActors=1024, kMaxReferences=8192, kMaxManagers=256 };
 enum Scope { IDENTITY=1, POSITION=2, ROTATION=4, SCALE=8, LINEAR_VELOCITY=16,
@@ -6,6 +7,11 @@ enum Scope { IDENTITY=1, POSITION=2, ROTATION=4, SCALE=8, LINEAR_VELOCITY=16,
              kScope=511 };
 enum Status { COMPLETE, NOT_READY, CAPACITY, BAD_SOURCE, NONFINITE, BAD_ROSTER, ARGUMENT };
 struct Record { unsigned scope,status,count,hash; };
+struct PinnaFireStartup {
+    struct Actor { unsigned key,counter; };
+    unsigned generation,count;
+    Actor actors[MS_TRACE_PINNA_FIRE_LIMIT];
+};
 // Float fields are IEEE754 words, in position/rotation/scale/linear/angular/velocity order.
 struct Actor { unsigned nameKey,type,scalar[18],hitFlags,liveFlags; };
 struct Hash { unsigned *seen; unsigned slots,count,value,references,status; };
@@ -30,6 +36,8 @@ bool matches(const Record &,const Record &);
 inline Record unavailable() { return {kScope,NOT_READY,0,0}; }
 #if defined(__powerpc__)
 Record captureNative(unsigned conductor,unsigned *scratch,unsigned slots);
+bool capturePinnaFireStartup(unsigned conductor,unsigned *scratch,unsigned slots,PinnaFireStartup &);
+bool restorePinnaFireStartup(unsigned conductor,unsigned *scratch,unsigned slots,const PinnaFireStartup &);
 Record snapshotNative(unsigned conductor,unsigned *scratch,unsigned slots,unsigned char *rows,unsigned capacity,unsigned &count);
 #endif
 static_assert(sizeof(Actor)==88,"canonical common actor fields");

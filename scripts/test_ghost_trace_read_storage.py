@@ -19,6 +19,7 @@ BASE1 = 0x13508000
 
 READ_ADAPTER = r'''
 #include "GhostTraceReadStorage.h"
+extern const char GhostTraceCompletedPathFormat[];
 int GhostTraceChildDependencyValid(const unsigned char*,unsigned,unsigned,unsigned);
 int GhostTraceBranchLookup(unsigned,unsigned,unsigned,struct MsTraceLookup*);
 static struct MsTraceReadMailbox readMailbox[2] __attribute__((aligned(32)));
@@ -74,6 +75,13 @@ __declspec(dllexport) void install(unsigned nonce,unsigned run,const void*p,unsi
 }
 __declspec(dllexport) void installAdmissionFile(const char*path,const void*p,unsigned n){
  int i=lookup(path);if(i<0)i=testCount++;strcpy(testFiles[i].path,path);testFiles[i].bytes=p;testFiles[i].size=n;testFiles[i].live=1;testFiles[i].writable=0;
+}
+__declspec(dllexport) int selectImport(const char *path, const void *p, unsigned n) {
+ struct MsTraceSharedFile source;
+ const unsigned char *bytes=p;
+ if (!path) return GhostTraceImportSelect(NULL, NULL);
+ if (n < 128 || !MsTraceReadSharedFile(&source, bytes, bytes+n-32, n, 0x474d534au)) return 0;
+ return GhostTraceImportSelect(path,&source);
 }
 __declspec(dllexport) void request(unsigned channel,const void*q,const void*b){
  memcpy(&readMailbox[channel].request,q,32);memcpy(&readMailbox[channel].buffer,b,32);
@@ -155,6 +163,7 @@ class TraceReadStorageTests(unittest.TestCase):
         cls.lib=C.CDLL(str(library));cls.addClassCleanup(lambda:C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
         for name,args in {'bindWindow':[C.c_void_p],'install':[C.c_uint,C.c_uint,C.c_void_p,C.c_uint,C.c_uint],'installAdmissionFile':[C.c_char_p,C.c_void_p,C.c_uint],'request':[C.c_uint,C.c_void_p,C.c_void_p],'window':[C.c_uint]*5,'readFault':[C.c_uint]*2,'owned':[C.c_uint]*2,'received':[C.c_uint],'readResponse':[C.c_uint],'file':[C.c_uint,C.POINTER(C.c_uint)],'stat':[C.c_uint],'sizeChange':[C.c_uint],'mailboxBytes':[C.c_uint],'layout':[C.c_uint],'readStep':[C.c_uint],'readerScheduled':[C.c_uint],'submit':[C.c_uint]*4,'chunk':[C.c_uint]*3+[C.c_void_p,C.c_uint,C.c_uint]}.items():
             getattr(cls.lib,name).argtypes=args
+        cls.lib.selectImport.argtypes=[C.c_char_p,C.c_void_p,C.c_uint]
         cls.lib.readResponse.restype=C.POINTER(C.c_uint);cls.lib.received.restype=C.c_void_p
         cls.lib.response.restype=C.POINTER(C.c_uint);cls.lib.mailboxBytes.restype=cls.lib.file.restype=C.c_void_p
 
@@ -178,6 +187,28 @@ class TraceReadStorageTests(unittest.TestCase):
         self.send(1,channel=channel,**kwargs);self.step()
         self.assertEqual(self.result(channel)[4],0)
     def grant(self,base=BASE,size=0x80000,lease=37,recording=0):self.lib.window(1,base,size,lease,recording)
+
+    def test_import_selection_does_not_linger_for_a_local_file_with_the_same_identity(self):
+        run=0x40000007
+        local=completed(run=run,payload=bytes(range(140))*3)
+        self.install(local,run=run)
+        imported=bytearray(completed(run=run,payload=bytes(range(170))*3))
+        struct.pack_into('>I',imported,28,0x30000)
+        struct.pack_into('>I',imported,40,0x50525631)
+        struct.pack_into('>I',imported,60,hash_bytes(imported[:60]))
+        struct.pack_into('>I',imported,len(imported)-16,0x30000)
+        path=b'/Moonshine data/ghosts/import/collision.msgt'
+        owned=C.create_string_buffer(bytes(imported));self.buffers.append(owned)
+        self.lib.installAdmissionFile(path,owned,len(imported))
+        self.assertTrue(self.lib.selectImport(path,owned,len(imported)))
+        self.open(run=run)
+        self.assertEqual(self.result()[6],len(imported))
+        self.assertFalse(self.lib.selectImport(None,None,0))
+        self.send(3,run=run);self.step()
+        self.assertEqual(self.result()[4],0)
+        self.assertTrue(self.lib.selectImport(None,None,0))
+        self.open(run=run)
+        self.assertEqual(self.result()[6],len(local))
 
     def test_open_read_close_and_publication_order(self):
         self.open();self.assertEqual(self.result()[6],len(self.data));self.assertTrue(self.lib.owned(FILE_NONCE,7))

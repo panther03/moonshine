@@ -34,6 +34,7 @@ class MenuSoundTests(unittest.TestCase):
                           "Cue choose(const Transition &t)")
         code = r'''
 #include "susamune/menu_sounds.hxx"
+#include "susamune/japanese_ui.hxx"
 struct JUTGamePad {
  enum { A=0x100,B=0x200,X=0x400,Y=0x800,Z=0x10,START=0x1000 };
  struct Status {u16 mButton;}; static Status mPadStatus[1];

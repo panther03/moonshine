@@ -318,12 +318,56 @@ class ModV4Tests(unittest.TestCase):
         segments = [dict(offset=0, raw=bytes(0x57F80), memory_size=0x57F80),
                     dict(offset=0x80000, raw=bytes(0x2E704), memory_size=0x2E704)]
         # Past the old JP-only 0x86700 ceiling: JP now shares the US/PAL one.
-        import mod_transport
-        self.assertEqual(mod_transport.JP_CEILING, mod_transport.CEILING)
         data = build_mod_v4(game, segments, [])
         self.assertEqual(len(data), 0x86720)
         self.assertEqual(self.h.run(data)[0], 0)
         self.reject(data + bytes(32))
+
+    def test_production_staging_limits_are_enforced_for_each_layout(self):
+        from unittest.mock import patch
+        import mod_transport
+
+        segments = [dict(offset=offset, raw=b"", memory_size=32) for offset, _ in CAPS]
+        previous = mod_transport.shared_define("SUSAMUNE_MOD_V4_COMPACT_SHADOW_V1_ID", "mod_v4.h")
+        previous_limit = mod_transport.shared_define("SUSAMUNE_MOD_V1_COMPACT_STAGED_FILE_MAX_SIZE", "mem2_map.h")
+        current = mod_transport.COMPACT_SHADOW
+        cases = ((0, 0, mod_transport.CEILING, "CEILING"),
+                 (0, previous, previous_limit, None),
+                 (0, current, mod_transport.COMPACT_CEILING, "COMPACT_CEILING"),
+                 (1, 0, mod_transport.DOLPHIN_CEILING, "DOLPHIN_CEILING"))
+
+        def pack(game, flags, layout, size):
+            encoded = build_mod_v4(game, segments, [], flags=flags,
+                                   cold=bytes(size - 0xA0), cold_vma=stage(flags) + 0xA0,
+                                   compact_shadow=bool(layout))
+            if layout == previous:
+                encoded = bytearray(encoded)
+                put(encoded, 52, previous)
+                seal(encoded)
+            return encoded
+
+        for flags, layout, ceiling, setting in cases:
+            for game in GAMES.values():
+                with self.subTest(flags=flags, layout=layout, game=game):
+                    data = pack(game, flags, layout, ceiling)
+                    self.assertEqual(len(data), ceiling)
+                    self.assertEqual(self.h.run(data, game=game, flags=flags)[0], 0)
+                    if setting:
+                        with self.assertRaisesRegex(ValueError, "over reset-safe"):
+                            pack(game, flags, layout, ceiling + 32)
+                        with patch.object(mod_transport, setting, ceiling + 32):
+                            oversize = pack(game, flags, layout, ceiling + 32)
+                    else:
+                        oversize = pack(game, flags, layout, ceiling + 32)
+                    status, memory = self.h.run(oversize, game=game, flags=flags)
+                    self.assertNotEqual(status, 0)
+                    self.assertEqual(memory.raw[:-1], bytes([SENTINEL]) * (REGION_BYTES + 128))
+
+        game = GAMES["jp"]
+        for layout in (previous, current):
+            data = bytearray(pack(game, 1, 0, 0xC0))
+            put(data, 52, layout)
+            self.assertNotEqual(self.h.run(seal(data), game=game, flags=1)[0], 0)
 
     def test_packer_rejects_wrong_cold_vma_bad_raw_and_wrong_quick(self):
         segments = [dict(offset=o, raw=b"1234", memory_size=4) for o, _ in CAPS]

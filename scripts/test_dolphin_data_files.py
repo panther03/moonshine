@@ -1,6 +1,7 @@
 """Portable copies must exclude credentials and preserve conflicting existing saves."""
 import sys,json,tempfile,unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools/dolphin_online"))
 import manage_data as m
 
@@ -32,6 +33,12 @@ class Files(unittest.TestCase):
  def test_traversal_rejected(self):
   self.file("ms_state_00000001");m.export_files(self.data,self.out);p=self.out/"moonshine-files.json";v=json.loads(p.read_text());v["files"][0]["path"]="../JPN/state.gci";p.write_text(json.dumps(v))
   with self.assertRaises(ValueError):m.import_files(self.root/"target",self.out)
+ def test_manifest_must_be_an_object(self):
+  self.out.mkdir()
+  (self.out/"moonshine-files.json").write_text("[]")
+  with self.assertRaisesRegex(ValueError, "Unsupported file manifest"):
+   m.import_files(self.root/"target", self.out)
+  self.assertFalse((self.root/"target").exists())
  def test_bad_ghost_and_private_gci_cannot_be_exported(self):
   private=self.file("ms_delfino_link")
   with self.assertRaises(ValueError):m.export_ghost(private,self.root/"bad.smsghost")
@@ -40,6 +47,8 @@ class Files(unittest.TestCase):
  def test_capacity_preflight(self):
   folder=self.root/"full";folder.mkdir()
   raw=m.wrap("jp",b"ms_state_00000001",bytes(2043*m.BLOCK));m.private_write(folder/"full.gci",raw)
-  with self.assertRaises(ValueError):m.check_room(folder,[m.wrap("jp",b"ms_state_00000002",b"x")])
+  with patch.object(Path, "read_bytes", side_effect=AssertionError("capacity loaded a save payload")):
+   with self.assertRaisesRegex(ValueError, "card is full"):
+    m.check_room(folder, [m.wrap("jp", b"ms_state_00000002", b"x")])
 
 if __name__=="__main__":unittest.main()

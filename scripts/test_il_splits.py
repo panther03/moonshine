@@ -1345,21 +1345,20 @@ class SplitContractTests(unittest.TestCase):
         menu = MENU.read_text(encoding="utf-8")
         splits = SPLITS.read_text(encoding="utf-8")
         begin = menu.index("gQftDisplay.beginOverlayFrame();")
-        qft = menu.index("gQFTTimer.draw(this);", begin)
-        split = menu.index("SplitStats::draw(this)", begin)
-        self.assertLess(begin, qft)
-        self.assertLess(split, qft)
-        self.assertIn("if (!SplitStats::draw(this)) gQFTTimer.draw(this);", menu)
+        delegate = menu.index("SectionHistoryDisplay::draw(this, !SplitStats::draw(this));")
+        self.assertLess(begin, delegate)
+        history = (ROOT / "src/section_history.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (timer) gQftDisplay.drawHud(menu);", history)
         display = QFT_DISPLAY.read_text(encoding="utf-8")
         self.assertIn("sAnchorDrawn = true;", display)
         self.assertIn("strcmp(sAnchorText, text) == 0", display)
         self.assertIn("formatAnchorQf(sState->overlayAnchorQf", splits)
         self.assertIn(
-            "gQftDisplay.adjacentStyle(anchor, sState->overlayText, &style)",
+            "gQftDisplay.adjacentStyle(anchor, deltaLayout, &style)",
             splits,
         )
-        self.assertEqual(splits.count("gQftDisplay.draw(menu, anchor);"), 1)
-        self.assertIn("gQftDisplay.draw(menu, anchor);", splits)
+        self.assertEqual(splits.count("gQftDisplay.drawHud(menu, anchor);"), 1)
+        self.assertIn("gQftDisplay.drawHud(menu, anchor);", splits)
         self.assertIn("const int anchorRight", display)
         self.assertIn("const int rightX = anchorRight + 10 + pad;", display)
         self.assertIn("const int available = 640 - pad - rightX;", display)
@@ -1381,7 +1380,7 @@ class SplitContractTests(unittest.TestCase):
         self.assertNotIn("SETTING_LEVEL_SPLITS", capture)
         self.assertIn("const bool customPlus = sState->overlayText[0] == '+';", draw)
         self.assertIn("layoutText[0] = 'P';", draw)
-        self.assertIn("drawJpPositiveDelta", draw)
+        self.assertIn("drawPositiveDelta", draw)
         self.assertIn("menu->fillBox(cx - arm / 2", source)
         self.assertIn("menu->fillBox(cx - stroke / 2", source)
 
@@ -1431,9 +1430,17 @@ class SplitContractTests(unittest.TestCase):
         self.assertIn("ReadSplitStatsV1File", source)
         self.assertIn("MigrateSplitStatsV1", source)
         self.assertIn("SUSAMUNE_SPLIT_STATS_FLAG_MIGRATED", source)
+        common = source.split("enum PbReadResult ReadLegacySplitStatsBytes(", 1)[1]
+        common = common.split("static enum PbReadResult ReadSplitStatsV8File", 1)[0]
+        self.assertIn("if (ret == FR_NO_FILE || ret == FR_NO_PATH)", common)
+        self.assertIn("size >= prefixBytes && read != prefixBytes", common)
+        self.assertIn("ret != FR_OK || read != fileBytes || closeRet != FR_OK", common)
+        self.assertGreaterEqual(common.count("return PB_READ_UNSAFE;"), 3)
         v5_read = source[source.index("static enum PbReadResult ReadSplitStatsV8File") :]
         v5_read = v5_read[:v5_read.index("static bool SplitStatsV4PayloadValid")]
-        self.assertGreaterEqual(v5_read.count("return PB_READ_UNSAFE;"), 4)
+        self.assertIn("ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix)", v5_read)
+        self.assertIn("return readResult;", v5_read)
+        self.assertGreaterEqual(v5_read.count("return PB_READ_UNSAFE;"), 3)
         self.assertIn("struct SusamuneSplitStatsFileV8, generation", v5_read)
         self.assertIn("file->checksum != SplitStatsV8Checksum(file)", v5_read)
         self.assertIn("!SplitStatsV8SchemaSupported(file->schemaHash)", v5_read)
@@ -1443,12 +1450,16 @@ class SplitContractTests(unittest.TestCase):
         self.assertIn("SUSAMUNE_SPLIT_STATS_PREVIOUS_SCHEMA_HASH", source)
         v4_read = source[source.index("static enum PbReadResult ReadSplitStatsV4File") :]
         v4_read = v4_read[:v4_read.index("static bool SplitStatsV4RemovedCheckpoint")]
-        self.assertGreaterEqual(v4_read.count("return PB_READ_UNSAFE;"), 4)
+        self.assertIn("ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix)", v4_read)
+        self.assertIn("return readResult;", v4_read)
+        self.assertGreaterEqual(v4_read.count("return PB_READ_UNSAFE;"), 3)
         self.assertIn("SUSAMUNE_SPLIT_STATS_V4_SCHEMA_HASH", v4_read)
         self.assertIn("file->checksum != SplitStatsV4Checksum(file)", v4_read)
         v3_read = source[source.index("static enum PbReadResult ReadSplitStatsV3File") :]
         v3_read = v3_read[:v3_read.index("static void MigrateSplitStatsV3")]
-        self.assertGreaterEqual(v3_read.count("return PB_READ_UNSAFE;"), 4)
+        self.assertIn("ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix)", v3_read)
+        self.assertIn("return readResult;", v3_read)
+        self.assertGreaterEqual(v3_read.count("return PB_READ_UNSAFE;"), 3)
         self.assertIn("SUSAMUNE_SPLIT_STATS_V3_SCHEMA_HASH", v3_read)
         self.assertIn("file->checksum != SplitStatsV3Checksum(file)", v3_read)
         migrate_v3_source = source[source.index("static void MigrateSplitStatsV3") :]
@@ -1463,7 +1474,9 @@ class SplitContractTests(unittest.TestCase):
         self.assertIn("SplitV3RouteFirst[route] + local", migrate_v3_source)
         v2_read = source[source.index("static enum PbReadResult ReadSplitStatsV2File") :]
         v2_read = v2_read[:v2_read.index("static void MigrateSplitStatsPr7")]
-        self.assertGreaterEqual(v2_read.count("return PB_READ_UNSAFE;"), 4)
+        self.assertIn("ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix)", v2_read)
+        self.assertIn("return readResult;", v2_read)
+        self.assertGreaterEqual(v2_read.count("return PB_READ_UNSAFE;"), 3)
         self.assertIn("SUSAMUNE_SPLIT_STATS_PR7_SCHEMA_HASH", v2_read)
         self.assertIn("file->checksum != SplitStatsV2Checksum(file)", v2_read)
         migrate_pr7 = source[source.index("static void MigrateSplitStatsPr7") :]
@@ -1491,7 +1504,10 @@ class SplitContractTests(unittest.TestCase):
         self.assertIn("SplitStatsGeneration = selectedGeneration;", init_v2)
         v1_read = source[source.index("static enum PbReadResult ReadSplitStatsV1File") :]
         v1_read = v1_read[:v1_read.index("static void MigrateSplitStatsV1")]
-        self.assertGreaterEqual(v1_read.count("return PB_READ_UNSAFE;"), 4)
+        self.assertIn("ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix)", v1_read)
+        self.assertIn("return readResult;", v1_read)
+        self.assertEqual(v1_read.count("file->version != SUSAMUNE_SPLIT_STATS_VERSION_V1"), 2)
+        self.assertGreaterEqual(v1_read.count("return PB_READ_UNSAFE;"), 2)
         write = source.index("static int WriteSplitStatsFile")
         sync = source.index("f_sync(&f)", write)
         close = source.index("f_close(&f)", sync)

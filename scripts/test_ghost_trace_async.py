@@ -63,6 +63,58 @@ class AsyncWriterTests(unittest.TestCase):
    self.allow(1)
    if self.bresponse()[4]!=0x100:return
   self.fail('Async map did not reach terminal status')
+ def test_cold_child_releases_banks_before_first_directory_lookup(self):
+  _,prefix,fence=self.parent()
+  self.lib.warmRequest(2,B,CAPS,0)
+  self.execute()
+  opens=self.lib.warmState(4)
+  self.lib.atomic(self.branch(B,prefix,fence),A,1,B,0)
+  self.lib.run(1)
+  self.assertEqual(self.bresponse()[4:], [0x100,B,self.lib.primarySequence(),A])
+  self.assertEqual(self.lib.response()[4:6], [2,0])
+  self.assertEqual(self.lib.warmState(4),opens)
+  self.assertIsNone(self.file(B))
+  payload=b'first frame after a RAM load'
+  self.lib.chunk(0,B,1,payload,len(payload),0)
+  self.execute()
+  self.assertEqual(self.lib.response()[6],1)
+  self.background()
+  self.assertEqual(self.bresponse()[4],0)
+  self.assertTrue(self.lib.mapExists(B))
+
+ def test_cold_load_after_reset_can_use_the_parent_already_being_retained(self):
+  _,prefix,fence=self.parent()
+  self.main(7,A)
+  self.assertEqual(self.lib.response()[4:6],[5,0])
+  self.assertEqual(self.lib.asyncField(9),6)
+  self.lib.warmRequest(2,B,CAPS,0);self.execute()
+  opens=self.lib.warmState(4)
+  self.lib.atomic(self.branch(B,prefix,fence),A,0,B,0);self.lib.run(1)
+  self.assertEqual(self.bresponse()[4:],[0x100,B,self.lib.primarySequence(),A])
+  self.assertEqual(self.lib.warmState(4),opens)
+  self.assertIsNone(self.file(A,1))
+  self.execute();self.background()
+  self.assertEqual(self.bresponse()[4],0)
+  self.assertTrue(self.file(A,1));self.assertTrue(self.lib.mapExists(B))
+
+ def test_cold_file_collision_keeps_existing_ghost_and_rejects_new_child(self):
+  self.start(B)
+  payload=b'previous saved ghost'
+  self.lib.chunk(0,B,1,payload,len(payload),0)
+  self.execute()
+  self.main(2,B,1)
+  original=self.file(B,1)
+  self.assertTrue(original)
+  _,prefix,fence=self.parent()
+  self.lib.warmRequest(2,B,CAPS,0)
+  self.execute()
+  self.atom(B,prefix,fence)
+  self.assertEqual(self.lib.response()[4],6)
+  self.assertNotEqual(self.bresponse()[4],0)
+  self.assertFalse(self.lib.mapExists(B))
+  self.assertIsNone(self.file(B))
+  self.assertEqual(self.file(B,1),original)
+
  def test_retain_parks_fenced_file_without_close_rename_or_delete(self):
   data,prefix,f=self.parent();self.prepare(B);before=self.lib.warmCloseCalls();unlinks=self.lib.retired(6);self.main(7,A)
   self.assertEqual(self.lib.response()[4:6],[5,0]);self.assertEqual(self.lib.warmCloseCalls(),before)

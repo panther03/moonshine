@@ -306,7 +306,7 @@ def extract_functions(build, region, relocs, original_sections, linked_receipt, 
 
 
 def write_object(path, functions, gates, external_targets=None, *, shared_tails=False,
-                 extension_names=(), group_extension=False):
+                 extension_names=(), extension_low_names=(), group_extension=False):
     """Minimal big-endian PPC ET_REL; LLD applies every moved branch."""
     external_targets = external_targets or {}
     strings = bytearray(b"\0")
@@ -322,7 +322,7 @@ def write_object(path, functions, gates, external_targets=None, *, shared_tails=
 
     def extension_prefix(entry):
         _, function = entry
-        if function["name"] not in extension_names:
+        if function["name"] not in extension_names and function["name"] not in extension_low_names:
             return b""
         prefix = bytearray(function["data"][:20])
         for relocation in function["relocations"]:
@@ -332,45 +332,48 @@ def write_object(path, functions, gates, external_targets=None, *, shared_tails=
                 struct.pack_into(">I", prefix, offset, word & 0xFC000003)
         return bytes(prefix)
 
-    code, extension_code = bytearray(), bytearray()
+    code = [bytearray(), bytearray(), bytearray()]
     indexed = list(enumerate(functions))
     if group_extension:
         # Keep similar prologues within the boot compressor's match window.
         indexed.sort(key=extension_prefix, reverse=True)
     for n, function in indexed:
-        extension = function["name"] in extension_names
-        body = extension_code if extension else code
+        span = 2 if function["name"] in extension_low_names else int(function["name"] in extension_names)
+        body = code[span]
         function["cold_offset"] = len(body)
-        function["cold_extension_span"] = extension
+        function["cold_extension_span"] = span
         function["cold_symbol"] = "cold_" + str(n)
         body.extend(function["data"])
-        symbol(function["cold_symbol"], function["cold_offset"], function["size"], 6 if extension else 1)
+        symbol(function["cold_symbol"], function["cold_offset"], function["size"], (1, 6, 8)[span])
     gate_code, gate_definitions, tail_count = outbound_gates(gates, external_targets, shared_tails)
     for name, offset, size in gate_definitions:
         symbol(name, offset, size, 2)
     moved = {f["old_address"]: f for f in functions}
-    relocation_bytes, extension_relocations = bytearray(), bytearray()
+    relocations_by_span = [bytearray(), bytearray(), bytearray()]
     for function in functions:
         for r in function["relocations"]:
             if r["type"] != REL24:
                 continue
             target_name = moved[r["target"]]["cold_symbol"] if r["target"] in moved else gates[r["target"]]
             offset = function["cold_offset"] + r["site"] - function["old_address"]
-            body = extension_code if function["cold_extension_span"] else code
-            relocations = extension_relocations if function["cold_extension_span"] else relocation_bytes
+            span = function["cold_extension_span"]
+            body = code[span]
+            relocations = relocations_by_span[span]
             word = struct.unpack_from(">I", body, offset)[0]
             struct.pack_into(">I", body, offset, word & 0xFC000003)
             relocations.extend(struct.pack(">IIi", offset, indices[target_name] << 8 | REL24, 0))
     # name, type, flags, payload, link, info, alignment, entry size
     sections = [("", 0, 0, b"", 0, 0, 0, 0),
-                (".text.cold", 1, 6, bytes(code), 0, 0, 4, 0),
+                (".text.cold", 1, 6, bytes(code[0]), 0, 0, 4, 0),
                 (".text.gates", 1, 6, bytes(gate_code), 0, 0, 4, 0),
-                (".rela.text.cold", 4, 0, bytes(relocation_bytes), 4, 1, 4, 12),
+                (".rela.text.cold", 4, 0, bytes(relocations_by_span[0]), 4, 1, 4, 12),
                 (".symtab", 2, 0, b"".join(symbols), 5, 1, 4, 16),
                 (".strtab", 3, 0, bytes(strings), 0, 0, 1, 0)]
-    if extension_code:
-        sections.extend(((".text.extension", 1, 6, bytes(extension_code), 0, 0, 4, 0),
-                         (".rela.text.extension", 4, 0, bytes(extension_relocations), 4, 6, 4, 12)))
+    for span, name in enumerate((".text.extension", ".text.extension_low"), 1):
+        if code[span]:
+            index = len(sections)
+            sections.extend(((name, 1, 6, bytes(code[span]), 0, 0, 4, 0),
+                             (".rela" + name, 4, 0, bytes(relocations_by_span[span]), 4, index, 4, 12)))
     names = bytearray(b"\0")
     name_offsets = [0]
     for name in [s[0] for s in sections[1:]] + [".shstrtab"]:
@@ -399,7 +402,8 @@ def write_object(path, functions, gates, external_targets=None, *, shared_tails=
 
 
 def link_cold(directory, functions, base, tag, external_targets=None, *, shared_tails=False,
-              extension_base=None, extension_names=(), extension_capacity=0):
+              extension_base=None, extension_names=(), extension_capacity=0,
+              extension_low_base=None, extension_low_names=(), extension_low_capacity=0):
     external_targets = external_targets or {}
     moved = {f["old_address"] for f in functions}
     if moved.intersection(external_targets):
@@ -410,21 +414,27 @@ def link_cold(directory, functions, base, tag, external_targets=None, *, shared_
     obj = directory / "cold-functions.o"
     if bool(extension_names) != (extension_base is not None):
         raise ValueError("Extension function selection and fixed destination must agree")
-    if extension_names and not set(extension_names).issubset({f["name"] for f in functions}):
-        raise ValueError("Extension selection names an unknown cold function")
+    if bool(extension_low_names) != (extension_low_base is not None) or (extension_low_names and not extension_names):
+        raise ValueError("Lower extension requires a main extension")
+    primary, lower = set(extension_names), set(extension_low_names)
+    if primary & lower or not (primary | lower) <= {f["name"] for f in functions}:
+        raise ValueError("Invalid cold extension selection")
     gate_info = write_object(obj, functions, gates, external_targets, shared_tails=shared_tails,
-                             extension_names=extension_names, group_extension=tag == "jp")
+                             extension_names=extension_names, extension_low_names=extension_low_names, group_extension=tag == "jp")
     layout = directory / f"cold-{tag}.ld"
-    extra = (f". = {extension_base:#x}; .extension : {{ *(.text.extension) . = ALIGN(32); }}"
-             if extension_names else "")
-    main = f". = {base:#x}; .cold : {{ *(.text.cold) *(.text.gates) . = ALIGN(32); }}"
-    spans = (extra + main) if extension_names and extension_base < base else (main + extra)
+    spans = [(base, f". = {base:#x}; .cold : {{ *(.text.cold) *(.text.gates) . = ALIGN(32); }}")]
+    if extension_names:
+        spans.append((extension_base, f". = {extension_base:#x}; .extension : {{ *(.text.extension) . = ALIGN(32); }}"))
+    if extension_low_names:
+        spans.append((extension_low_base, f". = {extension_low_base:#x}; .extension_low : {{ *(.text.extension_low) . = ALIGN(32); }}"))
+    spans = " ".join(text for _, text in sorted(spans))
     layout.write_text(f"SECTIONS {{ {spans} }}\n")
     output = directory / f"cold-{tag}.elf"
     log = run([ROOT / "toolchain/ld.lld.exe", "-T", layout, "--emit-relocs", "-o", output, obj], directory)
     (directory / f"cold-{tag}.log").write_text(log)
     sections = elf_sections(output)
     expected_sections = {".cold", ".extension"} if extension_names else {".cold"}
+    if extension_low_names: expected_sections.add(".extension_low")
     if set(sections) != expected_sections or sections[".cold"]["address"] != base:
         raise ValueError("Cold image gained unexpected allocated sections")
     payload = sections[".cold"]["data"]
@@ -432,6 +442,11 @@ def link_cold(directory, functions, base, tag, external_targets=None, *, shared_
     if extension_names and (sections[".extension"]["address"] != extension_base or
                             not 0 < len(extension_payload) <= extension_capacity):
         raise ValueError("Menu code extension escaped its fixed destination")
+    low_payload = sections[".extension_low"]["data"] if extension_low_names else b""
+    if extension_low_names and (sections[".extension_low"]["address"] != extension_low_base or
+                                not 0 < len(low_payload) <= extension_low_capacity):
+        raise ValueError("Lower menu code escaped its fixed destination")
+    images = [(base, payload), (extension_base, extension_payload), (extension_low_base, low_payload)]
     with output.open("rb") as stream:
         elf = ELFFile(stream)
         symbols = {s.name: s["st_value"] for s in elf.get_section_by_name(".symtab").iter_symbols()}
@@ -443,7 +458,7 @@ def link_cold(directory, functions, base, tag, external_targets=None, *, shared_
                 target = symbols[next(g["cold_symbol"] for g in functions if g["old_address"] == r["target"])] if r["target"] in moved else symbols[gates[r["target"]]]
                 apply_relocation(expected, r["site"] - f["old_address"],
                                  {"type": REL24, "target": target}, f["cold_address"] + r["site"] - f["old_address"])
-        owner_base, owner_payload = (extension_base, extension_payload) if f["cold_extension_span"] else (base, payload)
+        owner_base, owner_payload = images[f["cold_extension_span"]]
         offset = f["cold_address"] - owner_base
         if expected != owner_payload[offset:offset + f["size"]]:
             raise ValueError("Linked cold function differs outside authoritative branches")
@@ -460,6 +475,7 @@ def link_cold(directory, functions, base, tag, external_targets=None, *, shared_
     (directory / f"cold-{tag}.bin").write_bytes(payload)
     if extension_names:
         (directory / f"menu-code-{tag}.bin").write_bytes(extension_payload)
+    (directory / f"menu-code-low-{tag}.bin").write_bytes(low_payload)
     header = struct.pack(">8I", 0x54574343, 1, base, len(payload), len(functions), len(gates),
                          zlib.crc32(payload), 64) + b"\0" * 32
     (directory / f"cold-{tag}.container").write_bytes(header + payload)
@@ -574,6 +590,8 @@ NATIVE_STORAGE_CALLBACKS = (
     "list__12DolphinFilesFPQ212DolphinFiles5EntryUl", "inspectFile__5GhostFPCvUlP23SusamuneGhostFileHeader",
     "milliseconds__0Fv", "networkState__0Fv", "networkBegin__0Fv", "networkStopIfIdle__0Fv",
     "resolve__14DolphinNetworkFPCcUi", "dnsResult__14DolphinNetworkFv", "cancelResolve__14DolphinNetworkFv",
+    "readCompleted__12DolphinTraceFUiUiUi", "releaseCompleted__12DolphinTraceFUiUib",
+    "traceUploadBegin__0FPCvUi", "poll__19DolphinTraceArchiveFv", "releaseUpload__12DolphinTraceFv",
 )
 def native_storage_pointer(source, relocation, symbols, target):
     name = "dolphinStorageCallbacks__0"

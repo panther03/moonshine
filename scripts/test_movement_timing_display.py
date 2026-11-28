@@ -55,6 +55,11 @@ void DCStoreRange(void*,unsigned long long){}
 TMarioControllerWork pad;
 TMario mario[2];
 TMario *gpMarioOriginal;
+namespace GhostWorldRuntime {void movement(TMario*,unsigned){}}
+namespace GhostSimulation {void observeMovement(TMario*,unsigned){}}
+namespace GhostTrace {void movement(TMario*,unsigned){}}
+namespace GhostComparisonNative {bool active;bool displaying(){return active;}}
+
 extern "C" void *marioTimingVtable[9]={};
 unsigned outputState,outputPressed,retailCalls,lastCue,swapOwner;
 int slipMode;unsigned slipQueries;
@@ -81,8 +86,9 @@ struct CreationExtras{
  void drawWallkickDisplay(Menu*m,const char*text,unsigned color){
   drawPracticeDisplay(m,text,3,color);}
 } gCreationExtras;
-namespace JapaneseUi {const char *text(const char*s){return s;}}
-enum {SUSAMUNE_PRACTICE_DISPLAY_GB,SUSAMUNE_PRACTICE_DISPLAY_JUMP,SUSAMUNE_PRACTICE_DISPLAY_BUTTSLIDE};
+namespace JapaneseUi {using TextBuffer=char[128]; const char *text(const char*s, TextBuffer&){return s;}}
+enum {SUSAMUNE_PRACTICE_DISPLAY_GB,SUSAMUNE_PRACTICE_DISPLAY_JUMP,SUSAMUNE_PRACTICE_DISPLAY_BUTTSLIDE,SUSAMUNE_PRACTICE_DISPLAY_COUNT};
+enum {MOONSHINE_HUD_SWIM,MOONSHINE_HUD_STAGE_DELTA};
 '''
         extras = ROOT / "src/creation_extras.cpp"
         extras_source = extras.read_text(encoding="utf-8")
@@ -169,6 +175,12 @@ API void guardCase(unsigned which){
  outputState=0x0080088A;outputPressed=0x200;
  MovementTimingDisplay::perform(&mario[0],which==4?8:1,&graphics);
  MovementTimingDisplay::afterDirect(true);
+}
+API unsigned drawCue(unsigned compare,unsigned who,unsigned cue,unsigned owner){
+ GhostComparisonNative::active=compare;gpMarioOriginal=&mario[owner];
+ unsigned before=retailCalls;
+ MovementTimingDisplay::perform(&mario[who],cue,&graphics);
+ return retailCalls==before?0:lastCue;
 }
 API unsigned shown(){return MovementTimingDisplay::sPopupFrames;}
 API unsigned result(){return MovementTimingDisplay::sResult;}
@@ -311,6 +323,14 @@ API unsigned retailReady(unsigned back,unsigned timer,unsigned mode,unsigned inp
 
     def setUp(self):
         self.lib.init()
+
+    def test_watch_two_excludes_only_current_marios_model_entry(self):
+        entry, calc_view = 0x200, 4
+        for owner in (0, 1):
+            self.assertEqual(self.lib.drawCue(1, owner, entry, owner), 0)
+            self.assertEqual(self.lib.drawCue(1, owner, entry | calc_view, owner), calc_view)
+            self.assertEqual(self.lib.drawCue(1, 1-owner, entry, owner), entry)
+            self.assertEqual(self.lib.drawCue(0, owner, entry, owner), entry)
 
     def tick(self, before=JUMP, after=JUMP, pressed=0, y=404, v=6, active=True):
         self.lib.tick(before, after, pressed, y, v, active)

@@ -1,11 +1,17 @@
 #include "susamune/replay_camera.hxx"
 #include "susamune/practice_session.hxx"
 #include "susamune/ghost_recording_native.hxx"
+#include "susamune/binds.hxx"
 #include "susamune/ghost_provenance.h"
+#include "susamune/dolphin_trace.hxx"
 #include "susamune/ghost_replay_start.hxx"
 #include "susamune/replay_session.hxx"
 #include "susamune/state_save_probe.hxx"
 #include "susamune/ghost_world_runtime.hxx"
+#if !IS_EMULATOR
+#include "susamune/wii_ghost_race.hxx"
+#include "JSystem/JKernel/JKRHeap.hxx"
+#endif
 #if MOONSHINE_GHOST_TRACE
 #include "susamune/ghost_trace.hxx"
 #include "susamune/ghost_trace_hooks.hxx"
@@ -33,6 +39,7 @@
 #include "susamune/ghost.hxx"
 #include "susamune/addresses.hxx"
 #include "SMS/System/Application.hxx"
+#include "SMS/System/CardManager.hxx"
 #include "SMS/System/MarDirector.hxx"
 #include "SMS/Manager/FlagManager.hxx"
 #include "SMS/Player/Mario.hxx"
@@ -81,7 +88,16 @@ struct State {
     Flags::Snapshot liveFlags;
     GhostSimulation::SettingsLease settingsLease;
     TFlagManager *flagOwner;
-    bool haveLiveFlags;
+    bool haveLiveFlags, compactReadValid;
+    unsigned pinnaFireGeneration;
+    I::ModeState compactReadMode;
+    bool viewerPaused, viewerStep, viewerBlocked, drawingHold;
+    u8 viewerPercent, viewerPreset, viewerPhase;
+    bool compacting;
+#if IS_EMULATOR
+    const unsigned char *memorySource;
+    bool archiveStorage;
+#endif
 };
 struct FileControl {
     GhostArena::Arena arena;
@@ -91,7 +107,7 @@ struct FileControl {
     L::Stream logical;
     M::Client maps;
     unsigned ticket;
-    bool configured;
+    bool configured, raceOwned;
 };
 constexpr unsigned kLogicalBase = MS_TRACE_BUFFER1_PPC + MS_TRACE_BUFFER_BYTES + 0x1000;
 static_assert(kLogicalBase + sizeof(L::Workspace) <= MS_TRACE_UPPER_PPC + MOONSHINE_GHOST_UPPER_SIZE,
@@ -135,10 +151,18 @@ bool fail(unsigned error, unsigned detail = 0) {
     if (!s.error) { s.error = error; s.detail = detail; }
     return false;
 }
-bool noCards() {
+bool safeCards(bool archiveStorage) {
     s32 bytes = 0, sector = 0;
+    // Slot A belongs to Sunshine. Only the separate mod archive may use B.
     return CARDProbeEx(0, &bytes, &sector) == CARD_ERROR_NOCARD &&
-           CARDProbeEx(1, &bytes, &sector) == CARD_ERROR_NOCARD;
+           (archiveStorage || CARDProbeEx(1, &bytes, &sector) == CARD_ERROR_NOCARD);
+}
+bool noCards() {
+#if IS_EMULATOR
+    return safeCards(s.archiveStorage);
+#else
+    return safeCards(false);
+#endif
 }
 __attribute__((noinline)) R::FeedResult consumeEvent() {
     const bool irq=OSDisableInterrupts();
@@ -206,8 +230,7 @@ bool pumpMemory() {
         F::Read request;
         if (!F::nextRead(s.reader, request) || request.offset > s.bytes || request.bytes > s.bytes - request.offset)
             return fail(401);
-        const unsigned source=s.bytes>MS_TRACE_BUFFER_BYTES?kDiagnosticImage:MS_TRACE_BUFFER1_PPC;
-        memcpy(request.destination, reinterpret_cast<const void *>(source + request.offset), request.bytes);
+        memcpy(request.destination, s.memorySource + request.offset, request.bytes);
         if (!F::acceptRead(s.reader, request.bytes)) return fail(300 + s.reader.error);
     }
 #else
@@ -269,17 +292,64 @@ bool apply(const D::Input &input, bool frozen, bool suppressed, bool setupResets
     const I::Error prepared = I::prepare(s.plan, input, policy);
     I::Controls control={frozen,suppressed,setupResetsMode,!s.replay.playedFrames};
     control.practiceHistory=((s.declaredRunFlags|s.replay.runFlags)&SUSAMUNE_GHOST_RUN_TAS)!=0;
-    control.haveHistory=(input.flags&D::kFrameInput)&&!setupResetsMode&&
-        PracticeSession::replayModeHistory(control.history.flags,control.history.stickTimer,control.history.disabledFrames);
+    if ((input.flags & D::kFrameInput) && !setupResetsMode) {
+        if (s.compacting) {
+            // The skipped guidebook never ran to update its pad mode history.
+            control.history = {input.pad.flags, input.pad.stickTimer, input.pad.disabledFrames};
+            control.haveHistory = true;
+        } else if (s.compactReadValid) {
+            control.history = s.compactReadMode;
+            control.haveHistory = true;
+        } else {
+            control.haveHistory = PracticeSession::replayModeHistory(
+                control.history.flags, control.history.stickTimer, control.history.disabledFrames);
+        }
+    }
     const I::Error applied = prepared == I::OK ? I::apply(s.borrow, s.plan, control) : prepared;
     R::inputApplied(s.replay, applied == I::OK);
     return applied == I::OK || fail(500 + applied);
 }
 }
 bool temporarySettings() { return enabled&&s.settingsLease.active; }
-bool busy() { return enabled && (s.active || s.haveLiveFlags || s.settingsLease.active || L::status(file.logical).pending || GhostReplayReport::pending()); }
+bool busy() { return enabled && (file.raceOwned || s.active || s.haveLiveFlags || s.settingsLease.active || L::status(file.logical).pending || GhostReplayReport::pending()); }
 bool active() { return enabled && s.active; }
-bool hooksActive() { return enabled && s.active && s.started && !s.error && !s.continuationApplying; }
+bool recordedFastText(unsigned scene) {
+    // Existing replays may have recorded the Chuckster stages with Fast Text on.
+    return active() && !s.error && s.settingsLease.active && s.replay.stage.scene == scene &&
+           s.replay.settings[GhostSimulation::EFFECTIVE_FAST_TEXT] != 0;
+}
+bool viewingPaused() { return active() && s.viewerPaused; }
+bool viewerWaiting() { return active() && s.viewerBlocked; }
+bool viewingPause(bool step) {
+    if (!active()) return false;
+    if (step && s.viewerPaused) {
+        s.viewerStep = true;
+    } else {
+        s.viewerPaused = step || !s.viewerPaused;
+        s.viewerStep = false;
+    }
+    return true;
+}
+unsigned viewingSpeed(bool preset) {
+    if (!active()) return 100;
+    if (!preset) return s.viewerPercent ? s.viewerPercent : 100;
+    if (s.viewerPreset) return s.viewerPreset;
+    const unsigned original = s.settingsLease.active ?
+        s.settingsLease.original[GhostSimulation::SLOWDOWN_PRESET] :
+        gSettings.get(SETTING_SLOWDOWN_PRESET);
+    return original && original <= 100 ? original : 50;
+}
+bool setViewingSpeed(unsigned percent, bool preset) {
+    if (!active() || percent < 1 || percent > 100) return false;
+    if (preset) {
+        s.viewerPreset = percent;
+    } else {
+        s.viewerPercent = percent;
+        s.viewerPhase = 100 - percent;
+    }
+    return true;
+}
+bool hooksActive() { return enabled && s.active && s.started && !s.error && !s.continuationApplying && !s.drawingHold; }
 bool inputState(SusamunePracticeInput &out) {
     if (!hooksActive() || !s.borrow.applications) return false;
     static_assert(sizeof(D::RawPad) == sizeof(out) &&
@@ -296,16 +366,18 @@ bool wantsRenderFeedback(){return enabled&&s.active&&(s.replay.stage.observation
 bool wantsWaterFeedback(){return enabled&&s.active&&(s.replay.stage.observations&4u);}
 bool wantsSpinFeedback(){return enabled&&s.active&&(s.replay.stage.observations&8u);}
 bool ready() { return enabled && s.active && !s.started && !s.error && s.decoderReady && s.replay.sealed && R::state(s.replay)==R::INITIALIZATION_READY; }
-bool arm(unsigned bytes) {
 #if IS_EMULATOR
-    if (StateSaveProbe::enabled() || GhostRecordingNative::fileBusy() || busy() || GhostTraceFlat::active() || !GhostMemory::ready() || GhostTrace::recording() || !noCards() || bytes < 96 || bytes > kDiagnosticBytes)
+static bool armMemory(const unsigned char *source, unsigned bytes, bool archiveStorage) {
+    lastStartError = 0;
+    if (!safeCards(archiveStorage)) { lastStartError = 6; return false; }
+    if (StateSaveProbe::enabled() || GhostRecordingNative::fileBusy() || busy() || GhostTraceFlat::active() || !GhostMemory::ready() || GhostTrace::recording() || !source || bytes < 96 || bytes > kDiagnosticBytes)
         return false;
     // Large private source images use only emulator RAM beyond the retail arena.
     if(bytes>MS_TRACE_BUFFER_BYTES&&
        (*reinterpret_cast<volatile const unsigned*>(0x80000028u)<0x02000000u||
         *reinterpret_cast<volatile const unsigned*>(0x800000f0u)!=0x01800000u))return false;
     const auto &box = *reinterpret_cast<volatile const MsTraceMailbox *>(MS_TRACE_CONTROL_PPC);
-    DCInvalidateRange(const_cast<MsTraceMailbox *>(&box), sizeof(box));
+    if (!archiveStorage) DCInvalidateRange(const_cast<MsTraceMailbox *>(&box), sizeof(box));
     if (box.request.sequence != box.response.ackRequest ||
         (box.response.phase != MS_TRACE_IDLE && box.response.phase != MS_TRACE_SAVED && box.response.phase != MS_TRACE_DISCARDED))
         return false;
@@ -313,34 +385,67 @@ bool arm(unsigned bytes) {
     if (!enabled) memset(&file,0,sizeof(file));
     memset(&s, 0, sizeof(s)); enabled = true;
     s.magic = kMagic; s.bytes = bytes; s.token = token ? token : 1;
+    s.memorySource = source;
+    s.archiveStorage = archiveStorage;
     if (!F::begin(s.reader, bytes, reinterpret_cast<void *>(MS_TRACE_BUFFER0_PPC), MS_TRACE_BUFFER_BYTES,
                   reinterpret_cast<void *>(kPackedBase), 0x4000) || !pump()) return false;
     R::InitialView initial;
     if (!R::initialView(s.replay, initial)) return fail(402);
     if(!captureFlags())return fail(418);
-    const unsigned char *source=reinterpret_cast<const unsigned char*>(bytes>MS_TRACE_BUFFER_BYTES?kDiagnosticImage:MS_TRACE_BUFFER1_PPC);
     s.fileNonce=MsReplayReportGet(source+16);s.fileRun=s.reader.run;
     s.active = true;
     return true;
+}
+bool armSaved(const void *source, unsigned bytes) {
+    const unsigned address = reinterpret_cast<unsigned>(source);
+    if (address < DolphinTrace::kImageBase || address >= DolphinTrace::kImageBase + DolphinTrace::kImageCapacity ||
+        bytes > DolphinTrace::kImageBase + DolphinTrace::kImageCapacity - address) return false;
+    return armMemory(static_cast<const unsigned char *>(source), bytes, true);
+}
+#endif
+bool arm(unsigned bytes) {
+#if IS_EMULATOR
+    const auto *source = reinterpret_cast<const unsigned char *>(bytes > MS_TRACE_BUFFER_BYTES ? kDiagnosticImage : MS_TRACE_BUFFER1_PPC);
+    return armMemory(source, bytes, false);
 #else
     (void)bytes;return false;
 #endif
 }
 unsigned startError() {return lastStartError;}
+static unsigned configureFileControls(unsigned boot) {
+    if(!enabled) {memset(&s,0,sizeof(s));memset(&file,0,sizeof(file));enabled=true;}
+    if(!file.configured) {
+        if(!GhostTraceStreamNative::configure(file.context,file.transport,file.arena,boot))return 8;
+        if(!M::configureNative(file.maps,boot))return 9;
+        file.configured=true;
+    }
+    return file.context.nonce!=boot?10:0;
+}
+#if !IS_EMULATOR
+WiiGhostRace::Controls *borrowRaceControls(void *storage) {
+    unsigned boot;
+    if (!storage || busy() || GhostTrace::recording() || GhostTraceFlat::active() ||
+        GhostRecordingNative::fileBusy() || !GhostTrace::backendIdentity(boot) ||
+        !GhostTraceStreamNative::idleWriter(boot) || configureFileControls(boot)) return nullptr;
+    auto &plan = *reinterpret_cast<L::Segment *>(kLogicalBase);
+    file.raceOwned = true;
+    return new (storage) WiiGhostRace::Controls{file.logical, plan, file.maps, file.stream, file.transport};
+}
+bool returnRaceControls() {
+    if (!file.raceOwned || L::status(file.logical).pending || L::status(file.logical).borrowed) return false;
+    file.raceOwned = false;
+    return true;
+}
+#endif
 bool armFile(unsigned nonce,unsigned run,unsigned region) {
     unsigned boot=0;
     lastStartError=StateSaveProbe::enabled()?1:GhostRecordingNative::fileBusy()?12:busy()?2:GhostTraceFlat::active()?3:
         !GhostMemory::ready()?4:GhostTrace::recording()?5:!noCards()?6:!GhostTrace::backendIdentity(boot)?7:0;
     if(lastStartError)return false;
-    if(!enabled) {memset(&s,0,sizeof(s));memset(&file,0,sizeof(file));enabled=true;}
-    if(!file.configured) {
-        if(!GhostTraceStreamNative::configure(file.context,file.transport,file.arena,boot)){lastStartError=8;return false;}
-        if(!M::configureNative(file.maps,boot)){lastStartError=9;return false;}
-        file.configured=true;
-    }
+    if ((lastStartError = configureFileControls(boot))) return false;
     auto &work=*reinterpret_cast<L::Workspace*>(kLogicalBase);
     const L::Plan plan={work.segments,L::kMaxSegments,work.hash,L::kMaxHashSlots,0};
-    if(file.context.nonce!=boot || !L::open(file.logical,plan,file.maps,file.stream,file.transport,0,{nonce,run,region},
+    if(!L::open(file.logical,plan,file.maps,file.stream,file.transport,0,{nonce,run,region},
         *reinterpret_cast<volatile const unsigned *>(0x80000000u),R::kRequiredCapabilities)){lastStartError=10;return false;}
     const unsigned token=s.token+1;memset(&s,0,sizeof(s));
     s.magic=kMagic;s.token=token?token:1;s.active=s.streaming=true;s.fileNonce=nonce;s.fileRun=run;file.ticket=0;
@@ -396,7 +501,7 @@ void saveFailure() {
     s.reported=GhostReplayReport::submit(bytes,s.fileNonce,s.fileRun);
 }
 void stop() {
-    if (!enabled) return;
+    if (!enabled || file.raceOwned) return;
     if(!s.error&&s.flagsDeclared&&(s.replay.stage.observations&2u)&&R::state(s.replay)==R::COMPLETE&&
        ((s.declaredRunFlags^s.replay.runFlags)&SUSAMUNE_GHOST_RUN_TAS))fail(421);
     saveFailure();
@@ -478,14 +583,46 @@ void afterWorldDraw() {
         if (result != I::OK && result != I::STALE_OWNER) fail(500 + result);
     }
 }
+namespace {
+void adoptSourceProvenance() {
+    if(!s.decoderReady)return;
+    const unsigned headerFlags=s.streaming?L::runFlags(file.logical):MsTraceGet(s.reader.header+36);
+    if(!s.streaming&&MsTraceGet(s.reader.header+40)==MS_TRACE_PROVENANCE_TAG&&
+       !setSourceRunFlags(headerFlags))fail(421);
+    const unsigned sourceFlags=s.replay.runFlags|headerFlags;
+    if(s.flagsDeclared&&(sourceFlags&SUSAMUNE_GHOST_RUN_TAS)&&!(s.declaredRunFlags&SUSAMUNE_GHOST_RUN_TAS))fail(421);
+    if((sourceFlags|s.declaredRunFlags)&SUSAMUNE_GHOST_RUN_TAS)ReplaySession::markSourceTas();
+}
+bool pumpBoundary() {
+    if(!pump())return false;
+    adoptSourceProvenance();
+    if(!s.started||!s.replay.initialized||s.replay.sealed||s.sourceEnded||s.error)return !s.error;
+    // Returning through gameLoop advances the fader/audio tail without a replay frame.
+    const unsigned began=OSGetTick();const OSTime beganTime=OSGetTime();
+    TMarDirector *const owner=RetailInput::stageDirector();
+    OSStopwatch *const watch=owner&&owner->_260?&owner->mStopwatch:nullptr;
+    const OSTime watchStart=watch?watch->mLast:0;
+    const bool watchActive=watch&&watch->mActive;
+    while(!s.replay.sealed&&!s.sourceEnded&&!s.error&&s.replay.initialized) {
+        if(!pump())break;
+        if(OSGetTick()-began>OSSecondsToTicks(5)){fail(415,2);break;}
+        OSYieldThread();
+    }
+    if(watchActive&&owner==RetailInput::stageDirector()&&watch->mActive&&watch->mLast==watchStart)
+        watch->mLast+=OSGetTime()-beganTime;
+    adoptSourceProvenance();
+    return !s.error;
+}
+}
 void beforeFrame() {
+    if (active()) s.compactReadValid = s.viewerBlocked = false;
     if(enabled&&s.active&&!s.error&&!ReplaySession::advance()){fail(420);return;}
     if(!enabled)return;
     if(!s.active||s.error) {
         restoreFlags();
         if(OSIsThreadTerminated(&gSetupThread))GhostSimulation::restoreSettings(s.settingsLease);
     }
-    if(s.streaming || L::status(file.logical).pending)L::poll(file.logical,8);
+    if(!file.raceOwned && (s.streaming || L::status(file.logical).pending))L::poll(file.logical,8);
     if(!s.active)return;
     if(s.error){stop();return;}
     const unsigned physical=JUTGamePad::mPadStatus[0].mButton;
@@ -494,30 +631,7 @@ void beforeFrame() {
     const bool irq=OSDisableInterrupts();
     if(s.started && s.replay.running && !R::endFrame(s.replay,false,false))fail(100+s.replay.error,s.replay.detail);
     OSRestoreInterrupts(irq);
-    if(!s.error)pump();
-    if(s.decoderReady) {
-        const unsigned headerFlags=s.streaming?L::runFlags(file.logical):MsTraceGet(s.reader.header+36);
-        if(!s.streaming&&MsTraceGet(s.reader.header+40)==MS_TRACE_PROVENANCE_TAG&&
-           !setSourceRunFlags(headerFlags))fail(421);
-        const unsigned sourceFlags=s.replay.runFlags|headerFlags;
-        if(s.flagsDeclared&&(sourceFlags&SUSAMUNE_GHOST_RUN_TAS)&&!(s.declaredRunFlags&SUSAMUNE_GHOST_RUN_TAS))fail(421);
-        if((sourceFlags|s.declaredRunFlags)&SUSAMUNE_GHOST_RUN_TAS)ReplaySession::markSourceTas();
-    }
-    if(s.started&&s.replay.initialized&&!s.replay.sealed&&!s.sourceEnded&&!s.error) {
-        // Returning through gameLoop would advance its fader/audio tail without a replay frame.
-        const unsigned began=OSGetTick();const OSTime beganTime=OSGetTime();
-        TMarDirector *owner=RetailInput::stageDirector();
-        OSStopwatch *watch=owner&&owner->_260?&owner->mStopwatch:nullptr;
-        const OSTime watchStart=watch?watch->mLast:0;
-        const bool watchActive=watch&&watch->mActive;
-        while(!s.replay.sealed&&!s.sourceEnded&&!s.error&&s.replay.initialized) {
-            if(!pump())break;
-            if(OSGetTick()-began>OSSecondsToTicks(5)){fail(415,2);break;}
-            OSYieldThread();
-        }
-        if(watchActive&&owner==RetailInput::stageDirector()&&watch->mActive&&watch->mLast==watchStart)
-            watch->mLast+=OSGetTime()-beganTime;
-    }
+    if(!s.error)pumpBoundary();
     if(ready() && s.startEntry) {
         if(gSettings.saveState()==SETTINGS_SAVE_PENDING)return;
         const unsigned start=s.startEntry;s.startEntry=0;
@@ -539,11 +653,109 @@ void beforeFrame() {
     ILing::invalidateForAssist();Records::invalidateAttempt();Ghost::invalidateForAssist();
     if(!s.error && R::state(s.replay)==R::COMPLETE)stop();
 }
+namespace {
+bool viewerStageReady() {
+    const auto *director = RetailInput::stageDirector();
+    return director && director->mCurState == TMarDirector::STATE_NORMAL &&
+        OSIsThreadTerminated(&gSetupThread) && LevelWarp::readyForOnlineRace();
+}
+
+void restorePreReadMode() {
+    I::ModeState prior;
+    if (!PracticeSession::replayModeHistory(prior.flags, prior.stickTimer, prior.disabledFrames))
+        return;
+    auto *pad = gpApplication.mGamePads[0];
+    memcpy(&pad->mState, &prior.flags, sizeof(prior.flags));
+    pad->_E4 = prior.stickTimer;
+    pad->_E8 = prior.disabledFrames;
+}
+}
+
+bool takeOver() {
+    if (!hooksActive() || !s.viewerBlocked || !s.replay.playedFrames ||
+        s.replay.running || s.borrow.active || !viewerStageReady() ||
+        !gpMarioOriginal || gpMarDirector->mDemoState ||
+        !PracticeSession::available() || (gpCardManager && gpCardManager->mMounted) || !noCards())
+        return false;
+    ReplaySession::takeOver();
+    GhostRecordingNative::cancelWatch();
+    if (s.active) stop();
+    PracticeSession::pauseForCheckpoint();
+    PracticeSession::stripShortcutButtons(JUTGamePad::A | JUTGamePad::START);
+    gBinds.suppressUntilRelease();
+    return true;
+}
+
+void beginViewerFrame(bool modalOwnsInput) {
+    if (!hooksActive()) return;
+    const bool slowed = s.viewerPercent && s.viewerPercent < 100;
+    if ((!modalOwnsInput && !s.viewerPaused && !slowed) || !viewerStageReady()) return;
+    if (modalOwnsInput) {
+        s.viewerBlocked = true;
+    } else if (s.viewerPaused) {
+        s.viewerBlocked = !s.viewerStep;
+    } else {
+        const unsigned phase = s.viewerPhase + s.viewerPercent;
+        s.viewerBlocked = phase < 100;
+        s.viewerPhase = s.viewerBlocked ? phase : phase - 100;
+    }
+    if (s.viewerBlocked) restorePreReadMode();
+}
+
 void observeFrame() {
     if (!hooksActive()) return;
+    auto *scratch=reinterpret_cast<unsigned *>(MS_TRACE_BUFFER1_PPC + MS_TRACE_BUFFER_BYTES);
+    const auto &startup=s.replay.pinnaFireStartup;
+    if(startup.generation && startup.generation==s.replay.stage.generation && s.pinnaFireGeneration!=s.generation) {
+        const auto *director=RetailInput::stageDirector();
+        if(director&&director->_260&&OSIsThreadTerminated(&gSetupThread)) {
+            if(!GhostWorldWitness::restorePinnaFireStartup(reinterpret_cast<unsigned>(gpConductor),scratch,1024,startup)) {
+                fail(424,s.replay.stage.scene);return;
+            }
+            s.pinnaFireGeneration=s.generation;
+        }
+    }
     unsigned char sample[64];GhostTrace::visualSample(sample);
-    s.observedWorld = GhostTrace::worldSample(reinterpret_cast<unsigned *>(MS_TRACE_BUFFER1_PPC + MS_TRACE_BUFFER_BYTES), 1024);
+    s.observedWorld = GhostTrace::worldSample(scratch,1024);
     if (!D::decodeVisual(s.decoder, sample, sizeof(sample), s.observedVisual)) fail(408);
+}
+void compactCadence() {
+    if (!hooksActive() || s.viewerBlocked || s.borrow.active || !R::isolatedPracticeHold(s.replay) ||
+        !viewerStageReady() || s.replay.settings[GhostSimulation::FREE_CAMERA_ACTIVE]) return;
+    const unsigned started = OSGetTick();
+    while (R::isolatedPracticeHold(s.replay)) {
+        if(s.replay.frame.rngSeed!=*reinterpret_cast<volatile const unsigned*>(SUSAMUNE_ADDR_LIBC_RAND_SEED))break;
+        // Validate the frozen frame against the same world sample and consume its
+        // controller borrow. No movement, spin, RNG or transition is elided.
+        const bool suppressed = (s.replay.boundary.flags & D::kInputSuppressed) != 0;
+        s.compacting = true;
+        const bool advanced = beforeDirect(true, suppressed, TMarDirector::STATE_NORMAL);
+        s.compacting = false;
+        if (!advanced) return;
+        const I::Error mode = I::finishPracticeHold(s.borrow);
+        if (mode != I::OK) { fail(500 + mode); return; }
+        afterWorldDraw();
+        const bool irq=OSDisableInterrupts();
+        const bool ended=R::endFrame(s.replay,false,false);
+        OSRestoreInterrupts(irq);
+        if(!ended){fail(100+s.replay.error,s.replay.detail);return;}
+        if(!pumpBoundary())return;
+        // Give long idle runs back to the display without playing a source hold
+        // or spending the viewer's one queued step.
+        if (R::isolatedPracticeHold(s.replay) && OSGetTick() - started >= OSMillisecondsToTicks(24)) {
+            s.viewerBlocked = true;
+            return;
+        }
+        // The outer loop normally updates controller meanings before onUpdate.
+        // We owe the next boundary that update after restoring a held frame.
+        auto *pad = gpApplication.mGamePads[0];
+        auto *flags = reinterpret_cast<u8 *>(&pad->mState);
+        s.compactReadMode = {static_cast<u16>((flags[0] << 8) | flags[1]),
+                             static_cast<s16>(pad->_E4), static_cast<int>(pad->_E8)};
+        s.compactReadValid = true;
+        pad->updateMeaning();
+        flags[1] |= 0x40u;
+    }
 }
 unsigned controls() {
     if(!hooksActive()||!s.replay.sealed)return 0;
@@ -557,7 +769,8 @@ bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
     if (s.error) {s.waitReason=0x20;return false;}
     s.waitReason=0x30;
     if (R::state(s.replay) == R::COMPLETE) { stop(); return true; }
-    if (!noCards()) return fail(407);
+    if (s.viewerBlocked) { s.waitReason = 0x200; return false; }
+    if (!s.compactReadValid && !noCards()) return fail(407);
     // A live overlay can pause playback, without consuming its next recorded input.
     s.waitReason=0x40;
     const unsigned actualControls=(frozen?1u:0u)|(suppressed?2u:0u),expectedControls=controls()&3u;
@@ -567,6 +780,10 @@ bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
         (unsigned(gpApplication.mCurrentScene.mAreaID) << 8) | gpApplication.mCurrentScene.mEpisodeID,
         unsigned(gpApplication.mContext), directorState,
         director && director->_260, director && OSIsThreadTerminated(&gSetupThread), &s.observedVisual, &s.observedWorld};
+#if IS_EMULATOR
+    if (gpMarioOriginal)
+        native.rngSeed = reinterpret_cast<volatile const unsigned *>(SUSAMUNE_ADDR_LIBC_RAND_SEED);
+#endif
     R::FrameView frame;
     s.waitReason=0x50;
     const R::Advance result = R::beginFrame(s.replay, native, frame);
@@ -582,6 +799,13 @@ bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
         visualStatus(reinterpret_cast<unsigned*>(MS_TRACE_CONTROL_PPC+0x3080));
         return false;
     }
+#if IS_EMULATOR
+    if (frame.alignPosition && gpMarioOriginal) {
+        gpMarioOriginal->mTranslation.x = frame.visual->x;
+        gpMarioOriginal->mTranslation.y = frame.visual->y;
+        gpMarioOriginal->mTranslation.z = frame.visual->z;
+    }
+#endif
     s.ordinal = 0;
     I::Targets targets = {gpApplication.mGamePads[0], nullptr,
         &JUTGamePad::mPadButton[0], &JUTGamePad::mPadMStick[0], &JUTGamePad::mPadSStick[0]};
@@ -591,7 +815,46 @@ bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
     s.waitReason=0x70;
     const bool applied=apply(*frame.boundary, frozen, suppressed,
         native.directorState==0&&!native.setupComplete&&native.setupTerminated);
+    if (applied && !frozen) s.viewerStep = false;
     s.waitReason=applied?0x80:0x90;return applied;
+}
+void drawHeldStage(TMarDirector *director, unsigned priorState) {
+    if (!director || !director->_260 || priorState != TMarDirector::STATE_NORMAL ||
+        !hooksActive() || s.replay.running) return;
+
+    // Retail's paused director still updates pad history and counts ticks.
+    // Keep both changes outside the replay's next input boundary.
+    auto *pads = reinterpret_cast<unsigned char *>(MS_TRACE_BUFFER1_PPC + MS_TRACE_BUFFER_BYTES);
+    static_assert(4 * sizeof(TMarioGamePad) <= 0x1000, "held pads fit the idle world scratch");
+    for (unsigned i = 0; i < 4; ++i) {
+        if (auto *pad = gpApplication.mGamePads[i])
+            memcpy(pads + i * sizeof(*pad), static_cast<const void *>(pad), sizeof(*pad));
+    }
+    auto &seed = *reinterpret_cast<unsigned *>(SUSAMUNE_ADDR_LIBC_RAND_SEED);
+    const unsigned priorSeed = seed;
+    const auto gameState = director->mGameState;
+    const auto budget = director->mTickBudget;
+    const auto tick = director->unk5C;
+    const auto state = director->mCurState;
+    director->mCurState = TMarDirector::STATE_STAGE_EXIT_2;
+    s.drawingHold = true;
+    PracticeSession::drawReplayHold();
+    s.drawingHold = false;
+    director->mCurState = state;
+    director->unk5C = tick;
+    director->mTickBudget = budget;
+    director->mGameState = gameState;
+    seed = priorSeed;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (auto *pad = gpApplication.mGamePads[i])
+            memcpy(static_cast<void *>(pad), pads + i * sizeof(*pad), sizeof(*pad));
+    }
+}
+
+void afterDirect() {
+    if (!(controls() & 4u) || !s.replay.running) return;
+    const I::Error result = I::finishPracticeHold(s.borrow);
+    if (result != I::OK) fail(500 + result);
 }
 void movement(TMario *mario, unsigned cue) {
     if (!hooksActive() || !(cue & 1u) || mario != gpMarioOriginal) return;

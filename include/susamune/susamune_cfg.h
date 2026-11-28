@@ -804,7 +804,7 @@ struct SusamuneProgressFile {
     (SUSAMUNE_STAGE_PLAYLIST_BUILTIN_COUNT + SUSAMUNE_STAGE_PLAYLIST_COUNT)
 #define SUSAMUNE_STAGE_PLAYLIST_REGION_COUNT 3u
 #define SUSAMUNE_STAGE_PLAYLIST_CAPACITY   120u
-#define SUSAMUNE_STAGE_PLAYLIST_ROUTE_COUNT 132u
+#define SUSAMUNE_STAGE_PLAYLIST_ROUTE_COUNT 134u
 #define SUSAMUNE_STAGE_PLAYLIST_ACTION_BYTES \
     (SUSAMUNE_STAGE_PLAYLIST_CAPACITY / 8u)
 #define SUSAMUNE_STAGE_PLAYLIST_ACTION_SCHEMA 1u
@@ -839,7 +839,7 @@ struct SusamuneStagePlaylistsCfg {
     unsigned char entries[SUSAMUNE_STAGE_PLAYLIST_COUNT]
                          [SUSAMUNE_STAGE_PLAYLIST_CAPACITY];
     // A set bit is interpreted from its route id: B1 expects B2, G1 expects
-    // G8, and PV5 suppresses Fast Text. Actions remain position-owned.
+    // G8. The historical PV5 bit keeps existing route identity stable.
     unsigned char actions[SUSAMUNE_STAGE_PLAYLIST_COUNT]
                          [SUSAMUNE_STAGE_PLAYLIST_ACTION_BYTES];
     // Incremented on every custom-slot overwrite, including identical data.
@@ -1501,6 +1501,10 @@ struct SusamuneOnlineContacts {
     unsigned char reserved[28];
     struct SusamuneOnlineContact rows[SUSAMUNE_ONLINE_CONTACTS_COUNT];
 };
+#if IS_EMULATOR
+#define SUSAMUNE_DOLPHIN_CONTACTS_LIVE ((struct SusamuneOnlineContacts *)SUSAMUNE_DOLPHIN_CONTACTS_LIVE_PPC_BASE)
+typedef char susamune_dolphin_contacts_size[(sizeof(struct SusamuneOnlineContacts) == SUSAMUNE_DOLPHIN_CONTACTS_SIZE) ? 1 : -1];
+#endif
 #define SUSAMUNE_ONLINE_CONTACTS_PHYS_PTR ((struct SusamuneOnlineContacts *)(SUSAMUNE_MEM2_CFG_PHYS_BASE + SUSAMUNE_ONLINE_CONTACTS_OFFSET))
 #define SUSAMUNE_ONLINE_CONTACTS_PPC_PTR ((struct SusamuneOnlineContacts *)(SUSAMUNE_MEM2_CFG_PPC_BASE + SUSAMUNE_ONLINE_CONTACTS_OFFSET))
 typedef char susamune_contacts_gap[(SUSAMUNE_ONLINE_NAME_CFG_OFFSET + sizeof(struct SusamuneOnlineNameCfg) == SUSAMUNE_ONLINE_CONTACTS_OFFSET && SUSAMUNE_ONLINE_CONTACTS_OFFSET + sizeof(struct SusamuneOnlineContacts) == SUSAMUNE_PROGRESS_CFG_OFFSET) ? 1 : -1];

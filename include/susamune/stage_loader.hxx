@@ -49,6 +49,8 @@ bool onlinePlaylistActive();
 #endif
 bool loadCustomPlaylist(int slot);
 bool saveCustomPlaylist(int slot);
+bool renameCustomPlaylist(int slot, const char *name);
+void customPlaylistName(int slot, char *name, u32 capacity);
 bool customPlaylistsAvailable();
 bool customPlaylistSavePending();
 int customPlaylistEntryCount(int slot);
@@ -69,8 +71,6 @@ bool resultPending();
 // Also covers the bounded gap between Sunshine publishing a Shine event and
 // ILing consuming its exact result. This gates departures, not general input.
 bool departureResultPending();
-// Preset-only action overlay. The persisted Fast Text preference is untouched.
-bool fastTextSuppressed();
 // Fast Any% starts at each course entrance; standalone IL starts stay exact.
 bool fastAnyStart(int entry);
 // True only while the active playlist item deliberately credits a different
@@ -93,6 +93,8 @@ bool copyDeathRetryDest(LevelWarp::Dest *out);
 
 void update();
 void draw(Menu *menu);
+// A missing prior split is SUSAMUNE_STAGE_PLAYLIST_BEST_UNSET.
+bool shineDelta(u32 &currentQf, u32 &priorQf, bool &gold);
 
 // ILing owns attempt identity and reports only exact catalogue routes here.
 void onILAttemptStarted(int entry, bool continuation = false);

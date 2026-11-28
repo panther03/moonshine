@@ -1,19 +1,8 @@
 # Moonshine — a Super Mario Sunshine practice mod
 
-> **Current beta source: Moonshine 3.0.0 Timewarp PR79.**
-> Use Wii for MSGT recording, Save Latest, and full-world Watch.
-> The Dolphin beta runs in standard Dolphin.
+**3.0.0 Timewarp** adds full-world ghost replays, Delfino Ghosts sharing and live online races across Wii and Dolphin. See the [downloads](https://github.com/panther03/moonshine/releases/tag/V3.0.0), [English guide](doc/guide-en.md), [日本語ガイド](doc/guide-ja.md) and [release notes](doc/release-notes-v3.0.0.md).
 
-Contributing to the 3.0.0 development branch? Start with
-[the contributor guide](CONTRIBUTING.md) and [subsystem map](doc/architecture.md).
-PR27 and later use `scripts/release_prerelease.py --prototype N` instead of
-copying a new release script.
-
-**V2.3.1 — Frame By Frame** improves free camera with optional smoothing,
-adds HSL colour controls and fixes savestate and file-select issues.
-Settings and practice files now live together in `/Moonshine data`.
-See the [English guide](doc/guide-en.md), [日本語ガイド](doc/guide-ja.md),
-and [release notes](doc/release-notes-v2.3.1.md).
+For development, see the [contributor guide](CONTRIBUTING.md) and [subsystem map](doc/architecture.md).
 
 It implements most of the [GCT generator](https://gct.zint.ch/) practice codes, adds emulator-like savestates to console (Wii through Nintendont), and more. It supports JP 1.0, US, and PAL versions. Vibe coded software, use at your own risk.
 
@@ -47,9 +36,9 @@ Features:
 
 ### Console (wii)
 
-Choose `Moonshine_ENGLISH-MENUS_Launcher_V2.3.1_US-PAL-JP.zip` for
+Choose `Moonshine_ENGLISH-MENUS_Launcher_V3.0.0_US-PAL-JP.zip` for
 **English Moonshine menus on US, PAL or JP Sunshine**. The separate
-`Moonshine_JAPANESE-MENUS_Launcher_V2.3.1_US-PAL-JP.zip` selects the
+`Moonshine_JAPANESE-MENUS_Launcher_V3.0.0_US-PAL-JP.zip` selects the
 Japanese launcher and Japanese Moonshine menus when playing JP Sunshine.
 Both downloads support all three game regions. Copy its `apps` folder to the SD root, so the launcher is at
 `/apps/moonshine_launcher/boot.dol`. It lets you select JP, US or PAL Sunshine
@@ -67,12 +56,10 @@ rename it to `apps/moonshine_launcher` first to avoid a duplicate Homebrew
 Channel entry. Keep your settings, records, ghosts, achievements and playlists.
 On first launch, existing Moonshine files move into `/Moonshine data`.
 Older states and TAS projects need their matching build; make fresh ones
-for V2.3.1.
+for this release.
 
 Put `background.png` and optional `bgm.mp3` in `/Moonshine data/theme`.
-The launcher creates missing folders. The **日本語版** ZIP includes an optional
-flag background at that location; skip it to keep your existing theme.
-The English ZIP supplies no theme.
+The launcher creates missing folders. Keep your existing theme when updating.
 
 Settings and binds are stored per region in `/Moonshine data/moonshine.ini`, in `[settings_jp]` / `[binds_jp]` sections and their `us` / `pal` counterparts.
 
@@ -81,9 +68,9 @@ See [the folder guide](doc/guide-en.md#your-data-folder) for file locations.
 
 ### Emulator
 
-Choose `Moonshine_ENGLISH-MENUS_Dolphin_V2.3.1_US-PAL-JP.zip` for English
+Choose `Moonshine_ENGLISH-MENUS_Dolphin_V3.0.0_US-PAL-JP.zip` for English
 Moonshine menus on **US, PAL or JP**, or
-`Moonshine_JAPANESE-MENUS_Dolphin_V2.3.1_JP.zip` for Japanese menus on JP.
+`Moonshine_JAPANESE-MENUS_Dolphin_V3.0.0_JP.zip` for Japanese menus on JP.
 Apply its matching BPS to a clean
 ISO with a BPS patcher such as
 [Floating IPS](https://github.com/Alcaro/Flips/releases). The patch verifies
@@ -95,9 +82,8 @@ the source image before writing the Moonshine ISO.
 | US (`GMSE01`) | `moonshine_us.bps` | `771AD977` | `0C6D2EDAE9FDF40DFC410FF1623E4119` |
 | PAL (`GMSP01`) | `moonshine_pal.bps` | `4C1D3641` | `72C4860D8555D5E790628E348ABC244D` |
 
-The Japanese Dolphin download contains `moonshine_jp_ja.bps` for JP Sunshine.
-The English JP patch keeps Moonshine menus English. SD state and TAS file
-menus require the Wii launcher; Dolphin still has the three memory slots.
+The Japanese Dolphin download contains the Japanese `moonshine_jp.bps` for JP Sunshine.
+The English JP patch keeps Moonshine menus English. Follow the Dolphin ZIP’s setup instructions and give Moonshine a memory card in Slot B for persistent data.
 
 > [!IMPORTANT]
 > Saving and loading the goop with savestates is broken in Dolphin unless 'Texture Cache Accuracy' it set to Safe. You can find this option in the 'Hacks' tab of 'Graphics' in the game's config:

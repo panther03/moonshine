@@ -20,6 +20,8 @@ class PausedWarpTests(unittest.TestCase):
 using u8=unsigned char;
 int events, moves; bool ready, pending, busy;
 int traceGate;bool traceEnabled;
+enum { MS_LOAD_KICK=2 };
+namespace LoadingTrace {void mark(unsigned,unsigned){}}
 struct Dest{unsigned char area,episode;};Dest sDest;bool sArmStartedIL;
 namespace GhostWorldRuntime {bool active(){return false;}bool permitsStartWarp(unsigned){return false;}void stop(){}}
 namespace GhostRecording {enum Gate{DEPART_READY,DEPART_WAIT,DEPART_REFUSED};bool enabled(){return traceEnabled;}const char*statusText(){return "test";}}

@@ -10,6 +10,7 @@
 
 ## Scratch
 
+- [x] Plaza ILs: use Start for the starting position and Z for the Plaza state.
 - [ ] probably have a separate way to control default settings rather than autosaving? and rather than pressing a button to just save the current
     - A bit problematic to deal with because we _sorta_ need two different settings structs, and I dont want that, so we have to be more clever
 - [ ] Input tracing feature. Needs planning.

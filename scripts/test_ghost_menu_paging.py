@@ -25,7 +25,7 @@ class GhostMenuPagingTests(unittest.TestCase):
             "static bool captureRef(", "static bool refStillValid(",
             "static bool sameRef(", "static bool loadRef(",
             "static bool copyRefName(", "static int selectionRow(",
-            "bool onPageRow() const", "void changePage("))
+            "bool onPageRow() const", "void changePage(", "static bool drawUploadProgress("))
         rows = function(text, "enum {\n        RANGE_SIZE") + ";"
         ref = function(text, "struct GhostRef") + ";"
         shim = r'''
@@ -38,6 +38,9 @@ namespace GhostStorage {
 struct Identity {u32 id,generation;u8 flags,profile;char name[48];};
 static u32 first[2],totals[2],requested,loaded[2];static bool requestImported;
 static SusamuneGhostSlotInfo info={1};
+static int percent;
+int uploadProgress(){return percent;}
+bool canRace(const SusamuneGhostSlotInfo &s){return (s.flags & SUSAMUNE_GHOST_SLOT_PRESENT)!=0;}
 const SusamuneGhostSlotInfo *slot(int row){return row>=0&&row<16?&info:0;}
 const SusamuneGhostSlotInfo *importedSlot(int row){return slot(row);}
 bool copyIdentity(bool imported,int row,Identity *out){
@@ -53,7 +56,25 @@ u32 totalCount(bool imported){return totals[imported];}
 u32 pageOffset(bool imported){return first[imported];}
 bool refreshPage(bool imported,u32 offset){requestImported=imported;requested=offset;return true;}
 }
-struct Menu {void toast(const char*){}};
+constexpr int ROW_H = 24;
+int cRowDim(){return 1;}
+int cValue(){return 2;}
+struct Menu {
+    int drawn{}, track{}, fill{}, shown{};
+    void toast(const char*){}
+    void fillMenuBox(int,int,int width,int,int color){(color==1 ? track : fill)=width;}
+};
+static void drawValueRow(Menu *menu,int,int,int,const char*,const char *value,bool,bool,bool){
+    ++menu->drawn;
+    menu->shown = *value ? 0 : -1;
+    while (*value >= '0' && *value <= '9') menu->shown = menu->shown * 10 + *value++ - '0';
+}
+static void snprintf(char *value,unsigned,const char*,int percent) {
+    if (percent==100) {*value++='1';*value++='0';}
+    else if (percent>=10) *value++=char('0'+percent/10);
+    *value++=char('0'+percent%10);*value++='%';*value=0;
+}
+
 '''
         body = r'''
 class GhostsTab {
@@ -88,6 +109,12 @@ extern "C" __declspec(dllexport) u32 turnPage(int imported,u32 total,u32 offset,
 }
 extern "C" __declspec(dllexport) int selection(int n){return GhostsTab::selectionRow(n);}
 extern "C" __declspec(dllexport) int selections(){return GhostsTab::SELECTION_COUNT;}
+extern "C" __declspec(dllexport) int progressPanel(int percent,int *out){
+    GhostStorage::percent=percent;
+    Menu menu;const bool active=GhostsTab::drawUploadProgress(&menu,20,60,416);
+    out[0]=menu.drawn;out[1]=menu.track;out[2]=menu.fill;out[3]=menu.shown;
+    return active;
+}
 '''.replace("ROWS", rows).replace("REF", ref).replace("METHODS", methods)
         cls.folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.folder.cleanup)
@@ -101,6 +128,7 @@ extern "C" __declspec(dllexport) int selections(){return GhostsTab::SELECTION_CO
         cls.addClassCleanup(lambda: C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
         cls.lib.turnPage.argtypes = [C.c_int, C.c_uint, C.c_uint, C.c_int, C.POINTER(C.c_int)]
         cls.lib.turnPage.restype = C.c_uint
+        cls.lib.progressPanel.argtypes = [C.c_int, C.POINTER(C.c_int)]
 
     def test_watch_two_retains_first_file_after_browsing_another_page(self):
         for imported in (0, 1):
@@ -121,6 +149,16 @@ extern "C" __declspec(dllexport) int selections(){return GhostsTab::SELECTION_CO
                 self.assertEqual(self.lib.turnPage(imported, total, current, direction,
                                                    C.byref(destination)), expected)
                 self.assertEqual(destination.value, imported)
+
+    def test_upload_panel_shows_only_measured_progress_and_hides_when_idle(self):
+        results = { -2: (0, [0, 0, 0, 0]), -1: (1, [1, 0, 0, -1]),
+                    0: (1, [1, 400, 0, 0]), 55: (1, [1, 400, 220, 55]),
+                    100: (1, [1, 400, 400, 100]) }
+        for percent, (active, expected) in results.items():
+            with self.subTest(percent=percent):
+                output = (C.c_int * 4)()
+                self.assertEqual(self.lib.progressPanel(percent, output), active)
+                self.assertEqual(list(output), expected)
 
     def test_each_selectable_row_has_a_unique_ordered_display_row(self):
         rows = [self.lib.selection(i) for i in range(self.lib.selections())]

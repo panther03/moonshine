@@ -108,10 +108,11 @@ option(TIMEWARP_HEAP_GAP "Prototype canonical unused stage-heap bytes in snapsho
 option(TIMEWARP_QUICK_REPLAY "Prototype bounded Quick replacement replay" OFF)
 option(SUSAMUNE_SAVE_PROBE "Private same-Wii 500 KiB save A/B probe" OFF)
 option(MOONSHINE_MEMORY_TELEMETRY "Private read-only online memory monitor" OFF)
-option(MOONSHINE_MEMORY_CAPTURE "Enable private allocation-map capture controls" ON)
+option(MOONSHINE_MEMORY_CAPTURE "Enable private allocation-map capture controls" OFF)
 option(TIMEWARP_QF_MEMORY "Enable guarded extra ghost memory ownership" OFF)
 option(TIMEWARP_QF_MEMORY_PILOT "Exercise claimed ghost memory with a known pattern" OFF)
-option(MOONSHINE_GHOST_TRACE "Private background SD ghost capture experiment" OFF)
+option(MOONSHINE_GHOST_TRACE "Enable MSGT recording and replay" OFF)
+option(MOONSHINE_GHOST_TRACE_CONTROL "Enable private remote trace controls" OFF)
 option(TIMEWARP_UPPER_MENU_CODE "Use the admitted 32 KiB CPU-code prefix" OFF)
 if(TIMEWARP_UPPER_MENU_CODE AND (NOT TIMEWARP_QF_MEMORY OR TIMEWARP_QF_MEMORY_PILOT))
     message(FATAL_ERROR "Upper code requires the guarded memory grant and forbids pattern writes")
@@ -247,6 +248,7 @@ function(susamune_add_mod_object vers)
         MOONSHINE_MEMORY_TELEMETRY=$<BOOL:${MOONSHINE_MEMORY_TELEMETRY}>
         MOONSHINE_MEMORY_CAPTURE=$<BOOL:${MOONSHINE_MEMORY_CAPTURE}>
         MOONSHINE_GHOST_TRACE=$<BOOL:${MOONSHINE_GHOST_TRACE}>
+        MOONSHINE_GHOST_TRACE_CONTROL=$<BOOL:${MOONSHINE_GHOST_TRACE_CONTROL}>
         TIMEWARP_QF_MEMORY=$<BOOL:${TIMEWARP_QF_MEMORY}>
         TIMEWARP_QF_MEMORY_PILOT=$<BOOL:${TIMEWARP_QF_MEMORY_PILOT}>
         ENABLE_SAVESTATE_DBG=$<BOOL:${ENABLE_SAVESTATE_DBG}>
@@ -359,7 +361,7 @@ foreach(_v IN LISTS VERS)
             "${CMAKE_SOURCE_DIR}/doc/timewarp-pinned-string-atoms.json"
             "${CMAKE_SOURCE_DIR}/doc/timewarp-timer-baseline.json")
         set(_pinned_byproducts "${CMAKE_BINARY_DIR}/susamune_${_v}.o"
-            "${_pinned_work}/cold-${_v}.bin" "${_pinned_work}/menu-code-${_v}.bin" "${_pinned_work}/receipt.json")
+            "${_pinned_work}/cold-${_v}.bin" "${_pinned_work}/menu-code-${_v}.bin" "${_pinned_work}/menu-code-low-${_v}.bin" "${_pinned_work}/receipt.json")
     endif()
     add_custom_command(
         OUTPUT "${_manifest}"

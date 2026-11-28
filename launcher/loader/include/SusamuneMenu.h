@@ -16,6 +16,9 @@
  */
 void SusamuneMenuRun(const char *launcherDev, bool canSave);
 
+// Save pending menu settings and report whether to use fast console shutdown.
+bool SusamuneMenuPrepareShutdown(void);
+
 /**
  * Validate the configured path and fill in ncfg without showing the menu.
  * @return True if the game can be booted. On false the reason is remembered

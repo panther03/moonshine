@@ -27,6 +27,7 @@ previous boot would otherwise be injected into an unrelated game.
 #include "ff_utf8.h"
 #include "SusamuneMod.h"
 #include "SusamuneText.h"
+#include "SusamuneShadowAsset.h"
 
 #include "susamune/mod_bin.h"
 #include "susamune/japanese_ui.h"
@@ -101,7 +102,7 @@ void SusamuneLoadMod(u32 gameID)
 
 	sizeOnDisk = fd.obj.objsize;
 	if (sizeOnDisk < SUSAMUNE_MOD_HEADER_SIZE ||
-		sizeOnDisk > SUSAMUNE_MOD_STAGED_FILE_MAX_SIZE)
+		sizeOnDisk > SUSAMUNE_MOD_COMPACT_STAGED_FILE_MAX_SIZE)
 	{
 		gprintf("Susamune: %s has a bad size (%llu)\r\n", path,
 			(unsigned long long)sizeOnDisk);
@@ -125,6 +126,8 @@ void SusamuneLoadMod(u32 gameID)
 	f_close(&fd);
 
 	DCFlushRange(dst, read);
+	const u32 shadowLimit = SusamuneModV4CompactShadowLimit(dst);
+	if (shadowLimit) SusamunePublishPackedShadow(shadowLimit);
 	if (gameID == 0x474D534Au && SusamuneTextJapaneseRequested() &&
 		ValidModFile(dst, gameID, size)) LoadJapaneseUi();
 	gprintf("Susamune: staged " SUSAMUNE_MOD_FILE_FMT " (%u bytes)\r\n",

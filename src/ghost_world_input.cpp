@@ -101,6 +101,9 @@ template<class T>void store(void *p,unsigned offset,const T &value) {
 ModeState mode(const Targets &t) {
     return {load<unsigned short>(t.pad,0xe2),load<short>(t.pad,0xe4),load<int>(t.pad,0xe8)};
 }
+__attribute__((always_inline)) inline void writeMode(const Targets &t,const ModeState &m) {
+    store(t.pad,0xe2,m.flags);store(t.pad,0xe4,m.stickTimer);store(t.pad,0xe8,m.disabledFrames);
+}
 void readPad(const Targets &t,Trace::ProcessedPad &out) {
     const auto *p=reinterpret_cast<const unsigned char*>(t.pad);
     __builtin_memcpy(&out.buttons,p+0x18,48);__builtin_memcpy(&out.stick,p+0x48,16);
@@ -173,12 +176,13 @@ Error apply(Borrow &b,const Plan &plan,Controls controls) {
     b.expected={plan.input.pad.flags,plan.input.pad.stickTimer,plan.input.pad.disabledFrames};
     // Pad suppression does not prevent the native setup2 flags reset.
     const bool setupReset=boundary&&controls.setupResetsMode&&!controls.frozen;
-    // These are reset's canonical counters; menu/camera leftovers are not replay initial state.
-    if(setupReset&&controls.initialStage&&!b.expected.stickTimer&&!b.expected.disabledFrames) {
-        auto *pad=reinterpret_cast<unsigned char*>(b.targets.pad);
-        store<short>(pad,0xe4,0);store<int>(pad,0xe8,0);
-    }
     b.observed=mode(b.targets);
+    // Compare reconciled input first, so a rejected frame leaves live mode untouched.
+    bool writeReconciled=setupReset&&controls.initialStage&&!b.expected.stickTimer&&!b.expected.disabledFrames;
+    if(writeReconciled) {
+        b.observed.stickTimer=0;
+        b.observed.disabledFrames=0;
+    }
     const bool exactMode=b.observed.flags==b.expected.flags&&b.observed.stickTimer==b.expected.stickTimer&&
         b.observed.disabledFrames==b.expected.disabledFrames;
     if(boundary&&controls.haveHistory&&!exactMode) {
@@ -187,9 +191,8 @@ Error apply(Borrow &b,const Plan &plan,Controls controls) {
             prior.flags==b.expected.flags&&prior.stickTimer==b.expected.stickTimer&&prior.disabledFrames==b.expected.disabledFrames;
         // Practice pause/injection restores the pre-read pad history, including these counters.
         if(controls.frozen||injected) {
-            auto *pad=reinterpret_cast<unsigned char*>(b.targets.pad);
-            store(pad,0xe2,prior.flags);store(pad,0xe4,prior.stickTimer);store(pad,0xe8,prior.disabledFrames);
-            b.observed=mode(b.targets);
+            b.observed=prior;
+            writeReconciled=true;
         }
     }
     // setup2 replaces the entire flags word before its first input consumer.
@@ -197,6 +200,7 @@ Error apply(Borrow &b,const Plan &plan,Controls controls) {
        b.observed.disabledFrames!=b.expected.disabledFrames) {
         b.guard.leave(b.guard.context);return b.error=MODE_MISMATCH;
     }
+    if(writeReconciled)writeMode(b.targets,b.observed);
     writePad(b.targets,plan.input.pad);
     if(plan.mirrors!=PRESERVE_SHARED) {
         if(plan.mirrors==EXPERIMENTAL_PAD_MIRROR) {
@@ -208,6 +212,14 @@ Error apply(Borrow &b,const Plan &plan,Controls controls) {
     if(!boundary&&plan.work==RESTORE_INITIALIZED_WORK){writeWork(b.targets,plan.input.work);b.workWritten=true;}
     if(boundary){b.boundaryApplied=true;b.controls=actual;}
     ++b.applications;b.guard.leave(b.guard.context);return b.error=OK;
+}
+Error finishPracticeHold(Borrow &b) {
+    if(!b.active)return b.error=NOT_BORROWED;
+    if(b.error!=OK||!b.boundaryApplied||!(b.controls&1u))return b.error=INPUT_PHASE;
+    if(!targets(b))return b.error=INVALID_TARGET;
+    const Error acquired=enter(b);if(acquired!=OK)return acquired;
+    writeMode(b.targets,b.expected);
+    b.guard.leave(b.guard.context);return OK;
 }
 Error restore(Borrow &b) {
     if(!b.active)return b.error=NOT_BORROWED;

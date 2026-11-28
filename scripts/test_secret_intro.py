@@ -87,6 +87,17 @@ class SecretIntroTests(unittest.TestCase):
  def test_original_enabled_mode_does_not_also_skip_theft(self):
   for lib in self.libs:
    self.assertEqual(self.run_case(lib,skip=1),(1,5,16,1,0,0,1))
+ def test_sirena_four_casino_secret_only_suppresses_the_first_eligible_movie(self):
+  for lib in self.libs:
+   for skip in (0,1,2):
+    entered=self.run_case(lib,skip=skip,area=0x28)
+    self.assertEqual(entered[:6],(skip!=2,5,16,1,0,0))
+    self.assertEqual(lib.decide(1),0)
+    self.assertEqual(self.values(lib)[2],1)
+    for completed,seen in ((1,0),(0,1),(1,1)):
+     actual=self.run_case(lib,skip,0x28,0,completed,seen)
+     native=self.run_case(lib,0,0x28,0,completed,seen,0)
+     self.assertEqual(actual[:6],native[:6])
  def test_new_choice_labels_have_stable_map_ordinals(self):
   source=(ROOT/'src/settings.cpp').read_text();part=source.split('const char kChoiceLabels[] =',1)[1].split(';',1)[0]
   labels=''.join(ast.literal_eval(v) for v in re.findall(r'"(?:[^"\\]|\\.)*"',part)).split('\0')

@@ -29,9 +29,12 @@
 #include "susamune/addresses.hxx"
 #include "susamune/checksum.hxx"
 #include "susamune/ghost.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/ghost_fludd.hxx"
 #include "susamune/ghost_mario_model.hxx"
 #include "susamune/ghost_model_asset.h"
+#include "susamune/mod_bin.h"
+#include "susamune/state_codec.hxx"
 #include "susamune/ghost_storage.h"
 #include "susamune/menu.hxx"
 #include "susamune/settings.hxx"
@@ -238,7 +241,7 @@ static_assert(SUSAMUNE_MOD_ATTACHMENT_HEAP_OFFSET +
                   SUSAMUNE_MOD_SCRATCH_OFFSET,
               "attachment heap overlaps mod scratch");
 static_assert(SUSAMUNE_GHOST_MAX_SAMPLE_DATA_SIZE +
-                      SUSAMUNE_GHOST_SHADOW_MASTER_SIZE <=
+                      SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE <=
                   SUSAMUNE_GHOST_SEGMENT_TABLE_OFFSET,
               "Shadow work copy overlaps the record segment table");
 
@@ -312,7 +315,7 @@ const u8 *validateMaster(void *raw, u32 bufferSize, u32 magic,
 const u8 *shadowMaster() {
     void *asset = const_cast<SusamuneGhostShadowAsset *>(
         SUSAMUNE_GHOST_SHADOW_MASTER_PPC_PTR);
-    return validateMaster(asset, SUSAMUNE_GHOST_SHADOW_ASSET_BUFFER_SIZE,
+    return validateMaster(asset, SUSAMUNE_GHOST_SHADOW_MASTER_SIZE,
                           SUSAMUNE_GHOST_SHADOW_ASSET_MAGIC,
                           SUSAMUNE_GHOST_SHADOW_ASSET_SIZE,
                           SUSAMUNE_GHOST_SHADOW_BMD_OFFSET,
@@ -323,7 +326,7 @@ const u8 *shadowMaster() {
 const u8 *piantaMaster() {
     void *asset = const_cast<SusamuneGhostPiantaAsset *>(
         SUSAMUNE_GHOST_PIANTA_MASTER_PPC_PTR);
-    return validateMaster(asset, SUSAMUNE_GHOST_PIANTA_ASSET_BUFFER_SIZE,
+    return validateMaster(asset, SUSAMUNE_GHOST_PIANTA_MASTER_SIZE,
                           SUSAMUNE_GHOST_PIANTA_ASSET_MAGIC,
                           SUSAMUNE_GHOST_PIANTA_ASSET_SIZE,
                           SUSAMUNE_GHOST_PIANTA_BMD_OFFSET,
@@ -340,7 +343,33 @@ const void *stageLocalBmd(const char *path, u32 size, u32 checksum,
         : nullptr;
 }
 
+#if !IS_EMULATOR
+const void *packedShadowResource() {
+    auto *asset = reinterpret_cast<SusamuneGhostPackedShadowAsset *>(SUSAMUNE_GHOST_SHADOW_PACKED_MASTER_PPC_BASE);
+    auto *working = reinterpret_cast<u8 *>(const_cast<SusamuneGhostShadowAsset *>(SUSAMUNE_GHOST_SHADOW_STAGING_PPC_PTR)) +
+                    SUSAMUNE_GHOST_SHADOW_BMD_OFFSET;
+    DCInvalidateRange(asset, sizeof(*asset));
+    const auto &header = asset->header;
+    if (header.magic != SUSAMUNE_GHOST_PACKED_SHADOW_MAGIC || header.version != 1 ||
+        header.rawBytes != SUSAMUNE_GHOST_SHADOW_RAW_BYTES ||
+        header.rawChecksum != SUSAMUNE_GHOST_SHADOW_PAYLOAD_CRC32 ||
+        !header.packedBytes || header.packedBytes > sizeof(asset->payload) ||
+        !StateCodec::decodeLz4Block(asset->payload, header.packedBytes, working, header.rawBytes) ||
+        Checksum::crc32(working, header.rawBytes) != SUSAMUNE_GHOST_SHADOW_PAYLOAD_CRC32 ||
+        !validBmdHeader(working, SUSAMUNE_GHOST_SHADOW_BMD_SIZE)) return nullptr;
+    DCFlushRange(working, header.rawBytes);
+    return working;
+}
+#endif
+
 const void *shadowResource() {
+#if !IS_EMULATOR
+    if (SusamuneModV4CompactShadow(reinterpret_cast<const void *>(SUSAMUNE_MEM2_MODBIN_PPC_BASE))) {
+        if (const void *working = packedShadowResource()) return working;
+        return stageLocalBmd(kShadowModelPath, SUSAMUNE_GHOST_SHADOW_BMD_SIZE,
+                             SUSAMUNE_GHOST_SHADOW_BMD_CRC32, true);
+    }
+#endif
     const u8 *master = shadowMaster();
     if (master) {
 #if IS_EMULATOR
@@ -1621,6 +1650,7 @@ __attribute__((noinline)) void clearPreparedPackets() {
 
 void rebuildPlayerDrawBuffers() {
     if (!retirePlayerDrawBuffers()) return;
+    if (GhostComparisonNative::displaying()) return;
     TMario *const mario = gpMarioOriginal;
     // Match retail ENTRY visibility and testPerform gates, including Watch's
     // invisible observer. The misleading mIsVisible bit is retail's UNK4

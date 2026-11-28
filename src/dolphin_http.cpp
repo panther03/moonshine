@@ -12,7 +12,7 @@ const DolphinHttpApi *dolphinHttpApi(){
     return p;
 }
 namespace DolphinHttp {
-bool begin(const char *path,const DolphinHttpsRequest *r,void *out,unsigned capacity){const auto *p=dolphinHttpApi();return p && p->begin(dolphinStorageHost(),SUSAMUNE_GAME_VERSION,path,r,out,capacity);}
+bool begin(const char *path,const DolphinHttpsRequest *r,void *out,unsigned capacity){const auto *p=dolphinHttpApi();return DolphinFiles::available() && p && p->begin(dolphinStorageHost(),SUSAMUNE_GAME_VERSION,path,r,out,capacity);}
 void update(){const auto *p=dolphinHttpApi();if(p)p->update();}
 unsigned phase(){const auto *p=dolphinHttpApi();return p?p->phase():0;}
 int take(DolphinHttpsInfo *out){const auto *p=dolphinHttpApi();return p?p->take(out):GHOST_SERVICE_NETWORK;}

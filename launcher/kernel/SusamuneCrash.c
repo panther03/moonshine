@@ -1,4 +1,5 @@
 #include "SusamuneCrash.h"
+#include "Patch.h"
 
 #include "SusamuneCfg.h"
 #include "common.h"
@@ -256,7 +257,7 @@ static bool ValidStagedMod(const struct SusamuneModHeader *header)
 		return false;
 	fileSize = SusamuneModFileSize(header);
 	sync_before_read((void*)header, fileSize);
-	return SusamuneModFileValid(header, GAME_ID, fileSize);
+	return SusamuneKernelModFileValid(header, GAME_ID, fileSize);
 }
 
 void SusamuneCrashInit(void)

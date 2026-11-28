@@ -5,6 +5,7 @@ namespace StateWorkLease {
 // Main-thread RAM work; a deferred storage restore retains its STATE owner.
 void update();
 bool quiet();
+bool codecInUse();
 unsigned int epoch();
 
 class Guard {

@@ -168,21 +168,31 @@ bool beginDraw(J2DScreen *screen) {
     // All three retail setTimer implementations index this same texture table.
     JUTTexture *const *numbers = reinterpret_cast<JUTTexture *const *>(
         reinterpret_cast<const u8 *>(console) + 0xE0);
-    for (unsigned i = 0; i < 7; ++i)
+    const bool expanded = !gSettings.twoDecimalTimers();
+    for (unsigned i = 0; i < 6 + unsigned(expanded); ++i)
         if (!numbers[sDigits[i]]) return false;
-    const int advance = digits[5]->mRect.mX1 - digits[4]->mRect.mX1;
-    const int rise = digits[5]->mRect.mY1 - digits[4]->mRect.mY1;
-    if (advance <= 0 || advance > 64 || rise < -32 || rise > 32) return false;
-    J2DPane *panes[] = {root, normal, digits[5]};
-    for (unsigned i = 0; i < 3; ++i) {
-        BorrowedPane &saved = sDraw.panes[i];
-        saved.pane = panes[i];
-        saved.original = *reinterpret_cast<void ***>(panes[i]);
-        memcpy(saved.table, saved.original, sizeof(saved.table));
-        saved.table[kMatrixSlot] = reinterpret_cast<void *>(makeMatrix);
-        saved.clip = panes[i]->mClipRect;
+    if (expanded) {
+        const int advance = digits[5]->mRect.mX1 - digits[4]->mRect.mX1;
+        const int rise = digits[5]->mRect.mY1 - digits[4]->mRect.mY1;
+        if (advance <= 0 || advance > 64 || rise < -32 || rise > 32) return false;
+        const unsigned scale = gCreationExtras.nativeTimerStyle().scale;
+        const unsigned percent = scale >= 50 && scale <= 200 ? scale : 100;
+        sDraw.clipAdvance = (advance * percent + 99) / 100;
+        const int height = ((rise < 0 ? -rise : rise) * percent + 99) / 100;
+        sDraw.clipRise = rise < 0 ? -height : height;
+
+        J2DPane *panes[] = {root, normal, digits[5]};
+        for (unsigned i = 0; i < 3; ++i) {
+            BorrowedPane &saved = sDraw.panes[i];
+            saved.pane = panes[i];
+            saved.original = *reinterpret_cast<void ***>(panes[i]);
+            memcpy(saved.table, saved.original, sizeof(saved.table));
+            saved.table[kMatrixSlot] = reinterpret_cast<void *>(makeMatrix);
+            saved.clip = panes[i]->mClipRect;
+            *reinterpret_cast<void ***>(panes[i]) = saved.table;
+        }
+        sDraw.panes[2].table[kDrawSlot] = reinterpret_cast<void *>(drawLastDigit);
     }
-    sDraw.panes[2].table[kDrawSlot] = reinterpret_cast<void *>(drawLastDigit);
     sDraw.decimal = false;
     if (gSettings.get(SETTING_NATIVE_TIMER_DECIMAL_SEPARATOR) == 1) {
         J2DPane *separator = screen->search('t_c2');
@@ -201,19 +211,12 @@ bool beginDraw(J2DScreen *screen) {
             }
         }
     }
-    const unsigned scale = gCreationExtras.nativeTimerStyle().scale;
-    const unsigned percent = scale >= 50 && scale <= 200 ? scale : 100;
-    sDraw.clipAdvance = (advance * percent + 99) / 100;
-    const int height = ((rise < 0 ? -rise : rise) * percent + 99) / 100;
-    sDraw.clipRise = rise < 0 ? -height : height;
-    sDraw.extraTexture = numbers[sDigits[6]];
+    sDraw.extraTexture = expanded ? numbers[sDigits[6]] : nullptr;
     for (unsigned i = 0; i < 6; ++i) {
         sDraw.digits[i] = digits[i];
         sDraw.textures[i] = digits[i]->mTextures[0];
         digits[i]->mTextures[0] = numbers[sDigits[i]];
     }
-    for (unsigned i = 0; i < 3; ++i)
-        *reinterpret_cast<void ***>(panes[i]) = sDraw.panes[i].table;
     sDraw.active = true;
     sDraw.extra = false;
     return true;
@@ -223,16 +226,18 @@ void endDraw() {
     if (!sDraw.active) return;
     for (unsigned i = 0; i < 6; ++i)
         sDraw.digits[i]->mTextures[0] = sDraw.textures[i];
-    for (unsigned i = 0; i < 3; ++i) {
-        BorrowedPane &saved = sDraw.panes[i];
-        *reinterpret_cast<void ***>(saved.pane) = saved.original;
-        saved.pane->mClipRect = saved.clip;
+    if (sDraw.extraTexture) {
+        for (unsigned i = 0; i < 3; ++i) {
+            BorrowedPane &saved = sDraw.panes[i];
+            *reinterpret_cast<void ***>(saved.pane) = saved.original;
+            saved.pane->mClipRect = saved.clip;
+        }
     }
     if (sDraw.decimal)
         *reinterpret_cast<void ***>(sDraw.panes[3].pane) = sDraw.panes[3].original;
     sDraw.active = false;
 }
 
-unsigned normalDigits() { return sDraw.active ? 7 : 6; }
+unsigned normalDigits() { return sDraw.active && sDraw.extraTexture ? 7 : 6; }
 bool extraDigit() { return sDraw.extra; }
 }

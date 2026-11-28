@@ -1,5 +1,5 @@
 #include "susamune/ghost_replay_test.hxx"
-#if MOONSHINE_GHOST_TRACE
+#if MOONSHINE_GHOST_TRACE && MOONSHINE_GHOST_TRACE_CONTROL
 #include "susamune/ghost_trace.hxx"
 #include "susamune/ghost_world_runtime.hxx"
 #include "susamune/ghost_replay_report.hxx"

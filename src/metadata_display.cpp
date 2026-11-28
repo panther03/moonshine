@@ -3,8 +3,10 @@
 
 #include "susamune/metadata_display.hxx"
 #include "susamune/metadata_values.hxx"
+#include "susamune/metadata_order.hxx"
 
 #include "Dolphin/printf.h"
+#include "Dolphin/mem.h"
 #include "SMS/Camera/PolarSubCamera.hxx"
 #include "SMS/Manager/PollutionManager.hxx"
 #include "SMS/Player/Mario.hxx"
@@ -53,7 +55,7 @@ constexpr int stringCount(const char (&pool)[N]) {
     return count;
 }
 
-static_assert(MetadataDisplay::FIELD_COUNT == 19, "metadata field order changed");
+static_assert(MetadataDisplay::FIELD_COUNT == MetadataOrder::Count, "metadata field order changed");
 static_assert(SUSAMUNE_METADATA_FIELD_X == (1u << MetadataDisplay::FIELD_X) &&
               SUSAMUNE_METADATA_FIELD_SPIN == (1u << MetadataDisplay::FIELD_SPIN) &&
               SUSAMUNE_METADATA_FIELD_ALL == (1u << 11) - 1,
@@ -91,6 +93,17 @@ inline int clampi(int v, int lo, int hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+// Old builds ignore the high five bits of the original 11-field mask.
+u16 packDisplayFields(u32 fields, u8 decimalMode) {
+    return (fields & SUSAMUNE_METADATA_FIELD_ALL) |
+           (decimalMode ? 0x4000u | (u16(decimalMode) << 11) : 0u);
+}
+
+u8 unpackDecimalMode(u16 fields) {
+    const u8 mode = (fields >> 11) & 7u;
+    return (fields & 0xc000u) == 0x4000u && mode <= 6 ? mode : 0;
 }
 
 struct LayoutOptions {
@@ -169,14 +182,15 @@ struct Values {
     u32 goop;
     bool spin;
     MetadataValues::Extra extra;
+    u8 decimalMode;
 };
 
-Values readValues() {
+Values readValues(unsigned extraFields) {
     Values v = {};
     TMario *mario = gpMarioOriginal;
     if (!mario) return v;
 
-    v.extra = MetadataValues::read(mario,gpMarDirector ? gpMarDirector->unk58 : 0);
+    v.extra = MetadataValues::read(mario, gpMarDirector ? gpMarDirector->unk58 : 0, extraFields);
     v.x      = mario->mTranslation.x;
     v.y      = mario->mTranslation.y;
     v.z      = mario->mTranslation.z;
@@ -214,17 +228,17 @@ Values editorValues() {
 __attribute__((noinline))
 void formatValue(char *out, u32 cap, int field, int precision, const Values &v);
 
-void formatField(char *out, u32 cap, int field, const char *label, const Values &v) {
-    char value[48];
-    int precision = (field == MetadataDisplay::FIELD_HSPD ||
-                     field == MetadataDisplay::FIELD_VSPD) ? 2 : 0;
-    formatValue(value, sizeof(value), field, precision, v);
-    snprintf(out, cap, "%s: %s", label, value);
-}
-
-int fieldPrecision(int field) {
+int fieldPrecision(int field, u8 decimalMode) {
+    if (decimalMode) return decimalMode - 1;
+    if (field >= MetadataDisplay::FIELD_DIRECTION) return -1;
     return (field == MetadataDisplay::FIELD_HSPD ||
             field == MetadataDisplay::FIELD_VSPD) ? 2 : 0;
+}
+
+void formatField(char *out, u32 cap, int field, const char *label, const Values &v) {
+    char value[48];
+    formatValue(value, sizeof(value), field, fieldPrecision(field, v.decimalMode), v);
+    snprintf(out, cap, "%s: %s", label, value);
 }
 
 const char *fieldLabel(const MetadataDisplayLiveCfg &cfg,int field) {
@@ -265,11 +279,11 @@ int tokenPrecision(const char *s, int len, int fallback) {
     if (i >= len || s[i] != '.') return fallback;
     i++;
     if (i >= len || s[i] < '0' || s[i] > '9') return fallback;
-    return clampi(s[i] - '0', 0, 4);
+    return clampi(s[i] - '0', 0, 5);
 }
 
 void formatValue(char *out, u32 cap, int field, int precision, const Values &v) {
-    if (field >= 11) { MetadataValues::format(out,cap,field-11,v.extra); return; }
+    if (field >= 11) { MetadataValues::format(out,cap,field-11,v.extra,precision); return; }
     switch (field) {
     case MetadataDisplay::FIELD_X:      snprintf(out, cap, "%.*f", precision, v.x); break;
     case MetadataDisplay::FIELD_Y:      snprintf(out, cap, "%.*f", precision, v.y); break;
@@ -305,6 +319,8 @@ bool formatCustomLine(const char *format, u32 formatLength, const Values &v,
     int len = 0;
     line[0] = '\0';
 
+    const bool stockPrecision = v.decimalMode && formatLength == sizeof(kDefaultFormat) - 1 &&
+        !memcmp(format, kDefaultFormat, formatLength);
     while (i < formatLength) {
         char c = format[i];
         if (c == '\n' ||
@@ -329,10 +345,9 @@ bool formatCustomLine(const char *format, u32 formatLength, const Values &v,
                 while (split < bodyLen && body[split] != '|') split++;
                 int field = tokenField(body, split);
                 if (field >= 0) {
-                    int fallback = (field == MetadataDisplay::FIELD_HSPD ||
-                                    field == MetadataDisplay::FIELD_VSPD) ? 2 : 0;
+                    const int fallback = fieldPrecision(field, v.decimalMode);
                     int precision = fallback;
-                    if (split < bodyLen) {
+                    if (split < bodyLen && !stockPrecision) {
                         int fmtLen = 0;
                         while (split + 1 + fmtLen < bodyLen &&
                                body[split + 1 + fmtLen] != '|') fmtLen++;
@@ -356,9 +371,13 @@ bool formatCustomLine(const char *format, u32 formatLength, const Values &v,
     return false;
 }
 
+bool hasBackground(const CreationStyle &style) {
+    return style.padding != 0xff && style.bgA != 0;
+}
+
 void drawBackground(Menu *menu, const CreationStyle &style,
                     int width, int height) {
-    if (style.padding == 0xff || style.bgA == 0 || width <= 0 || height <= 0)
+    if (!hasBackground(style) || width <= 0 || height <= 0)
         return;
     const int pad = style.padding;
     menu->fillBox(style.x - pad, style.y - pad,
@@ -370,21 +389,21 @@ void drawCustom(Menu *menu, const CreationStyle &style, const u8 (*textRgb)[3],
                 const char *format, u32 formatLength, const Values &v,
                 const Values &maximum, int size, int lineH, u16 selectedSlot) {
     char line[192], maximumLine[192];
-    u32 pos = 0;
-    int maxWidth = 0;
-    int lines = 0;
     bool more;
+    if (hasBackground(style)) {
+        u32 pos = 0;
+        int maxWidth = 0;
+        int lines = 0;
+        do {
+            more = formatCustomLine(format, formatLength, v, pos, line, sizeof(line));
+            const int width = Menu::textWidth(line, size);
+            if (width > maxWidth) maxWidth = width;
+            ++lines;
+        } while (more);
+        drawBackground(menu, style, maxWidth, lines * lineH);
+    }
 
-    do {
-        more = formatCustomLine(format, formatLength, v, pos, line, sizeof(line));
-        int width = Menu::textWidth(line, size);
-        if (width > maxWidth) maxWidth = width;
-        lines++;
-    } while (more);
-
-    drawBackground(menu, style, maxWidth, lines * lineH);
-
-    pos = 0;
+    u32 pos = 0;
     u32 maximumPos = 0;
     int y = style.y;
     u16 slot = 0;
@@ -406,51 +425,66 @@ int labelValueOffset(const char *prefix, int size, int gap) {
     return Menu::textWidth(prefix, size) - Menu::textWidth(" ", size) + gap;
 }
 
+void fieldSlots(const MetadataDisplayLiveCfg &cfg, u16 *slots) {
+    u16 next = 0;
+    for (int field = 0; field < MetadataDisplay::FIELD_COUNT; ++field) {
+        slots[field] = next;
+        next += Creation::glyphCount(fieldLabel(cfg, field)) + 2 + kMaximumValueSlots[field];
+    }
+}
+
+void drawFieldValue(Menu *menu, const CreationStyle &style, const u8 (*textRgb)[3],
+                    const char *value, int x, int y, int size, u16 first,
+                    u16 reserved, u16 selected) {
+    const int length = Creation::glyphCount(value);
+    const u16 slot = length < reserved ? first + reserved - length : first;
+    // A longer value can reuse its last colour, but must not bleed into the next field.
+    const u16 limit = (u16)clampi(first + reserved, 1, SUSAMUNE_METADATA_STYLE_TEXT_SLOTS);
+    Creation::drawTextLine(menu, style, textRgb, limit, value, x, y, size,
+                           slot, true, selected < limit ? selected : 0xffff);
+}
+
 void drawStandard(Menu *menu, const MetadataDisplayLiveCfg &cfg,
                   const CreationStyle &style, const u8 (*textRgb)[3],
                   const Values &values, bool editing, int size, int lineH,
                   u16 selectedSlot, int valueGap) {
-    int maxWidth = 0;
-    int lines = 0;
     char prefix[48], value[48];
 
-    for (int field = 0; field < MetadataDisplay::FIELD_COUNT; field++) {
-        if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
-        const char *label = fieldLabel(cfg,field);
-        snprintf(prefix, sizeof(prefix), "%s: ", label);
-        formatValue(value, sizeof(value), field, fieldPrecision(field), values);
-        const int width = labelValueOffset(prefix, size, valueGap) +
-                          Menu::textWidth(value, size);
-        if (width > maxWidth) maxWidth = width;
-        lines++;
+    // Vertical text positions do not depend on the background's measured width.
+    if (hasBackground(style)) {
+        int maxWidth = 0;
+        int lines = 0;
+        for (int field = 0; field < MetadataDisplay::FIELD_COUNT; field++) {
+            if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
+            snprintf(prefix, sizeof(prefix), "%s: ", fieldLabel(cfg, field));
+            formatValue(value, sizeof(value), field, fieldPrecision(field, cfg.decimalMode), values);
+            const int width = labelValueOffset(prefix, size, valueGap) +
+                              Menu::textWidth(value, size);
+            if (width > maxWidth) maxWidth = width;
+            lines++;
+        }
+        drawBackground(menu, style, maxWidth, lines * lineH);
     }
-    drawBackground(menu, style, maxWidth, lines * lineH);
 
     int y = style.y;
-    u16 slot = 0;
-    for (int field = 0; field < MetadataDisplay::FIELD_COUNT; field++) {
-        const char *label = fieldLabel(cfg,field);
-        snprintf(prefix, sizeof(prefix), "%s: ", label);
+    u16 slots[MetadataDisplay::FIELD_COUNT];
+    fieldSlots(cfg, slots);
+    for (int pos = 0; pos < MetadataDisplay::FIELD_COUNT; ++pos) {
+        const int field = cfg.order[pos];
+        if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
+        const u16 slot = slots[field];
+        snprintf(prefix, sizeof(prefix), "%s: ", fieldLabel(cfg, field));
         const u16 prefixSlots = (u16)Creation::glyphCount(prefix);
         const u16 valueSlots = kMaximumValueSlots[field];
-
-        if (editing || (cfg.fieldMask & fieldBit(field))) {
-            formatValue(value, sizeof(value), field, fieldPrecision(field), values);
-            const u16 valueCount = (u16)Creation::glyphCount(value);
-            const u16 valueSlot = valueCount < valueSlots
-                                      ? slot + prefixSlots + valueSlots - valueCount
-                                      : slot + prefixSlots;
-            Creation::drawTextLine(menu, style, textRgb,
-                                   SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
-                                   prefix, style.x, y, size, slot, true,
-                                   selectedSlot);
-            Creation::drawTextLine(
-                menu, style, textRgb, SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
-                value, style.x + labelValueOffset(prefix, size, valueGap), y, size,
-                valueSlot, true, selectedSlot);
-            y += lineH;
-        }
-        slot = (u16)(slot + prefixSlots + valueSlots);
+        formatValue(value, sizeof(value), field, fieldPrecision(field, cfg.decimalMode), values);
+        Creation::drawTextLine(menu, style, textRgb,
+                               SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
+                               prefix, style.x, y, size, slot, true,
+                               selectedSlot);
+        drawFieldValue(menu, style, textRgb, value,
+                       style.x + labelValueOffset(prefix, size, valueGap), y, size,
+                       slot + prefixSlots, valueSlots, selectedSlot);
+        y += lineH;
     }
 }
 
@@ -458,7 +492,7 @@ struct HorizontalMetrics {
     int rows;
     int width;
     int widestCell;
-    int valueWidths[MetadataDisplay::FIELD_COUNT];
+    int cellWidths[MetadataDisplay::FIELD_COUNT];
 };
 
 bool horizontalWrap(int rowWidth, int rowFields, int cellWidth, int available,
@@ -468,32 +502,15 @@ bool horizontalWrap(int rowWidth, int rowFields, int cellWidth, int available,
             rowWidth + layout.fieldGap + cellWidth > available);
 }
 
-HorizontalMetrics horizontalMetrics(const MetadataDisplayLiveCfg &cfg,
-                                    const CreationStyle &style,
-                                    bool editing, int size, const Values &values,
-                                    const LayoutOptions &layout) {
-    const Values maximum = editorValues();
-    const int available = kSafeRight - style.x;
+void wrapHorizontalRows(HorizontalMetrics &metrics, const MetadataDisplayLiveCfg &cfg,
+                        bool editing, int available, const LayoutOptions &layout) {
+    metrics.width = metrics.rows = 0;
     int rowWidth = 0;
     int rowFields = 0;
-    HorizontalMetrics metrics = {};
-    char prefix[48], value[48];
-
-    for (int field = 0; field < MetadataDisplay::FIELD_COUNT; field++) {
+    for (int pos = 0; pos < MetadataDisplay::FIELD_COUNT; ++pos) {
+        const int field = cfg.order[pos];
         if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
-        snprintf(prefix, sizeof(prefix), "%s: ",
-                 fieldLabel(cfg,field));
-        formatValue(value, sizeof(value), field, fieldPrecision(field),
-                    editing ? maximum : values);
-        int valueWidth = Menu::textWidth(value, size);
-        if (!layout.compact && !editing) {
-            formatValue(value, sizeof(value), field, fieldPrecision(field), maximum);
-            const int reserved = Menu::textWidth(value, size);
-            if (reserved > valueWidth) valueWidth = reserved;
-        }
-        metrics.valueWidths[field] = valueWidth;
-        const int cellWidth = labelValueOffset(prefix, size, layout.valueGap) + valueWidth;
-        if (cellWidth > metrics.widestCell) metrics.widestCell = cellWidth;
+        const int cellWidth = metrics.cellWidths[field];
         if (horizontalWrap(rowWidth, rowFields, cellWidth, available, layout)) {
             if (rowWidth > metrics.width) metrics.width = rowWidth;
             metrics.rows++;
@@ -507,6 +524,34 @@ HorizontalMetrics horizontalMetrics(const MetadataDisplayLiveCfg &cfg,
         if (rowWidth > metrics.width) metrics.width = rowWidth;
         metrics.rows++;
     }
+}
+
+HorizontalMetrics horizontalMetrics(const MetadataDisplayLiveCfg &cfg,
+                                    const CreationStyle &style,
+                                    bool editing, int size, const Values &values,
+                                    const LayoutOptions &layout) {
+    const Values maximum = editorValues();
+    HorizontalMetrics metrics = {};
+    char prefix[48], value[48];
+
+    for (int pos = 0; pos < MetadataDisplay::FIELD_COUNT; ++pos) {
+        const int field = cfg.order[pos];
+        if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
+        snprintf(prefix, sizeof(prefix), "%s: ",
+                 fieldLabel(cfg,field));
+        formatValue(value, sizeof(value), field, fieldPrecision(field, cfg.decimalMode),
+                    editing ? maximum : values);
+        int valueWidth = Menu::textWidth(value, size);
+        if (!layout.compact && !editing) {
+            formatValue(value, sizeof(value), field, fieldPrecision(field, cfg.decimalMode), maximum);
+            const int reserved = Menu::textWidth(value, size);
+            if (reserved > valueWidth) valueWidth = reserved;
+        }
+        const int cellWidth = labelValueOffset(prefix, size, layout.valueGap) + valueWidth;
+        metrics.cellWidths[field] = cellWidth;
+        if (cellWidth > metrics.widestCell) metrics.widestCell = cellWidth;
+    }
+    wrapHorizontalRows(metrics, cfg, editing, kSafeRight - style.x, layout);
     return metrics;
 }
 
@@ -520,7 +565,7 @@ void drawStandardHorizontal(Menu *menu, const MetadataDisplayLiveCfg &cfg,
     const int maxX = clampi(kSafeRight - metrics.widestCell, 0, kSafeRight);
     if (placed.x > maxX) {
         placed.x = (u16)maxX;
-        metrics = horizontalMetrics(cfg, placed, editing, size, values, layout);
+        wrapHorizontalRows(metrics, cfg, editing, kSafeRight - placed.x, layout);
     }
     lineH = lineHeight(size, layout.rowGap, metrics.rows);
     placed.y = (u16)clampi(placed.y, 0,
@@ -531,42 +576,36 @@ void drawStandardHorizontal(Menu *menu, const MetadataDisplayLiveCfg &cfg,
     int y = placed.y;
     int rowWidth = 0;
     int rowFields = 0;
-    u16 slot = 0;
+    u16 slots[MetadataDisplay::FIELD_COUNT];
+    fieldSlots(cfg, slots);
     char prefix[48], value[48];
 
-    for (int field = 0; field < MetadataDisplay::FIELD_COUNT; field++) {
-        const char *label = fieldLabel(cfg,field);
-        snprintf(prefix, sizeof(prefix), "%s: ", label);
+    for (int pos = 0; pos < MetadataDisplay::FIELD_COUNT; ++pos) {
+        const int field = cfg.order[pos];
+        if (!editing && !(cfg.fieldMask & fieldBit(field))) continue;
+        const u16 slot = slots[field];
+        snprintf(prefix, sizeof(prefix), "%s: ", fieldLabel(cfg, field));
         const u16 prefixSlots = (u16)Creation::glyphCount(prefix);
         const u16 valueSlots = kMaximumValueSlots[field];
         const int prefixWidth = labelValueOffset(prefix, size, layout.valueGap);
-        const int cellWidth = prefixWidth + metrics.valueWidths[field];
+        const int cellWidth = metrics.cellWidths[field];
 
-        if (editing || (cfg.fieldMask & fieldBit(field))) {
-            if (horizontalWrap(rowWidth, rowFields, cellWidth, available, layout)) {
-                y += lineH;
-                rowWidth = 0;
-                rowFields = 0;
-            }
-            const int x = placed.x + rowWidth + (rowFields ? layout.fieldGap : 0);
-
-            formatValue(value, sizeof(value), field, fieldPrecision(field), values);
-            const u16 valueCount = (u16)Creation::glyphCount(value);
-            const u16 valueSlot = valueCount < valueSlots
-                                      ? slot + prefixSlots + valueSlots - valueCount
-                                      : slot + prefixSlots;
-            Creation::drawTextLine(menu, placed, textRgb,
-                                   SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
-                                   prefix, x, y, size, slot, true,
-                                   selectedSlot);
-            Creation::drawTextLine(
-                menu, placed, textRgb, SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
-                value, x + prefixWidth,
-                y, size, valueSlot, true, selectedSlot);
-            rowWidth += (rowFields ? layout.fieldGap : 0) + cellWidth;
-            rowFields++;
+        if (horizontalWrap(rowWidth, rowFields, cellWidth, available, layout)) {
+            y += lineH;
+            rowWidth = 0;
+            rowFields = 0;
         }
-        slot = (u16)(slot + prefixSlots + valueSlots);
+        const int x = placed.x + rowWidth + (rowFields ? layout.fieldGap : 0);
+
+        formatValue(value, sizeof(value), field, fieldPrecision(field, cfg.decimalMode), values);
+        Creation::drawTextLine(menu, placed, textRgb,
+                               SUSAMUNE_METADATA_STYLE_TEXT_SLOTS,
+                               prefix, x, y, size, slot, true,
+                               selectedSlot);
+        drawFieldValue(menu, placed, textRgb, value, x + prefixWidth, y, size,
+                       slot + prefixSlots, valueSlots, selectedSlot);
+        rowWidth += (rowFields ? layout.fieldGap : 0) + cellWidth;
+        rowFields++;
     }
 }
 
@@ -583,6 +622,8 @@ CreationStyle MetadataDisplay::defaultStyle() {
 
 void MetadataDisplay::resetDefaults() {
     MetadataValues::reset();
+    MetadataOrder::reset(mCfg.order);
+    mCfg.decimalMode = 0;
     mCfg.x            = 16;
     mCfg.y            = 112;
     mCfg.fieldMask    = SUSAMUNE_METADATA_FIELD_ALL;
@@ -615,7 +656,10 @@ void MetadataDisplay::adopt(const volatile SusamuneMetadataDisplayCfg *src) {
 
     if (src->x != SUSAMUNE_INPUT_CFG_U16_UNSET) mCfg.x = src->x;
     if (src->y != SUSAMUNE_INPUT_CFG_U16_UNSET) mCfg.y = src->y;
-    if (src->fieldMask != SUSAMUNE_INPUT_CFG_U16_UNSET) mCfg.fieldMask = src->fieldMask;
+    if (src->fieldMask != SUSAMUNE_INPUT_CFG_U16_UNSET) {
+        mCfg.fieldMask = src->fieldMask & SUSAMUNE_METADATA_FIELD_ALL;
+        mCfg.decimalMode = unpackDecimalMode(src->fieldMask);
+    }
     if (src->startVisible != SUSAMUNE_INPUT_CFG_U8_UNSET)
         mCfg.startVisible = src->startVisible != 0;
     if (src->scale != SUSAMUNE_INPUT_CFG_U8_UNSET) mCfg.scale = src->scale;
@@ -652,6 +696,7 @@ void MetadataDisplay::adoptStyle(const volatile SusamuneMetadataStyleCfg *src) {
         return;
     }
 
+    MetadataOrder::load(mCfg.order, &src->reserved0[6]);
     const u16 p = src->present;
     if(p & SUSAMUNE_METADATA_STYLE_EXTRA_FIELDS) mCfg.fieldMask=(mCfg.fieldMask&0x7FFu)|(u32(src->reserved0[5])<<11);
     if (p & SUSAMUNE_METADATA_STYLE_TEXT_A) mStyle.textA = src->textA;
@@ -686,7 +731,7 @@ void MetadataDisplay::stageInto(volatile SusamuneMetadataDisplayCfg *dst) const 
     dst->version      = SUSAMUNE_METADATA_CFG_VERSION;
     dst->x            = mStyle.x;
     dst->y            = mStyle.y;
-    dst->fieldMask    = mCfg.fieldMask & 0x7FFu;
+    dst->fieldMask    = packDisplayFields(mCfg.fieldMask, mCfg.decimalMode);
     dst->startVisible = mCfg.startVisible;
     dst->scale        = mStyle.scale;
     dst->labelMode    = mCfg.labelMode;
@@ -725,6 +770,7 @@ void MetadataDisplay::stageStyleInto(volatile SusamuneMetadataStyleCfg *dst) con
     dst->reserved0[3] = mCompact;
     dst->reserved0[4] = mValueGap;
     dst->reserved0[5] = (u8)(mCfg.fieldMask >> 11);
+    MetadataOrder::store(mCfg.order, &dst->reserved0[6]);
     for (u32 i = 0; i < sizeof(dst->slotPresent); i++) dst->slotPresent[i] = 0;
     for (int i = 0; i < SUSAMUNE_METADATA_STYLE_TEXT_SLOTS; i++) {
         const bool override = mTextRgb[i][0] != mTextRgb[base][0] ||
@@ -743,6 +789,8 @@ void MetadataDisplay::markDirty() {
 }
 
 void MetadataDisplay::resetLayout() {
+    MetadataOrder::reset(mCfg.order);
+    mCfg.decimalMode = 0;
     const CreationStyle defaults = defaultStyle();
     mStyle.x     = defaults.x;
     mStyle.y     = defaults.y;
@@ -774,12 +822,15 @@ void MetadataDisplay::clampLayout() {
     mStyle.x = (u16)clampi(mStyle.x, 0, 620);
     if (mCfg.labelMode != SUSAMUNE_METADATA_LABEL_CUSTOM &&
         gSettings.getBool(SETTING_METADATA_HORIZONTAL)) {
+        const bool editor = editing();
         HorizontalMetrics metrics =
-            horizontalMetrics(mCfg, mStyle, editing(), size, editorValues(), layout);
-        int maxX = kSafeRight - metrics.widestCell;
-        if (maxX < 0) maxX = 0;
-        mStyle.x = (u16)clampi(mStyle.x, 0, maxX);
-        lines = horizontalMetrics(mCfg, mStyle, editing(), size, editorValues(), layout).rows;
+            horizontalMetrics(mCfg, mStyle, editor, size, editorValues(), layout);
+        const u16 x = (u16)clampi(mStyle.x, 0, clampi(kSafeRight - metrics.widestCell, 0, kSafeRight));
+        if (x != mStyle.x) {
+            mStyle.x = x;
+            wrapHorizontalRows(metrics, mCfg, editor, kSafeRight - x, layout);
+        }
+        lines = metrics.rows;
     }
     if (!gSettings.getBool(SETTING_METADATA_HORIZONTAL) && lines > 0)
         size = clampi(size, 7, kSafeBottom / lines - 3);
@@ -797,7 +848,21 @@ void MetadataDisplay::syncLegacyStyle() {
     mCfg.backgroundAlpha = mStyle.bgA;
 }
 
+const char *MetadataDisplay::orderedFieldName(int row) const {
+    const int field = mCfg.order[row];
+    return menuRowName(field < 11 ? field + 2 : field + 10);
+}
+
+void MetadataDisplay::moveField(int from, int to) {
+    const u8 field = mCfg.order[from];
+    mCfg.order[from] = mCfg.order[to];
+    mCfg.order[to] = field;
+    markDirty();
+}
+
 const char *MetadataDisplay::menuRowName(int row) {
+    if (row == 30) return "Decimal places";
+    if (row == 29) return "Field order";
     if (row >= 21 && row < 29) return MetadataValues::label(row-21,true);
     if (row < 0 || row >= menuRowCount()) return "";
     if (row == 11 + 5) return "Field gap";
@@ -811,6 +876,8 @@ const char *MetadataDisplay::menuRowName(int row) {
 }
 
 const char *MetadataDisplay::menuRowValue(int row) const {
+    if (row == 30) return mCfg.decimalMode ? numberLabel(mCfg.decimalMode - 1) : "Default";
+    if (row == 29) return "Edit";
     if(row>=21 && row<29)return onOffText((mCfg.fieldMask & fieldBit(row-10))!=0);
     if (row == 11 + 5) return numberLabel(mFieldGap);
     if (row == 11 + 6) return numberLabel(mRowGap);
@@ -856,12 +923,14 @@ void MetadataDisplay::adjustMenuRow(int row, int dir) {
         if (row == 11 + 7) mColumns = (u8)((mColumns + step + FIELD_COUNT + 1) % (FIELD_COUNT + 1));
         if (row == 11 + 8) mCompact = !mCompact;
         if (row == 11 + 9) mValueGap = (u8)((mValueGap + step + 33) % 33);
+        if (row == 30) mCfg.decimalMode = (u8)((mCfg.decimalMode + step + 7) % 7);
         markDirty();
     }
 }
 
 void MetadataDisplay::buildEditorPreview() {
-    const Values v = editorValues();
+    Values v = editorValues();
+    v.decimalMode = mCfg.decimalMode;
     int out = 0;
     auto appendLine = [&](const char *line) {
         while (*line && out < SUSAMUNE_METADATA_STYLE_TEXT_SLOTS) {
@@ -932,8 +1001,13 @@ void MetadataDisplay::draw(Menu *menu, bool force) const {
     }
 
     const bool editor = editing();
-    const Values maximum = editorValues();
-    const Values v = editor ? maximum : readValues();
+    Values maximum = editorValues();
+    maximum.decimalMode = mCfg.decimalMode;
+    // Custom format tokens can reference fields hidden in the standard layout.
+    const bool custom = mCfg.labelMode == SUSAMUNE_METADATA_LABEL_CUSTOM;
+    const unsigned extraFields = custom ? 0xffu : (mCfg.fieldMask >> FIELD_DIRECTION);
+    Values v = editor ? maximum : readValues(extraFields);
+    v.decimalMode = mCfg.decimalMode;
     const LayoutOptions layout = layoutOptions(mFieldGap, mRowGap, mColumns, mCompact, mValueGap);
     int size  = textSize(mStyle);
     const int lines = editor && mCfg.labelMode != SUSAMUNE_METADATA_LABEL_CUSTOM
@@ -944,7 +1018,7 @@ void MetadataDisplay::draw(Menu *menu, bool force) const {
     const u16 selected = editor && mEditor.target()
                              ? mEditor.target() - 1 : 0xffff;
 
-    if (mCfg.labelMode == SUSAMUNE_METADATA_LABEL_CUSTOM) {
+    if (custom) {
         drawCustom(menu, mStyle, mTextRgb, mFormat, mFormatLength,
                    v, maximum, size, lineH, selected);
         return;

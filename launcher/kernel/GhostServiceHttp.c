@@ -101,7 +101,7 @@ int GhostHttpFeed(struct GhostHttp *h, const void *data, unsigned bytes) {
             if (*p++ != (h->state == 5 ? '\r' : '\n')) goto bad;
             --bytes; h->state = h->state == 5 ? 6 : 3; continue;
         }
-        if (++h->headers > 16384u || h->lineSize + 1 >= sizeof(h->line)) goto bad;
+        if ((h->state != 3 && ++h->headers > 16384u) || h->lineSize + 1 >= sizeof(h->line)) goto bad;
         h->line[h->lineSize++] = *p++; --bytes;
         if (h->line[h->lineSize-1] == '\n') {
             if (h->lineSize < 2 || h->line[h->lineSize-2] != '\r') goto bad;

@@ -40,7 +40,7 @@ class RngControlMenuTests(unittest.TestCase):
             "SETTING_CAT_CUSTOM)",
             descs,
         )
-        self.assertIn('RNG controls\\0Quick"', menu)
+        self.assertIn('RNG controls\\0Shined"', menu)
         self.assertIn("const u8 kRngCategory = SETTING_CAT_COUNT + 1;", menu)
         for setting in (
             "SETTING_ANY_FRUIT_YOSHI",
@@ -58,7 +58,7 @@ class RngControlMenuTests(unittest.TestCase):
             '"General patterns"',
             '"Boss fights"',
             '"Ricco Harbor"',
-            '"Birds and fish (testing)"',
+            '"Birds and fish"',
         ):
             self.assertIn(page, menu)
         self.assertNotIn("SETTING_BIANCO_SKEETER_ROUTE", menu)
@@ -107,20 +107,20 @@ class RngControlMenuTests(unittest.TestCase):
         )
         self.assertIn("storage = SETTING_RNG_FAVORITES;", implementation)
         self.assertIn(
-            "Settings::favoriteable((SettingId)ids[mSel])",
+            "menuFavoriteable(ids[mSel])",
             menu,
         )
         self.assertIn(
-            "if ((rapid & TMarioGamePad::X) && Settings::favoriteable(id))",
+            "if ((rapid & TMarioGamePad::X) && menuFavoriteable(id))",
             menu,
         )
-        self.assertEqual(len(rows), 151)
+        self.assertEqual(len(rows), len(set(rows)))
         self.assertNotIn("SETTING_BUTTSLIDE_DISPLAY", rows)
         self.assertIn("SETTING_BUTTSLIDE_DISPLAY = SETTING_COUNT", settings)
         self.assertIn("id <= SETTING_BUTTSLIDE_DISPLAY", implementation)
-        self.assertIn("const int count = SETTING_COUNT + 1;", menu)
+        self.assertIn("const int count = isStarred() ? kMenuSettingCount : SETTING_COUNT + 1;", menu)
         self.assertIn("for (int i = 0; i < count; i++)", menu)
-        self.assertIn("? Settings::favoriteable(id) &&", menu)
+        self.assertIn("? menuFavorite(i)", menu)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 void SusamuneGhostInit(void);
 bool SusamuneGhostPending(void);
 void SusamuneGhostService(void);
+void SusamuneGhostShutdown(void);
 bool SusamuneGhostQuiescent(void);
 /* PPC parked, FAT/DI excluded: drain one pass and latch until Init.
  * A failed close requires a kernel restart; it never certifies quiescence. */

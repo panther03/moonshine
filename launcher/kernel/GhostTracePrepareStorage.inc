@@ -9,7 +9,8 @@ static unsigned traceHeader(unsigned char h[64],unsigned nonce,unsigned run,unsi
 }
 static void prepareReply(unsigned ack,unsigned phase,unsigned status,unsigned run,unsigned ownerSequence) {
     volatile struct MsTracePrepareResponse*r=&PREPBOX->response;
-    r->ack=ack;r->phase=phase;r->status=status|(WRITER->retiring.phase?MS_TRACE_RETIRE_PENDING:0u);r->run=run;r->ownerSequence=ownerSequence;
+    r->ack=ack;r->phase=phase;r->status=status|(WRITER->retiring.phase?MS_TRACE_RETIRE_PENDING:0u)|
+        (WRITER->queueWake==2?MS_TRACE_QUEUE_AVAILABLE:0u);r->run=run;r->ownerSequence=ownerSequence;
     sync_after_write((void*)r,32);
 }
 static void preparePublish(void) {
@@ -63,7 +64,7 @@ static int prepareAdmitted(unsigned allowed) {
     struct TracePrepare*p=&WRITER->prepare;struct MsTracePreparePermit q;unsigned now=read32(HW_TIMER);
     sync_before_read((void*)&PREPBOX->permit,32);memcpy(&q,(const void*)&PREPBOX->permit,32);
     if(q.magic!=MS_TRACE_PREPARE_MAGIC||q.version!=MS_TRACE_PREPARE_VERSION||q.bootNonce!=WRITER->response.nonce||
-       !q.sequence||!(q.flags&allowed)||(q.flags&~(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG))||q.queued>MS_TRACE_PREPARE_MAX_QUEUED||q.reserved)return 0;
+       !q.sequence||!(q.flags&allowed)||(q.flags&~(MS_TRACE_PREPARE_READY_FLAG|MS_TRACE_PREPARE_METADATA_FLAG|MS_TRACE_PREPARE_FILE_ONLY_FLAG))||q.queued>MS_TRACE_PREPARE_MAX_QUEUED||q.reserved)return 0;
     if(p->permitSequence!=q.sequence){p->permitReady=p->permitSequence&&now-p->permitTick<1898437u/4u;p->permitSequence=q.sequence;p->permitTick=now;}
     return p->permitReady&&now-p->permitTick<1898437u/4u&&!GhostTraceReadStorageActive();
 }

@@ -1,4 +1,4 @@
-"""One checked release pipeline for every prototype from PR27 onward."""
+"""Build and verify Moonshine Timewarp packages from the current checkout."""
 from __future__ import annotations
 
 import argparse
@@ -9,17 +9,43 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
 from gen_mod_bin import build_mod_bin, verified_artifact
+from package_dolphin_native import FILES as DOLPHIN_FILES
 from package_launcher import launcher_files
-from timewarp_emulator_export import verify_current_inputs
+from package_timewarp_dolphin import verify_application
+from timewarp_emulator_export import export as export_dolphin, verify_current_inputs
 from timewarp_wii_online_probe import installer_checks, kernel_budget, STATE_SHARE_FILES
 import timewarp_timer_guard as timer
 
 ROOT = Path(__file__).resolve().parents[1]
 REGIONS = ("jp", "us", "pal")
+PUBLIC_OPTIONS = {
+    "ENABLE_COMPRESSED_MOD": "ON",
+    "TIMEWARP_PINNED_LINK": "ON",
+    "TIMEWARP_SHARED_STORE": "ON",
+    "TIMEWARP_HEAP_GAP": "ON",
+    "TIMEWARP_QUICK_REPLAY": "ON",
+    "TIMEWARP_LIVE_RACING": "ON",
+    "TIMEWARP_QF_MEMORY": "ON",
+    "TIMEWARP_UPPER_MENU_CODE": "ON",
+    "MOONSHINE_GHOST_TRACE": "ON",
+    "VERIFY_TIMEWARP_TIMER": "ON",
+    "ENABLE_SAVESTATE_DBG": "OFF",
+    "ENABLE_MEM_DIAGNOSTICS": "OFF",
+    "ENABLE_DEBUG_WARPS": "OFF",
+    "UPDATE_ISO_METADATA": "OFF",
+    "LAUNCHER_DISABLE_SUSAMUNE_PATCH": "OFF",
+    "MOONSHINE_MEMORY_TELEMETRY": "OFF",
+    "MOONSHINE_MEMORY_CAPTURE": "OFF",
+    "MOONSHINE_MEMORY_MONITOR_ONLY": "OFF",
+    "MOONSHINE_GHOST_TRACE_CONTROL": "OFF",
+    "SUSAMUNE_SAVE_PROBE": "OFF",
+    "TIMEWARP_QF_MEMORY_PILOT": "OFF",
+}
 
 
 @dataclass(frozen=True)
@@ -64,11 +90,20 @@ def save(path, value):
 def sources():
     names = subprocess.check_output([
         "git", "ls-files", "-co", "--exclude-standard", "src", "include", "scripts",
-        "data", "doc", "launcher", "tools/state_share", "tools/dolphin_online", "maps", "vendor", "cmake",
-        "CMakeLists.txt", "CMakePresets.json", "README.md", "CONTRIBUTING.md"],
+        "data", "doc", "launcher", "native", "tools/state_share", "tools/dolphin_online",
+        "tools/ghost_trace/inspect_trace.py", "maps", "vendor", "cmake", "toolchain",
+        "CMakeLists.txt", "CMakePresets.json", "README.md", "CONTRIBUTING.md", "LICENSE"],
         cwd=ROOT, text=True).splitlines()
     return {name: sha((ROOT / name).read_bytes()) for name in sorted(set(names))
             if not name.endswith("nintendont_devkitpro_win32.zip")}
+
+
+def profile(release, target):
+    if target not in ("console", "emu"):
+        raise ValueError("Unknown build target")
+    return dict(PUBLIC_OPTIONS, IS_EMULATOR="ON" if target == "emu" else "OFF",
+                VERS=";".join(REGIONS), LAUNCHER_DEFAULT_SOURCE="sd",
+                LAUNCHER_VERSION=release.version)
 
 
 def configure(release, cmake, target):
@@ -78,21 +113,29 @@ def configure(release, cmake, target):
     if not ninja:
         raise ValueError("Run with the build virtualenv Python, or put Ninja on PATH")
     command = [cmake, "-S", str(ROOT), "-B", str(release.tree(target)), "-G", "Ninja",
-               "-DCMAKE_MAKE_PROGRAM=" + str(ninja), "-DSUSAMUNE_PYTHON=" + sys.executable,
-               "-DVERS=jp;us;pal", "-DIS_EMULATOR=" + ("ON" if target == "emu" else "OFF"),
-               "-DLAUNCHER_DEFAULT_SOURCE=sd", "-DLAUNCHER_VERSION=" + release.version]
-    for flag in ("ENABLE_COMPRESSED_MOD", "TIMEWARP_PINNED_LINK", "TIMEWARP_SHARED_STORE",
-                 "TIMEWARP_HEAP_GAP", "TIMEWARP_QUICK_REPLAY", "TIMEWARP_LIVE_RACING",
-                 "VERIFY_TIMEWARP_TIMER"):
-        command.append("-D" + flag + "=ON")
-    for flag in ("ENABLE_SAVESTATE_DBG", "ENABLE_MEM_DIAGNOSTICS", "ENABLE_DEBUG_WARPS",
-                 "LAUNCHER_DISABLE_SUSAMUNE_PATCH"):
-        command.append("-D" + flag + "=OFF")
+               "-DCMAKE_MAKE_PROGRAM=" + str(ninja), "-DSUSAMUNE_PYTHON=" + sys.executable]
+    command.extend(f"-D{name}={value}" for name, value in profile(release, target).items())
     subprocess.run(command, cwd=ROOT, check=True)
+
+
+def verified_profile(release, target):
+    expected = profile(release, target)
+    keys = {}
+    for line in (release.tree(target) / "CMakeCache.txt").read_text().splitlines():
+        setting, separator, value = line.partition("=")
+        if separator and ":" in setting:
+            name, kind = setting.split(":", 1)
+            if name in expected and kind != "INTERNAL":
+                keys[name] = value
+    differences = [name for name, value in expected.items() if keys.get(name) != value]
+    if differences:
+        raise ValueError("Release build options differ: " + ", ".join(differences))
+    return expected
 
 
 def checked_build(release, target):
     build = release.tree(target)
+    verified_profile(release, target)
     baseline = json.loads(timer.BASELINE.read_text())
     timer.verify(baseline, build, target, REGIONS)
     result, mods = {}, {}
@@ -102,6 +145,8 @@ def checked_build(release, target):
         if (manifest.get("target") != target or manifest.get("transport_environment") !=
                 ("console" if target == "console" else "dolphin")):
             raise ValueError("Wrong target manifest: " + region)
+        if not manifest.get("menu_code"):
+            raise ValueError("Current MSGT menu image missing: " + region)
         proof_bytes = verified_artifact(manifest["pinned_link_receipt"], build, "link receipt")
         proof = json.loads(proof_bytes)
         verify_current_inputs(proof, build, region)
@@ -135,19 +180,91 @@ def build(release, cmake, target, jobs):
     if before != sources():
         raise ValueError("Sources changed during build; repeat after edits finish")
     save(release.tree(target) / f"{release.tag}-build-receipt.json", dict(
-        passed=True, target=target, command=command, sources=before, mods=descriptions,
+        passed=True, target=target, profile=verified_profile(release, target),
+        command=command, sources=before, mods=descriptions,
         scope="Current source build and protected-region checks; no hardware runtime claim"))
 
 
-def package(release, output):
-    if output.exists():
-        raise FileExistsError("Package directory is create-only: " + str(output))
+def write_archive(output, filename, files):
+    archive_path = output / filename
+    with zipfile.ZipFile(archive_path, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+        for name, data in sorted(files.items()):
+            info = zipfile.ZipInfo(name, (2026, 10, 24, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data)
+    with zipfile.ZipFile(archive_path) as archive:
+        if (archive.testzip() is not None or sorted(archive.namelist()) != sorted(files) or
+                any(archive.read(name) != data for name, data in files.items())):
+            raise ValueError("Package readback differs")
+    digest = sha(archive_path.read_bytes())
+    archive_path.with_suffix(".zip.sha256").write_text(digest + "  " + filename + "\n", encoding="ascii")
+    return dict(path=filename, sha256=digest, files={
+        name: dict(bytes=len(data), sha256=sha(data)) for name, data in files.items()})
+
+
+def build_dolphin_archives(release, output, isos):
+    build = release.tree("emu")
+    common = {name: (ROOT / path).read_bytes() for name, path in DOLPHIN_FILES.items()}
+    readme = {
+        "en": (
+            f"Moonshine {release.version} - standard Dolphin\n\n"
+            "Use Python 3.10 or later and a clean JP 1.0, US, or PAL ISO. "
+            "On Windows, drag the ISO onto Apply-ISO.cmd. On other systems, run "
+            "python apply_patch.py with the original ISO path.\n\n"
+            "In Dolphin, choose File > Open User Folder, then close Dolphin. "
+            "Drag its user folder onto Setup-Dolphin.cmd, or run "
+            "python setup_dolphin_data.py --help. Open the patched ISO after setup. "
+            "The default menu shortcut is Y + Start.\n\n"
+            "Close Dolphin before sharing or importing files. Run python manage_data.py --help. "
+            "Use export-ghost for a saved MSGT GCI and import-ghost for a same-region Wii export. "
+            "Dolphin memory card capacity still applies.\n"
+        ),
+        "ja": (
+            f"Moonshine {release.version} - Dolphin 日本語版\n\n"
+            "Python 3.10 以降と、未改造の日本版 1.0 ISO を用意してください。"
+            "Windows では ISO を Apply-ISO.cmd にドラッグします。"
+            "その他の環境では python apply_patch.py に元の ISO のパスを指定します。\n\n"
+            "Dolphin の「ファイル」からユーザーフォルダーを開き、Dolphin を終了します。"
+            "フォルダーを Setup-Dolphin.cmd にドラッグするか、"
+            "python setup_dolphin_data.py --help を実行してください。"
+            "セットアップ後にパッチ済み ISO を起動します。"
+            "初期設定では Y ＋ スタートでメニューが開きます。\n\n"
+            "ファイルを共有・読み込みする前に Dolphin を終了してください。"
+            "python manage_data.py --help を実行してください。"
+            "保存した MSGT の GCI には export-ghost を使用します。"
+            "同じ地域の Wii 版から書き出した MSGT には import-ghost を使用します。\n"
+        ),
+    }
+    archives = {}
+    with tempfile.TemporaryDirectory(prefix="dolphin-patch-", dir=output) as folder:
+        folder = Path(folder)
+        for language, label in (("en", "English"), ("ja", "Japanese")):
+            files = dict(common)
+            files["README.txt"] = readme[language].encode("utf-8")
+            regions = REGIONS if language == "en" else ("jp",)
+            for region in regions:
+                patch = folder / f"moonshine_{region}.bps"
+                proof = export_dolphin(isos[region], build, region, patch, language)
+                application = verify_application(isos[region], build, patch, region, folder / "verification.iso")
+                files["patches/" + patch.name] = patch.read_bytes()
+                files[f"verification/{region}.json"] = (json.dumps(
+                    dict(export=proof, application=application), indent=2) + "\n").encode("utf-8")
+                patch.unlink()
+                patch.with_suffix(".bps.json").unlink()
+            filename = f"Moonshine-PR{release.number}-Dolphin-{label}.zip"
+            archives[language] = write_archive(output, filename, files)
+    return archives
+
+
+def collect_packages(release, output, isos=None):
     current = sources()
     builds, mods = {}, None
-    for target in ("console", "emu"):
+    for target in (("console", "emu") if isos else ("console",)):
         receipt = json.loads((release.tree(target) / f"{release.tag}-build-receipt.json").read_text())
         if receipt.get("passed") is not True or receipt["sources"] != current:
             raise ValueError("Build source receipt is stale: " + target)
+        if receipt.get("profile") != profile(release, target):
+            raise ValueError("Build feature profile is stale: " + target)
         builds[target], checked = checked_build(release, target)
         if builds[target] != receipt["mods"]:
             raise ValueError("Build artifacts differ from source receipt: " + target)
@@ -168,45 +285,47 @@ def package(release, output):
                            japanese_ui=release.tree("console") / "ja_ui.bin")
     files = {name.replace("apps/moonshine_launcher", release.app, 1): data for name, data in files.items()}
     meta = ET.fromstring(files[release.app + "/meta.xml"])
-    meta.find("name").text = f"Moonshine Prototype {release.number}"
+    meta.find("name").text = f"Moonshine PR{release.number}"
     meta.find("short_description").text = release.summary
-    meta.find("long_description").text = f"JP, US and PAL. See TESTING.txt for PR{release.number} checks and remaining hardware validation."
     files[release.app + "/meta.xml"] = ET.tostring(meta, encoding="utf-8", xml_declaration=True)
-    files[release.app + "/TESTING.txt"] = (ROOT / f"doc/{release.tag}-testing.txt").read_bytes()
-    files[release.app + "/NEXT-STEPS.txt"] = (ROOT / f"doc/{release.tag}-next-steps.txt").read_bytes()
-    files[release.app + "/GHOST-SERVICE-PROPOSAL.txt"] = (ROOT / "doc/ghost-service-proposal.txt").read_bytes()
-    files[release.app + "/GHOST-FORMAT.md"] = (ROOT / "doc/ghost_format.md").read_bytes()
-    bearssl_license = ROOT / "launcher/third_party/bearssl/LICENSE.txt"
-    if bearssl_license.is_file():
-        files[release.app + "/licenses/BearSSL.txt"] = bearssl_license.read_bytes()
+    for suffix, name in (("testing", "TESTING.txt"), ("next-steps", "NEXT-STEPS.txt")):
+        notes = ROOT / f"doc/{release.tag}-{suffix}.txt"
+        if notes.is_file():
+            files[release.app + "/" + name] = notes.read_bytes()
     for name in STATE_SHARE_FILES:
         files[release.app + "/State sharing/" + name] = (ROOT / "tools/state_share" / name).read_bytes()
-    output.mkdir(parents=True)
+    for label, source in (("Moonshine", "LICENSE"), ("BearSSL", "launcher/third_party/bearssl/LICENSE.txt")):
+        files[f"{release.app}/licenses/{label}.txt"] = (ROOT / source).read_bytes()
     installer = installer_checks(output, mods)
-    if sources() != current:
-        raise ValueError("Sources changed during packaging")
-    archives = {}
-    for language, suffix in (("en", ""), ("ja", "-Japanese")):
+    for name in ("source", "dll"):
+        installer[name]["path"] = Path(installer[name]["path"]).relative_to(output).as_posix()
+    archives = {"console": {}}
+    for language, label in (("en", "English"), ("ja", "Japanese")):
         variant = dict(files)
         variant[release.app + "/language.txt"] = (language + "\n").encode("ascii")
-        archive_path = output / (f"Moonshine-Online-Prototype-{release.number}" + suffix + ".zip")
-        with zipfile.ZipFile(archive_path, "x", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for name, data in sorted(variant.items()):
-                info = zipfile.ZipInfo(name, (2026, 10, 24, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                archive.writestr(info, data)
-        with zipfile.ZipFile(archive_path) as archive:
-            if (archive.testzip() is not None or set(archive.namelist()) != set(variant) or
-                    any(archive.read(name) != data for name, data in variant.items())):
-                raise ValueError("Package readback differs")
-        digest = sha(archive_path.read_bytes())
-        archive_path.with_suffix(".zip.sha256").write_text(digest + "  " + archive_path.name + "\n")
-        archives[language] = dict(path=str(archive_path), sha256=digest,
-            files={name: dict(bytes=len(data), sha256=sha(data)) for name, data in variant.items()})
-        print(str(archive_path))
-    save(output / "receipt.json", dict(passed=True, archives=archives,
+        filename = f"Moonshine-PR{release.number}-Wii-{label}.zip"
+        archives["console"][language] = write_archive(output, filename, variant)
+    if isos:
+        archives["emu"] = build_dolphin_archives(release, output, isos)
+    if sources() != current:
+        raise ValueError("Sources changed during packaging")
+    save(output / "release-manifest.json", dict(passed=True, version=release.version, archives=archives,
         builds=builds, kernel_budget=budget, installer=installer, sources=current,
-        scope="Source builds, protected-region checks, production installer and ZIP readback; hardware checks pending"))
+        scope="Source builds, protected-region checks, installer and ZIP checks; configured Dolphin patches are also applied and compared. Runtime and hardware acceptance are separate."))
+
+
+def package(release, output, isos=None):
+    if output.exists():
+        raise FileExistsError("Package directory is create-only: " + str(output))
+    if isos and set(isos) != set(REGIONS):
+        raise ValueError("Full packaging requires clean JP, US and PAL ISOs")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".moonshine-release-", dir=output.parent) as folder:
+        staged = Path(folder) / "candidate"
+        staged.mkdir()
+        collect_packages(release, staged, isos)
+        staged.rename(output)
+    print(output)
 
 
 def main():
@@ -218,10 +337,18 @@ def main():
     parser.add_argument("--cmake", default=shutil.which("cmake") or "cmake")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--output", type=Path, default=None)
+    for region in REGIONS:
+        parser.add_argument(f"--{region}-iso", type=Path, help=f"Clean {region.upper()} ISO for Dolphin patches")
     args = parser.parse_args()
     release = Release(args.prototype, args.summary)
     if args.mode == "package":
-        package(release, (args.output or ROOT / "build" / f"{release.tag}-package-release").resolve())
+        if args.target == "emu":
+            parser.error("Use --target all for four downloads, or --target console for Wii only")
+        isos = {region: getattr(args, region + "_iso") for region in REGIONS}
+        if args.target == "all" and not all(isos.values()):
+            parser.error("Provide --jp-iso, --us-iso and --pal-iso, or choose --target console")
+        output = args.output or ROOT / "build" / f"{release.tag}-package-release"
+        package(release, output.resolve(), isos if args.target == "all" else None)
     else:
         for target in (("console", "emu") if args.target == "all" else (args.target,)):
             if args.mode == "configure":

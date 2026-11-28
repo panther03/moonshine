@@ -1,6 +1,6 @@
 #include "GhostTraceBranchStorage.h"
 static const char branchFormat[] TRACE_TEXT="%s" MOONSHINE_RECORDINGS_DIR "/ref_%08X_%08X_%08X_%08X_%08X.msgb";
-static const char sourceFormat[] TRACE_TEXT="%s" MOONSHINE_RECORDINGS_DIR "/trace_%08X_%08X.msgt";
+const char GhostTraceCompletedPathFormat[] TRACE_TEXT="%s" MOONSHINE_RECORDINGS_DIR "/trace_%08X_%08X.msgt";
 static const char branchTemporary[] TRACE_TEXT="mbpt";
 static int branchPath(char*path,const struct MsTraceBranch*b) {
     int n;if(strlen(SusamuneCfgStoragePrefix())>40)return 0;
@@ -85,7 +85,7 @@ failed:
 static int sourceRead(unsigned nonce,unsigned run,unsigned char h[64],unsigned char end[32],FIL*f,char path[160]) {
     UINT done=0;unsigned bytes;
     if(strlen(SusamuneCfgStoragePrefix())>70)return 0;
-    _sprintf(path,sourceFormat,SusamuneCfgStoragePrefix(),nonce,run);
+    _sprintf(path,GhostTraceCompletedPathFormat,SusamuneCfgStoragePrefix(),nonce,run);
     if(f_open_char(f,path,FA_READ|FA_OPEN_EXISTING)!=FR_OK)return 0;
     bytes=f_size(f);
     if(bytes<96||bytes>MS_TRACE_FILE_LIMIT||f_read(f,h,64,&done)!=FR_OK||done!=64||f_lseek(f,bytes-32)!=FR_OK||
@@ -102,7 +102,7 @@ static int prefixSource(const struct MsTraceBranch*b) {
     FIL f;char path[160];unsigned char h[64],chunk[32],end[32],block[8];
     UINT done=0;unsigned bytes,offset,left,raw,stored;FRESULT result;int partial=0,ok;
     if(strlen(SusamuneCfgStoragePrefix())>70)return 0;
-    _sprintf(path,sourceFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
+    _sprintf(path,GhostTraceCompletedPathFormat,SusamuneCfgStoragePrefix(),b->parent.nonce,b->parent.run);
     result=f_open_char(&f,path,FA_READ|FA_OPEN_EXISTING);
     if(result==FR_NO_FILE||result==FR_NO_PATH) {
         strcpy(path+strlen(path)-4,"part");partial=1;
@@ -165,6 +165,12 @@ int GhostTraceBranchLookup(unsigned nonce,unsigned run,unsigned game,struct MsTr
     struct MsTraceBranch key;FIL f;FILINFO info;char path[160];unsigned char raw[128];UINT done=0;unsigned kind,parent[3];FRESULT result;int ok;
     if(!out||!nonce||!run||(game!=0x474d534au&&game!=0x474d5345u&&game!=0x474d5350u))return 0;
     memset(out,0,sizeof(*out));out->nonce=nonce;out->run=run;
+    const struct MsTraceSharedFile *imported;
+    if (GhostTraceImportSource(nonce, run, game, &imported)) {
+        out->file = imported->file;
+        out->runFlags = imported->flags;
+        return 1;
+    }
     if(!traceIdentity(nonce,run,game,&out->file,&out->runFlags,parent))return 0;
     memset(&key,0,sizeof(key));key.nonce=nonce;key.run=run;key.ownerKind=MS_TRACE_BRANCH_FORK_OWNER;key.ownerId=key.ownerGeneration=1;
     if(!branchPath(path,&key))return 0;

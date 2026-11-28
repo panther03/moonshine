@@ -95,6 +95,7 @@ int run(unsigned scenario){
         ).group(1) for field in ("_114", "_116"))
         code += r'''
 namespace GhostModel {
+namespace GhostComparisonNative {bool active;bool displaying(){return active;}}
 struct J3DDrawBuffer {unsigned count,queued;void frameInit(){++count;queued=0;}}a,b,otherA,otherB;
 alignas(8) u8 j3dSys[0x60];
 const u32 kCueEntry=0x200;
@@ -184,11 +185,12 @@ API int ghostRetire(unsigned scenario){
  if(scenario==11)player.mState=0x800447; // cart: keep exact status
  if(scenario==12)player._116=0xffff; // adjacent halfword is not visibility
  if(scenario==13){player._114=0x410;player._116=2;} // low word cannot make Mario visible
+ GhostComparisonNative::active=scenario==14;
  expectedStatus=player.mState;
  onSavestateLoaded();
  if(sSubmitted[0]||sSubmitted[1]||sPrepared[0]||sPrepared[1]||sPreparedAttachments[0]||sPreparedAttachments[1])return 1;
  const bool retired=scenario!=1&&scenario!=2;
- const bool visible=scenario==0||(scenario>=7&&scenario!=13);
+ const bool visible=scenario==0||(scenario>=7&&scenario<=12);
  const bool wet=visible&&scenario!=7&&scenario!=8;
  if(a.count!=retired||b.count!=retired)return 2;
  if(entries!=visible||fluddEntries!=wet||badEntry)return 3;
@@ -239,7 +241,7 @@ API int ghostRetire(unsigned scenario){
                 self.assertEqual(self.lib.ghostRun(scenario, self.word), 0)
 
     def test_restore_rebuilds_visible_mario_without_simulation_or_other_queue_changes(self):
-        for scenario in range(14):
+        for scenario in range(15):
             with self.subTest(scenario=scenario):
                 self.assertEqual(self.lib.ghostRetire(scenario), 0)
 

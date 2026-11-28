@@ -71,6 +71,7 @@
 #include "susamune/ghost.hxx"
 #include "susamune/ghost_storage.hxx"
 #include "susamune/ghost_model.hxx"
+#include "susamune/ghost_stage_context.hxx"
 #include "susamune/mario_colors.hxx"
 #include "susamune/fludd_colors.hxx"
 #include "susamune/mem2_map.h"
@@ -375,6 +376,8 @@ u32 sPendingGeneration;
 bool sAwaitingLoadApproval;
 bool sOrdinaryRamLoad;
 bool sManualRamSave;
+u8 sDeferredSaveSlots;
+u32 sDeferredStage;
 bool sBusy;
 u32 sDurableSlots;
 u32 sPackedChecksums[SavestateManager::kSlotCount];
@@ -682,7 +685,7 @@ bool replaySharedCandidate(const StateCodec::ReadSpan *source, u32 count, u32 sl
 bool compressSharedCandidate(const StateCodec::ReadSpan *source, u32 count, u32 slot,
                             u32 mode, StateCodec::Result &result, StateCodec::ZeroRange zero = {}) {
 #if TIMEWARP_QUICK_REPLAY && !IS_EMULATOR
-    if (!mode && replaySharedCandidate(source, count, slot, result, zero)) return true;
+    if (!mode && sSharedMemory.size && replaySharedCandidate(source, count, slot, result, zero)) return true;
 #endif
     if (!StateStore::begin(sSharedStore, slot, sharedIdentity(slot))) {
         result = {StateCodec::CORRUPT_STREAM, 0, 0, 0};
@@ -763,8 +766,8 @@ bool saveSharedCandidate(const StateCodec::ReadSpan *source, u32 count, u32 raw,
     sCandidate.header.magic = kSnapshotMagic;
     if (compressSharedCandidate(source, count, slot, 0, result, zero)) return true;
 #if TIMEWARP_QUICK_REPLAY && !IS_EMULATOR
-    if (replaySharedCandidate(source, count, slot, result, zero, true) ||
-        (refineSharedRetained(slot) && replaySharedCandidate(source, count, slot, result, zero, true))) return true;
+    if (sSharedMemory.size && (replaySharedCandidate(source, count, slot, result, zero, true) ||
+        (refineSharedRetained(slot) && replaySharedCandidate(source, count, slot, result, zero, true)))) return true;
 #endif
     if (compressSharedCandidate(source, count, slot, 1, result, zero)) return true;
     for (u32 mode = 0; mode < 2; ++mode) {
@@ -772,12 +775,44 @@ bool saveSharedCandidate(const StateCodec::ReadSpan *source, u32 count, u32 raw,
         for (u32 i = 0; i < SavestateManager::kSlotCount; ++i) {
             if (i == slot || !sSlots[i].packedSize ||
                 (!mode && sSharedStore.roots[i].kind != StateStore::QUICK) ||
-                !repackSharedRetained(i, mode != 0)) continue;
+                !sSharedMemory.size || !repackSharedRetained(i, mode != 0)) continue;
             for (u32 kind = 0; kind <= mode + 1; ++kind)
                 if (compressSharedCandidate(source, count, slot, kind, result, zero)) return true;
         }
     }
     return false;
+}
+
+#if !IS_EMULATOR
+__attribute__((noinline, section(".text.moonshine_saveDenseSharedCandidate")))
+bool saveDenseSharedCandidate(const StateCodec::ReadSpan *source, u32 count, u32 slot,
+                              StateCodec::Result &result, StateCodec::ZeroRange zero) {
+    if (result.status != StateCodec::OUTPUT_FULL || result.rawBytes != sCandidate.rawSize ||
+        !StateStore::begin(sSharedStore, slot, sharedIdentity(slot))) return false;
+    const StateCodec::Result dense = StateStore::produceDenseDeflate(sSharedStore, codecWorkspace(),
+        SUSAMUNE_STATE_CODEC_WORKSPACE_SIZE, source, count, result.compressedBytes, zero);
+    if (dense.compressedBytes < result.compressedBytes &&
+        sealSharedCandidate(slot, dense, StateStore::DEFLATE)) {
+        result = dense;
+        return true;
+    }
+    if (!abortSharedCandidate()) __builtin_trap();
+    return false;
+}
+#endif
+
+bool saveSharedRam(const StateCodec::ReadSpan *source,u32 count,u32 raw,u32 slot,
+                   StateCodec::Result &result,StateCodec::ZeroRange zero,bool manual,bool poolOnly) {
+    // A ghost file transfer owns the optional staging and repack windows.
+    // A zero-size stage bounds every allocator write to persistent state banks.
+    const u32 stageBytes=sSharedMemory.size;
+    if(poolOnly)sSharedMemory.size=0;
+    bool fits=saveSharedCandidate(source,count,raw,slot,result,zero);
+#if !IS_EMULATOR
+    if(!fits&&manual)fits=saveDenseSharedCandidate(source,count,slot,result,zero);
+#endif
+    sSharedMemory.size=stageBytes;
+    return fits;
 }
 
 bool compressCandidate(const StateCodec::ReadSpan *source, u32 sourceCount,
@@ -1051,8 +1086,7 @@ void reconcilePauseAudio(u8 previousState) {
 // opening wipe fades the stage back in, the director reaches
 // STATE_GAME_STARTING (2) / the opening-wipe state (3), where Mario plays his
 // materialise-in animation before the "GO": the whole stage is loaded and
-// visible by then (SMS loads everything up front -- nothing streams in
-// dynamically), so snapshotting is safe. Allow state >= 2.
+// visible by then. A departure fade invalidates the slot context again.
 bool inLoadTransition() {
     if (!gpMarDirector || RetailInput::stageDirector() != gpMarDirector) {
         return true;
@@ -1060,10 +1094,10 @@ bool inLoadTransition() {
     if (gpMarDirector->_260 == 0) {
         return true; // setup thread still loading -- all-black screen
     }
-    if (gpMarDirector->mCurState < TMarDirector::STATE_GAME_STARTING) {
-        return true; // black init (0) / intro-cutscene (1) still playing
-    }
-    return false;
+    const u8 state = gpMarDirector->mCurState;
+    return state < TMarDirector::STATE_GAME_STARTING ||
+        state == TMarDirector::STATE_STAGE_EXIT ||
+        state == TMarDirector::STATE_STAGE_EXIT_2;
 }
 
 bool archiveStageReady(bool restore = false) {
@@ -1210,7 +1244,7 @@ u32 appendSharedImport(const StateStorage::Result &result, bool &imported, bool 
         sCandidate.rawSize, sCandidate.adler32};
     if (!sealSharedCandidate(sDiskSlot, decoded, sDiskImport.kind))
         return StateStore::capacityRefused(sSharedStore) ? SUSAMUNE_STATE_FULL : SUSAMUNE_STATE_BAD_FILE;
-    if (!GhostRecording::checkpointSaved(sDiskSlot, sCandidate.generation)) __builtin_trap();
+    if (!GhostRecording::checkpointSaved(sDiskSlot, sCandidate.generation, sCandidate.trace.magic!=0)) __builtin_trap();
     sDurableSlots |= 1u << sDiskSlot;
     imported = true;
     return SUSAMUNE_STATE_OK;
@@ -1381,6 +1415,7 @@ SavestateManager::SavestateManager() {
     memset(&sPendingSD, 0, sizeof(sPendingSD));
     sPendingSlot = sPendingGeneration = 0;
     sAwaitingLoadApproval = sBusy = false;
+    sDeferredSaveSlots = 0;
     sDurableSlots = 0;
     memset(sPackedChecksums, 0, sizeof(sPackedChecksums));
     sDiskActive = sExplicitTransfer = sTransferReady = false;
@@ -1613,7 +1648,8 @@ bool SavestateManager::beginSDExport(u32 slot, u32 expectedGeneration, const cha
     sExplicitTransfer = project != nullptr;
     sDiskStarted = OSGetTime();
     sDiskActive = true;
-    sDiskStatus = STORAGE_TEXT("Saving state to SD...", "Saving state to file...");
+    sDiskStatus = saved.trace.magic ? "Saving state without ghost continuation..." :
+        STORAGE_TEXT("Saving state to SD...", "Saving state to file...");
     return true;
 }
 #pragma clang section text=""
@@ -1802,7 +1838,7 @@ void SavestateManager::updateDisk() {
                 sCandidate.packedSize, reinterpret_cast<const u8 *>(StateStorage::stagingBase()), StateStorage::stagingSize());
             if (valid) {
                 sCandidate.generation = nextGeneration();
-                if (!GhostRecording::checkpointSaved(sDiskSlot, sCandidate.generation)) __builtin_trap();
+                if (!GhostRecording::checkpointSaved(sDiskSlot, sCandidate.generation, sCandidate.trace.magic!=0)) __builtin_trap();
                 sCandidate.metadataTag = metadataTag(sCandidate);
                 sSlots[sDiskSlot] = sCandidate;
                 sDurableSlots |= 1u << sDiskSlot;
@@ -1888,6 +1924,34 @@ bool SavestateManager::clearSlot(u32 slot, u32 expectedGeneration) {
     return true;
 }
 
+bool SavestateManager::manualSaveWaiting(){return sDeferredSaveSlots!=0;}
+
+bool SavestateManager::deferManualSave(u32 slot){
+    if(slot>=kSlotCount)return false;
+    const u32 stage=GhostStageContext::generation();
+    if(stage!=sDeferredStage)sDeferredSaveSlots=0;
+    if(!sDeferredSaveSlots)feedback("queued","State save queued");
+    sDeferredStage=stage;
+    sDeferredSaveSlots|=1u<<slot;
+    return true;
+}
+
+void SavestateManager::retryManualSave(){
+    if(!sDeferredSaveSlots)return;
+    if(sBusy||diskBusy()||mLoadPending||sAwaitingLoadApproval)return;
+    if(sDeferredStage!=GhostStageContext::generation() || inLoadTransition()){
+        sDeferredSaveSlots=0;
+        feedback("E:loading","Stage changed before state save");
+        return;
+    }
+    if(!StateWorkLease::quiet()||!GhostStorage::quiet())return;
+    for(u32 slot=0;slot<kSlotCount;++slot)if(sDeferredSaveSlots&(1u<<slot)){
+        sDeferredSaveSlots&=~(1u<<slot);
+        saveSlotManual(slot);
+        break;
+    }
+}
+
 bool SavestateManager::saveState() {
     return saveSlotManual(sActiveSlot);
 }
@@ -1902,12 +1966,13 @@ bool SavestateManager::saveSlotManual(u32 slot) {
 
 bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracticeTake) {
     // Consume the manual policy before any callbacks so a nested save stays strict.
-    const bool stopRecordingIfBankBusy = sManualRamSave;
+    const bool allowMissingGhostCheckpoint = sManualRamSave;
     sManualRamSave = false;
 #if SUSAMUNE_SAVE_PROBE
     const u32 probeStart=OSGetTick();
 #endif
     if (sBusy || diskBusy() || mLoadPending || sAwaitingLoadApproval) {
+        if(allowMissingGhostCheckpoint)return deferManualSave(slot);
         feedback("E:busy", "Wait for the pending state load");
         return false;
     }
@@ -1916,7 +1981,6 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
             "Savestates need matching Moonshine Launcher");
         return false;
     }
-    GhostRecording::CheckpointLoad traceLoad;
     // Refuse while a stage load is in flight or the intro sequence is playing;
     // the heap is not yet stable there. See inLoadTransition().
     if (inLoadTransition()) {
@@ -1976,7 +2040,14 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
     }
 
     StateWorkLease::Guard work;
-    if (!work) {
+    static_assert(SUSAMUNE_CONSOLE_STATE_CODEC_PPC_BASE >= SUSAMUNE_TRANSFER_STAGE_PPC_BASE+SUSAMUNE_TRANSFER_STAGE_SIZE,
+        "A shared ghost transfer must not alias the state codec workspace");
+    const bool poolOnly = !work && allowMissingGhostCheckpoint && sharedStoreReady() &&
+        TransferLease::mode()==TransferLease::SHARED && StateWorkLease::quiet() &&
+        !sSharedStore.pending && !sSharedStore.pin;
+    if (!work && !poolOnly) {
+        if(allowMissingGhostCheckpoint && TransferLease::mode()!=TransferLease::FAILED)
+            return deferManualSave(slot);
         feedback("E:busy", kTransferWaitText);
         return false;
     }
@@ -2085,7 +2156,7 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
     ILing::captureSavestate(sCandidate.attempt);
     captureArchiveProfile(sCandidate.archiveProfile);
     StateCodec::ReadSpan ghostSource[Ghost::kSavestateSpanCount];
-    if (!Ghost::captureSavestate(sCandidate.ghost, ghostSource)) {
+    if (!Ghost::captureSavestate(sCandidate.ghost, ghostSource, allowMissingGhostCheckpoint)) {
         rebaseMissionStopwatch(h->save_time);
         invalidateVideoReadBuffer();
         unmuteAudioDma(dma);
@@ -2094,9 +2165,9 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
         feedback("E:ghost", "Ghost recording unavailable - try again");
         return false;
     }
-    const bool wasRecording = stopRecordingIfBankBusy && GhostRecording::capturing();
+    const bool wasRecording = allowMissingGhostCheckpoint && GhostRecording::capturing();
     GhostRecording::CheckpointSave traceCheckpoint;
-    if (!traceCheckpoint.capture(sCandidate.trace, stopRecordingIfBankBusy)) {
+    if (!traceCheckpoint.capture(sCandidate.trace, allowMissingGhostCheckpoint)) {
         rebaseMissionStopwatch(h->save_time); invalidateVideoReadBuffer();
         unmuteAudioDma(dma); OSRestoreInterrupts(ints); sBusy=false;
         feedback("E:ghost", GhostRecording::statusText()); return false;
@@ -2128,8 +2199,9 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
     const u32 sourceCount = h->region_count + Ghost::kSavestateSpanCount + PracticeSession::kSavestateSpanCount;
     const bool shared = TransferLease::sharedMap();
     bool fits;
-    if (shared) fits = saveSharedCandidate(source, sourceCount, rawSize, slot, result, zero);
-    else {
+    if (shared) {
+        fits=saveSharedRam(source,sourceCount,rawSize,slot,result,zero,allowMissingGhostCheckpoint,poolOnly);
+    } else {
         fits = compressCandidate(source, sourceCount, rawSize, slot, result, packedSizes, 2, zero);
         if (!fits) fits = repackForCandidate(source, sourceCount, rawSize, slot, result, packedSizes, zero);
     }
@@ -2139,6 +2211,8 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
         unmuteAudioDma(dma);
         OSRestoreInterrupts(ints);
         sBusy = false;
+        if(poolOnly && (result.status==StateCodec::SUCCESS || result.status==StateCodec::OUTPUT_FULL))
+            return deferManualSave(slot);
         char text[48];
         snprintf(text, sizeof(text), result.status == StateCodec::SUCCESS ||
             result.status == StateCodec::OUTPUT_FULL ?
@@ -2171,9 +2245,12 @@ bool SavestateManager::saveSlotExplicit(u32 slot, bool forceRng, bool omitPracti
     PracticeSession::onSavestateSaved(slot, sCandidate.generation);
     CrashReport::note(SUSAMUNE_CRASH_EVENT_SAVESTATE, 1, slot + 1);
     char text[48];
-    const bool recordingStopped = wasRecording && !sCandidate.trace.magic;
-    snprintf(text, sizeof(text), recordingStopped ? "State %lu saved. Ghost recording stopped" :
-        "State %lu saved", slot + 1);
+    const bool missingGhost = wasRecording && !sCandidate.trace.magic;
+    const char *format = "State %lu saved";
+    if (missingGhost)
+        format = GhostRecording::capturing() ? "State %lu saved. No ghost checkpoint" :
+            "State %lu saved. Ghost recording stopped";
+    snprintf(text, sizeof(text), format, slot + 1);
     if (!forceRng) feedback("saved", text);
     return true;
 }
@@ -2192,19 +2269,20 @@ bool SavestateManager::loadOrdinarySlot(u32 slot, u32 expectedGeneration) {
 }
 
 namespace {
+// Each caller has checked this slot in the current input or post-render pass.
 int prepareRamCheckpointLoad(u32 slot, u32 generation) {
     if (gpCardManager && gpCardManager->getLastStatus() == CARD_ERROR_BUSY) return 0;
-    if (slot >= SavestateManager::kSlotCount || !generation || !validStore() || inLoadTransition()) return -1;
     const StoredState &saved = sSlots[slot];
-    const SavestateHeader &h = saved.header;
-    if (saved.generation != generation || h.magic != kSnapshotMagic || h.version != kSnapshotVersion ||
-        h.game_version != SUSAMUNE_GAME_VERSION || saved.metadataTag != metadataTag(saved) ||
-        h.heap_addr != reinterpret_cast<u32>(gpApplication.mCurrentHeap) ||
-        h.area_id != gpApplication.mCurrentScene.mAreaID || h.episode_id != gpApplication.mCurrentScene.mEpisodeID ||
-        saved.parentEpisode != parentEpisode()) return -1;
     const int rng = Ghost::savestateRngStatus(saved.ghost);
-    if (rng <= 0) return rng;
-    return GhostRecording::prepareFastCheckpointLoad(saved.trace, slot, generation);
+    if (rng < 0 || (!rng && saved.trace.magic)) return -1;
+    // The intent protects the managed take from legacy pose cleanup during restore.
+    // Native Dolphin's zero-budget polls cannot copy any recording prefix.
+    if(!GhostRecording::recordingAllowed())return 0;
+    const int ready=GhostRecording::prepareFastCheckpointLoad(saved.trace,slot,generation);
+    if(!ready && saved.trace.magic && GhostRecording::capturing() &&
+       !GhostRecording::checkpointLoadPending() && !GhostTrace::continuationPending())
+        return GhostRecording::prepareCheckpointLoad(saved.trace,slot,generation);
+    return ready;
 }
 }
 
@@ -2225,16 +2303,7 @@ int SavestateManager::prepareSlotLoad(u32 slot, u32 generation) {
 
 void SavestateManager::cancelPreparedLoad() { GhostRecording::cancelCheckpointLoad(); }
 
-bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
-    const bool fromSD = slot == kSlotCount && sDiskLoadReady;
-    if (sBusy || (diskBusy() && !fromSD) || mLoadPending || sAwaitingLoadApproval) {
-        feedback("E:busy", "Wait for the pending state load");
-        return false;
-    }
-    GhostRecording::CheckpointLoad traceLoad;
-    // Refuse while a stage load is in flight or the intro sequence is playing;
-    // overwriting a heap the setup thread is still filling crashes. See
-    // inLoadTransition().
+bool SavestateManager::checkLoadSlot(u32 slot, u32 expectedGeneration, bool fromSD) {
     if (inLoadTransition()) {
         feedback("E:loading", "Can't load during stage loading");
         return false;
@@ -2245,15 +2314,8 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
             "Savestates need matching Moonshine Launcher");
         return false;
     }
-    StoredState &saved = fromSD ? sCandidate : sSlots[slot];
-    if (!GhostRecording::checkpointLoadReady(saved.trace, slot, expectedGeneration)) {
-        feedback("E:ghost", "Ghost continuation is not ready"); return false;
-    }
-    const int rngStatus = Ghost::savestateRngStatus(saved.ghost);
-    if (rngStatus < 0 || (!sOrdinaryRamLoad && rngStatus == 0)) {
-        feedback("E:rng", "State lacks valid crane controller data"); return false;
-    }
-    SavestateHeader *h = &saved.header;
+    const StoredState &saved = fromSD ? sCandidate : sSlots[slot];
+    const SavestateHeader *h = &saved.header;
     if (h->magic != kSnapshotMagic) {
         char text[48];
         snprintf(text, sizeof(text), "State %lu is empty - choose a saved state", slot + 1);
@@ -2273,6 +2335,41 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
         return false;
     }
 
+    if (fromSD && saved.metadataTag != metadataTag(saved)) {
+        feedback("E:badsnap", "Savestate is damaged - save again");
+        return false;
+    }
+    // Shared hotel/casino areas reuse scene IDs across parent episodes.
+    if (h->area_id    != gpApplication.mCurrentScene.mAreaID
+     || h->episode_id != gpApplication.mCurrentScene.mEpisodeID
+     || saved.parentEpisode != parentEpisode()) {
+        feedback("E:scene", "Savestate belongs to another area");
+        return false;
+    }
+    if (h->heap_addr != reinterpret_cast<u32>(gpApplication.mCurrentHeap)) {
+        feedback("E:hpaddr", "Stage layout changed - save again");
+        return false;
+    }
+    return true;
+}
+
+bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
+    const bool fromSD = slot == kSlotCount && sDiskLoadReady;
+    if (sBusy || (diskBusy() && !fromSD) || mLoadPending || sAwaitingLoadApproval) {
+        feedback("E:busy", "Wait for the pending state load");
+        return false;
+    }
+    GhostRecording::CheckpointLoad traceLoad;
+    if (!checkLoadSlot(slot, expectedGeneration, fromSD)) return false;
+    StoredState &saved = fromSD ? sCandidate : sSlots[slot];
+    if (!sOrdinaryRamLoad && !GhostRecording::checkpointLoadReady(saved.trace, slot, expectedGeneration)) {
+        feedback("E:ghost", "Ghost continuation is not ready"); return false;
+    }
+    const int rngStatus = Ghost::savestateRngStatus(saved.ghost);
+    if (rngStatus < 0 || (!sOrdinaryRamLoad && rngStatus == 0)) {
+        feedback("E:rng", "State lacks valid crane controller data"); return false;
+    }
+    SavestateHeader *h = &saved.header;
     JKRHeap *heap = gpApplication.mCurrentHeap;
     if (!heap) {
         feedback("E:noheap", "Savestate unavailable");
@@ -2286,13 +2383,6 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
         return false;
     }
 
-    // Pointers in the snapshotted heap are absolute. If the heap moved
-    // (different scenario, different boot path), restoring would scribble
-    // stale pointers all over the place. Refuse the load.
-    if (heapStart != h->heap_addr) {
-        feedback("E:hpaddr", "Stage layout changed - save again");
-        return false;
-    }
     const u32 heapEnd = reinterpret_cast<u32>(heap->mEnd);
     if (heapEnd > 0x81800000u || heapEnd <= heapStart) {
         feedback("E:badheap", "Savestate unavailable");
@@ -2301,16 +2391,6 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
     const u32 heapSize = heapEnd - heapStart;
     if (heapSize != h->heap_size) {
         feedback("E:hpsize", "Stage layout changed - save again");
-        return false;
-    }
-
-    // Same-scenario only. Restoring across a moveStage() is more
-    // complicated -- the heap freeAll()s and gets re-populated by the
-    // new director's setup -- and not the use case we're after.
-    if (h->area_id    != gpApplication.mCurrentScene.mAreaID
-     || h->episode_id != gpApplication.mCurrentScene.mEpisodeID
-     || saved.parentEpisode != parentEpisode()) {
-        feedback("E:scene", "Savestate belongs to another area");
         return false;
     }
 
@@ -2351,13 +2431,23 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
         return false;
     }
 
-    StateWorkLease::Guard work(!fromSD);
-    if (!work) {
+    const bool poolOnly = sOrdinaryRamLoad && !fromSD && sharedStoreReady() &&
+        TransferLease::mode()==TransferLease::SHARED && !StateWorkLease::codecInUse() &&
+        !sSharedStore.pending && !sSharedStore.pin;
+    // The library may own the transfer window even though this slot and
+    // the codec workspace are entirely in permanent state memory.
+    StateWorkLease::Guard work(!fromSD && !poolOnly);
+    StateStore::PoolReadScope poolRead(sSharedStore,poolOnly);
+    if (!work || !poolRead) {
         feedback("E:busy", kTransferWaitText);
         return false;
     }
 
     const u8 previousDirectorState = gpMarDirector ? gpMarDirector->mCurState : 0;
+    if(sOrdinaryRamLoad){
+        if(!GhostRecording::checkpointLoadPending())prepareRamCheckpointLoad(slot,expectedGeneration);
+        GhostRecording::beginRamRestore();
+    }
     // Same reasoning as save().
     if (gpMSound) {
         gpMSound->stopAllSound();
@@ -2473,7 +2563,7 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
             copyStateBytes, &sLiveArchiveProfile);
     } else if (TransferLease::sharedMap()) {
         const StateStore::Identity identity = sharedIdentity(slot);
-        if (sOrdinaryRamLoad && !durable && gSettings.getBool(SETTING_EXPERIMENTAL_RAM_LOAD))
+        if (sOrdinaryRamLoad && !durable)
             restored = StateStore::restoreSlotExperimental(sSharedStore, slot, identity, codecWorkspace(),
                 SUSAMUNE_STATE_CODEC_WORKSPACE_SIZE, destinations,
                 h->region_count + Ghost::kSavestateSpanCount + PracticeSession::kSavestateSpanCount,
@@ -2537,6 +2627,7 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
     gQFTTimer.restoreSavestate(saved.timer);
     SplitEvents::onSavestateLoaded();
     SplitStats::onSavestateLoaded();
+    const bool wasRecording = GhostRecording::capturing();
     Ghost::restoreSavestate(saved.ghost);
     const bool rngCacheRestored = Ghost::restoreSavestateRng(saved.ghost);
     GhostStorage::onSavestateLoaded();
@@ -2554,7 +2645,12 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
     PracticeSession::onSavestateLoaded();
     const bool practiceRestored = PracticeSession::restoreSavestate(saved.practice, slot, saved.generation);
     if (!rngCacheRestored && GhostRecording::checkpointLoadPending()) GhostRecording::cancelCheckpointLoad();
-    if (!traceLoad.commit()) { feedback("E:ghost", "State loaded; ghost continuation failed"); return false; }
+    if (sOrdinaryRamLoad) {
+        GhostRecording::completeRamLoad(saved.trace, slot, saved.generation, rngCacheRestored);
+        traceLoad.completedRam();
+    } else if (!traceLoad.commit()) {
+        feedback("E:ghost", "State loaded; ghost continuation failed"); return false;
+    }
     CrashReport::note(SUSAMUNE_CRASH_EVENT_SAVESTATE, 2, slot + 1);
     char text[48];
     if (sDiskRecovered && fromSD) snprintf(text, sizeof(text), STORAGE_TEXT("SD read failed; restored state %lu", "File read failed; restored state %lu"), slot + 1);
@@ -2563,7 +2659,7 @@ bool SavestateManager::loadSlot(u32 slot, u32 expectedGeneration) {
     if (!rngCacheRestored) {
         snprintf(text, sizeof(text), "State %lu loaded; reset for crane controls", slot + 1);
         feedback("E:rng", text);
-    } else if (saved.trace.magic && !GhostRecording::checkpointLoadRecorded()) {
+    } else if ((saved.trace.magic || wasRecording) && !GhostRecording::checkpointLoadRecorded()) {
         snprintf(text, sizeof(text), "State %lu loaded; ghost recording stopped", slot + 1);
         feedback("E:ghostbusy", text);
     } else if (practiceRestored) feedback(sDiskRecovered && fromSD ? "E:recovered" : "loaded", text);
@@ -2582,8 +2678,8 @@ bool SavestateManager::saveDialogOpen() {
           gpMarDirector->mPauseMenu->mState == TPauseMenu2::MENU_SAVING));
 }
 
-void SavestateManager::updateHook() {
-    if (diskBusy()) return;
+void SavestateManager::updateHook(bool movie, bool rememberOnly) {
+    if(rememberOnly && !sBusy && !diskBusy() && !mLoadPending && !sAwaitingLoadApproval)return;
     // The original optional in-stage counter uses bare D-pad Left/Right, the
     // same defaults as full savestates. When that option is explicitly on and
     // the live binds actually collide, the counter owns those two presses;
@@ -2606,6 +2702,25 @@ void SavestateManager::updateHook() {
         gBinds.wasPressedSubsetRaw(BIND_SAVESTATE_LOAD_3) ? BIND_SAVESTATE_LOAD_3 :
         !counterOwnsLoad && gBinds.wasPressedSubsetRaw(BIND_SAVESTATE_LOAD) ? BIND_SAVESTATE_LOAD : BIND_COUNT;
 
+    if (movie || inLoadTransition()) {
+        if (gBinds.recording()) return;
+        if (saveBind != BIND_COUNT || loadBind != BIND_COUNT)
+            feedback("E:loading", movie ? "Can't use savestates during movies" :
+                saveBind != BIND_COUNT ? "Can't save during stage loading" :
+                "Can't load during stage loading");
+        return;
+    }
+
+    if(rememberOnly || diskBusy()){
+        const bool prompt=WarpWheel::promptPending();
+        if(!gBinds.recording() && saveBind!=BIND_COUNT &&
+            (!prompt || (sAwaitingLoadApproval && !(gBinds.get(saveBind)&(JUTGamePad::A|JUTGamePad::B))))){
+            gBinds.suppressUntilRelease();
+            if(saveBind==BIND_SAVESTATE_SAVE)saveState();
+            else saveSlotManual(saveBind==BIND_SAVESTATE_SAVE_2?1:2);
+        }
+        return;
+    }
     const bool approvedLoad = WarpWheel::takeSavestateLoadApproval();
     if (sAwaitingLoadApproval && !approvedLoad && !WarpWheel::promptPending()) {
         sAwaitingLoadApproval = false;
@@ -2614,7 +2729,13 @@ void SavestateManager::updateHook() {
     if (mLoadPending) return;
     if (approvedLoad && sAwaitingLoadApproval) {
         sAwaitingLoadApproval = false;
-        if (!sPendingSD.id) prepareRamCheckpointLoad(sPendingSlot, sPendingGeneration);
+        if (!sPendingSD.id) {
+            if (!checkLoadSlot(sPendingSlot, sPendingGeneration, false)) {
+                PracticeSession::cancelLoadHold();
+                return;
+            }
+            prepareRamCheckpointLoad(sPendingSlot, sPendingGeneration);
+        }
         mLoadPending = true;
         mLoadWaitFrames = 0;
         SET_STATUS("loading");
@@ -2631,14 +2752,20 @@ void SavestateManager::updateHook() {
         else saveSlotManual(saveBind == BIND_SAVESTATE_SAVE_2 ? 1 : 2);
     } else if (loadBind != BIND_COUNT) {
         gBinds.suppressUntilRelease();
-        PracticeSession::armLoadHold(gBinds.get(loadBind));
         // Pin before the unsaved-ghost prompt; changing selection cannot
         // redirect a confirmation or a card-busy load to another state.
         sPendingSD = loadBind == BIND_SAVESTATE_LOAD ? sSelectedSD : decltype(sPendingSD){};
         sPendingSlot = loadBind == BIND_SAVESTATE_LOAD ? sLoadSlot :
             loadBind == BIND_SAVESTATE_LOAD_2 ? 1 : 2;
-        sPendingGeneration = slotInfo(sPendingSlot).generation;
-        if (!WarpWheel::requestSavestateLoad()) {
+        sPendingGeneration = 0;
+        if (!sPendingSD.id) {
+            if (sMetadataReady && sPendingSlot < kSlotCount)
+                sPendingGeneration = sSlots[sPendingSlot].generation;
+            if (!checkLoadSlot(sPendingSlot, sPendingGeneration, false)) return;
+        }
+        PracticeSession::armLoadHold(gBinds.get(loadBind));
+        // Managed PBs retain their separate draft across a RAM restore.
+        if ((sPendingSD.id || !GhostRecording::ownsSession()) && !WarpWheel::requestSavestateLoad()) {
             sAwaitingLoadApproval = true;
             return;
         }
@@ -2683,33 +2810,20 @@ void SavestateManager::processPendingLoad() {
         return;
     }
 
-    if (!sPendingSD.id && (sDiskLoadReady || sPendingSlot < kSlotCount)) {
-        const StoredState &saved=sDiskLoadReady?sCandidate:sSlots[sPendingSlot];
-        if (!sDiskLoadReady || saved.trace.magic) {
-            const SavestateHeader &h=saved.header;
-            const bool valid=saved.generation==sPendingGeneration && h.magic==kSnapshotMagic && h.version==kSnapshotVersion &&
-                h.game_version==SUSAMUNE_GAME_VERSION && saved.metadataTag==metadataTag(saved) &&
-                h.heap_addr==reinterpret_cast<u32>(gpApplication.mCurrentHeap) &&
-                h.area_id==gpApplication.mCurrentScene.mAreaID && h.episode_id==gpApplication.mCurrentScene.mEpisodeID &&
-                saved.parentEpisode==parentEpisode() && !inLoadTransition();
-            int ready=valid?(sDiskLoadReady?
-                GhostRecording::prepareCheckpointLoad(saved.trace,sPendingSlot,sPendingGeneration):
-                prepareRamCheckpointLoad(sPendingSlot,sPendingGeneration)):-1;
-            // A valid RAM restore never waits for recorder storage at this barrier.
-            if (ready==0 && !sDiskLoadReady)
-                ready=GhostRecording::authorizeFastCheckpointLoad(saved.trace,sPendingSlot,sPendingGeneration)?1:-1;
-            if (ready==0) {
-                if (++mLoadWaitFrames==1) feedback("ghostwait", "Waiting for ghost checkpoint...");
-                if (mLoadWaitFrames<600) return;
-            }
-            if (ready<=0) {
-                GhostRecording::cancelCheckpointLoad();mLoadPending=false;mLoadWaitFrames=0;PracticeSession::cancelLoadHold();
-                if (sDiskLoadReady) {
-                    GhostRecording::abandonCheckpoint();rebaseMissionStopwatch(sDiskStarted);
-                    finishDiskBorrow();sDiskLoadReady=false;
-                }
-                feedback("E:ghost", ready==0?"Ghost storage timed out - state kept":"Ghost continuation unavailable - state kept");return;
-            }
+    if (sDiskLoadReady && sCandidate.trace.magic) {
+        const bool valid = checkLoadSlot(kSlotCount, sPendingGeneration, true);
+        const int ready = valid ? GhostRecording::prepareCheckpointLoad(sCandidate.trace, kSlotCount, sPendingGeneration) : -1;
+        if (ready == 0 && ++mLoadWaitFrames < 600) return;
+        if (ready <= 0) {
+            GhostRecording::cancelCheckpointLoad();
+            GhostRecording::abandonCheckpoint();
+            rebaseMissionStopwatch(sDiskStarted);
+            finishDiskBorrow();
+            sDiskLoadReady = mLoadPending = false;
+            mLoadWaitFrames = 0;
+            PracticeSession::cancelLoadHold();
+            if (valid) feedback("E:ghost", "Ghost continuation unavailable - state kept");
+            return;
         }
     }
 

@@ -35,29 +35,35 @@ struct Appearance{bool changed;bool dirty(){return changed;}};
 Appearance gBinds,gInputDisplay,gMetadataDisplay,gQftDisplay,gCreationExtras;
 namespace MarioColors{bool dirty(){return false;}}
 namespace FluddColors{bool dirty(){return false;}}
+namespace FinishBreakdown{bool dirty(){return false;}}
+static bool replaySettings;
+namespace GhostWorldRuntime{bool temporarySettings(){return replaySettings;}}
 struct Settings{
  SettingsSaveState mSaveState;u32 mSaveSeq,mSaveWaitFrames,mLastError;bool mDirty;
  SettingsSaveState saveState(){return mSaveState;}SettingsSaveState pollSave();
  u32 lastError(){return mLastError;}bool dirty(){return mDirty;}
- void save(){stagedValue=liveValue;++writes;++mSaveSeq;mSaveState=SETTINGS_SAVE_PENDING;mDirty=false;gCreationExtras.changed=false;}
+ bool hasPendingChanges() const;
+ void save(){if(replaySettings)return;stagedValue=liveValue;++writes;++mSaveSeq;mSaveState=SETTINGS_SAVE_PENDING;mDirty=false;gCreationExtras.changed=false;}
 }gSettings;
 struct MenuTab{bool ownsInput;bool grabsInput(){return ownsInput;}}tab;
 struct Menu{
- bool mShown,mSaveWatch;int mCurTab,mToastFrames;char mToastBuf[64];MenuTab*mTabs[1];
+ bool mShown,mSaveWatch,mSaveDeferred;int mCurTab,mToastFrames;char mToastBuf[64];MenuTab*mTabs[1];
  static const int kToastFrames=180;
  void toast(const char*s){unsigned i=0;while(s[i]&&i<63){mToastBuf[i]=s[i];++i;}mToastBuf[i]=0;mToastFrames=kToastFrames;}
  void pollSettingsSave();void requestSettingsSave();
 }menu;
 const char*settingsStorageError(u32){return "storage error";}
 int snprintf(char*out,__SIZE_TYPE__ capacity,const char*text,...){unsigned i=0;while(text[i]&&i+1<capacity){out[i]=text[i];++i;}out[i]=0;return i;}
-''' + function_source(ROOT/('src/settings_emulator.cpp' if cls.backend else 'src/settings.cpp'), 'SettingsSaveState Settings::pollSave()') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::requestSettingsSave()') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::pollSettingsSave()') + r'''
+''' + function_source(ROOT/'src/settings.cpp', 'bool Settings::hasPendingChanges() const') + '\n' + function_source(ROOT/('src/settings_emulator.cpp' if cls.backend else 'src/settings.cpp'), 'SettingsSaveState Settings::pollSave()') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::requestSettingsSave()') + '\n' + function_source(ROOT/'src/menu.cpp', 'void Menu::pollSettingsSave()') + r'''
 static u32 backup;static bool dirtyBefore;
 #define API extern "C" __declspec(dllexport)
 API void reset(){liveValue=10;stagedValue=diskValue=writes=0;backup=0;dirtyBefore=false;
  gSettings.mDirty=gBinds.changed=gInputDisplay.changed=gMetadataDisplay.changed=gQftDisplay.changed=gCreationExtras.changed=false;
  gSettings.mSaveState=SETTINGS_SAVE_IDLE;gSettings.mSaveSeq=gSettings.mSaveWaitFrames=gSettings.mLastError=0;
  cfg.ackSeq=cfg.status=0;tab.ownsInput=false;menu.mTabs[0]=&tab;
- menu.mCurTab=menu.mToastFrames=0;menu.mShown=true;menu.mSaveWatch=false;menu.mToastBuf[0]=0;}
+ menu.mCurTab=menu.mToastFrames=0;menu.mShown=true;
+ menu.mSaveWatch=menu.mSaveDeferred=replaySettings=false;menu.mToastBuf[0]=0;}
+API void replay(u32 active){replaySettings=active!=0;}
 API void start(){menu.requestSettingsSave();}
 API void preview(u32 value){backup=liveValue;dirtyBefore=gCreationExtras.changed;tab.ownsInput=true;
  liveValue=value;gCreationExtras.changed=true;}
@@ -124,6 +130,21 @@ API u32 get(u32 key){switch(key){case 0:return liveValue;case 1:return stagedVal
         self.assertEqual([self.lib.get(i) for i in (1,2,3)], [10,0,1])
         self.lib.finish(0)
         self.assertEqual([self.lib.get(i) for i in (1,2,3)], [10,0,2])
+
+    def test_save_requested_during_watch_waits_for_simulation_settings_restore(self):
+        self.lib.replay(1)
+        self.lib.change_setting(99)
+        self.lib.start()
+        self.lib.poll()
+        self.assertEqual([self.lib.get(i) for i in (3, 4)], [0, 0])
+
+        self.lib.change_setting(27)
+        self.lib.replay(0)
+        self.lib.poll()
+        self.assertEqual([self.lib.get(i) for i in (1, 3, 4)], [27, 1, 1])
+        self.lib.complete(0)
+        self.lib.poll()
+        self.assertEqual([self.lib.get(i) for i in (2, 3, 4)], [27, 1, 0])
 
     def test_committed_setting_correction_outside_editor_still_requeues(self):
         self.lib.start()

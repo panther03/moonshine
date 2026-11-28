@@ -128,7 +128,8 @@ const char *glyphAt(const char *text, u16 index) {
 int splitTextWidth(const char *text, int size, int *glyphs) {
     int width = 0;
     *glyphs = 0;
-    while (*text) {
+    const char *end = QftDisplay::lastHiddenDigit(text);
+    while (text != end && *text) {
         const int bytes = glyphBytes(text);
         char one[3] = {text[0], '\0', '\0'};
         if (bytes == 2) one[1] = text[1];
@@ -965,6 +966,14 @@ void drawTextBox(Menu *menu, const CreationStyle &style,
                  const u8 (*textRgb)[3], u16 textSlots, const char *text,
                  bool rightAlignSlots, u16 selectedSlot, u8 gradientOptions) {
     if (!menu || !text) return;
+    char shorterTime[20];
+    if (const char *end = QftDisplay::lastHiddenDigit(text)) {
+        const unsigned length = end - text;
+        __builtin_memcpy(shorterTime, text, length);
+        shorterTime[length] = '\0';
+        text = shorterTime;
+        --textSlots;
+    }
     const int size = clampi(20 * (int)style.scale / 100, 10, 40);
     const int pad  = style.padding == 0xff ? 0 : style.padding;
     int count;

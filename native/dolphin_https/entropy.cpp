@@ -64,6 +64,12 @@ void update() {
         s.phase=READY;
     }
 }
+bool cancel() {
+    if(!initialized || s.phase==IDLE)return true;
+    DolphinFiles::Result receipt;
+    if(s.ticket && !DolphinFiles::take(s.ticket,&receipt))return false;
+    memset(&s,0,sizeof(s));return true;
+}
 int take(void *out) {
     if(!initialized || s.phase==IDLE || !out)return GHOST_SERVICE_RANDOM;
     if(s.phase==FAILED){memset(&s,0,sizeof(s));return GHOST_SERVICE_RANDOM;}

@@ -5,8 +5,62 @@ import mmap
 from pathlib import Path
 import struct
 from PIL import Image
-from inspect_rarc_asset import disc_files,decode_yaz0,rarc_files
+from inspect_rarc_asset import disc_files,decode_yaz0,encode_yaz0,rarc_files
 ROOT=Path(__file__).resolve().parents[1]
+
+def pack_texture(texture):
+    w, h = struct.unpack_from('>HH', texture, 2)
+    assert w % 8 == 0 and h % 4 == 0 and len(texture) == 32 + w * h
+    # Column order groups the glyph strokes; split IA4 nibbles for longer Yaz0 matches.
+    alpha, intensity = bytearray(), bytearray()
+    for x in range(w):
+        for y in range(0, h, 2):
+            at = 32 + ((y // 4) * (w // 8) + x // 8) * 32 + (y % 4) * 8 + x % 8
+            top, bottom = texture[at], texture[at + 8]
+            alpha.append((top & 0xf0) | (bottom >> 4))
+            intensity.append(((top & 0x0f) << 4) | (bottom & 0x0f))
+    layout = texture[:32] + alpha + intensity
+    packed = encode_yaz0(layout)
+    assert decode_yaz0(packed) == layout
+    return packed
+
+
+def title_source(font_sha256, packed):
+    restore = """namespace {
+void restoreLayout(unsigned char *output, const unsigned char *scratch) {
+    for (unsigned i = 0; i < 32; ++i) output[i] = scratch[i];
+    output += 32;
+    const unsigned char *alpha = scratch + 32;
+    const unsigned char *intensity = alpha + Width * Height / 2;
+    for (unsigned x = 0; x < Width; ++x) {
+        for (unsigned y = 0; y < Height; y += 2) {
+            const unsigned at = ((y / 4) * (Width / 8) + x / 8) * 32 + (y % 4) * 8 + x % 8;
+            const unsigned a = *alpha++;
+            const unsigned i = *intensity++;
+            output[at] = (a & 0xf0) | (i >> 4);
+            output[at + 8] = (a << 4) | (i & 0x0f);
+        }
+    }
+}
+}
+"""
+    lines = ['// Generated from retail demo_font.bfn by scripts/build_menu_subtitle_title.py.',
+             '// Source SHA-256: ' + font_sha256,
+             '#include "susamune/menu_subtitle_title.hxx"', '#include <JSystem/JKernel/JKRDecomp.hxx>',
+             'namespace MenuSubtitleTitle {', restore.rstrip(),
+             'void copy(void *destination, void *workspace) {', '    static const unsigned char runs[] = {']
+    lines += ['        ' + ','.join(str(v) for v in packed[i:i+24]) + ',' for i in range(0, len(packed), 24)]
+    lines += ['    };', '    auto *scratch = static_cast<unsigned char *>(workspace);',
+              '    JKRDecomp::decodeSZS(const_cast<unsigned char *>(runs), scratch, Bytes, 0);',
+              '    restoreLayout(static_cast<unsigned char *>(destination), scratch);', '}', '}', '']
+    return '\n'.join(lines)
+
+
+def title_header(w, h):
+    return ('#pragma once\nnamespace MenuSubtitleTitle {\n'
+            f'enum {{ Width = {w}, Height = {h}, Bytes = 32 + Width * Height }};\n'
+            'void copy(void *destination, void *workspace);\n}\n')
+
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('iso',type=Path);args=parser.parse_args()
@@ -43,32 +97,9 @@ def main():
     for y in range(h):
         for x in range(w):
             r,_,_,a=padded.getpixel((x,y));texture[32+((y//4)*(w//8)+x//8)*32+(y%4)*8+x%8]=(a>>4)<<4|r>>4
-    packed=bytearray(b'Yaz0'+struct.pack('>I',len(texture))+bytes(8));at=0
-    while at<len(texture):
-        flag_at=len(packed);packed.append(0);flags=0
-        for bit in range(8):
-            if at==len(texture):break
-            best=0;source=0
-            for prior in range(max(0,at-4096),at):
-                n=0
-                while n<min(273,len(texture)-at) and texture[prior+n]==texture[at+n]:n+=1
-                if n>best:best=n;source=prior
-            if best>=3:
-                distance=at-source-1
-                if best>=18:packed+=bytes((distance>>8,distance&255,best-18))
-                else:packed+=bytes((((best-2)<<4)|(distance>>8),distance&255))
-                at+=best
-            else:flags|=128>>bit;packed.append(texture[at]);at+=1
-        packed[flag_at]=flags
-    assert decode_yaz0(packed)==texture
-    lines=['// Generated from retail demo_font.bfn by scripts/build_menu_subtitle_title.py.',
-           '// Source SHA-256: '+hashlib.sha256(font).hexdigest(),
-           '#include "susamune/menu_subtitle_title.hxx"','#include <JSystem/JKernel/JKRDecomp.hxx>','namespace MenuSubtitleTitle {',
-           'void copy(void *destination) {','    static const unsigned char runs[] = {']
-    lines += ['        '+','.join(str(v) for v in packed[i:i+24])+',' for i in range(0,len(packed),24)]
-    lines += ['    };','    JKRDecomp::decodeSZS(const_cast<unsigned char *>(runs),static_cast<unsigned char *>(destination),Bytes,0);','}','}','']
-    (ROOT/'src/menu_subtitle_title.cpp').write_text('\n'.join(lines))
-    (ROOT/'include/susamune/menu_subtitle_title.hxx').write_text('#pragma once\nnamespace MenuSubtitleTitle {\nenum { Bytes = '+str(len(texture))+' };\nvoid copy(void *);\n}\n')
+    packed = pack_texture(texture)
+    (ROOT/'src/menu_subtitle_title.cpp').write_text(title_source(hashlib.sha256(font).hexdigest(), packed))
+    (ROOT/'include/susamune/menu_subtitle_title.hxx').write_text(title_header(w, h))
     out=ROOT/'build/pr38-evidence';out.mkdir(exist_ok=True)
     padded.save(out/'subtitle-title.png');print(dict(width=w,height=h,texture_bytes=len(texture),packed_bytes=len(packed)))
 

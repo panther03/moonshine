@@ -4,6 +4,9 @@
 #include "Dolphin/mem.h"
 #include "susamune/addresses.hxx"
 #include "susamune/susamune_cfg.h"
+#if IS_EMULATOR
+#include "susamune/emulator_persistence.hxx"
+#endif
 
 namespace {
 
@@ -34,10 +37,8 @@ bool sWritable;
 bool sPending;
 bool sDirty;
 bool sUrgent;
-#if !IS_EMULATOR
 u8 sResetWritesRemaining;
 bool sPendingReset;
-#endif
 
 u8 otherIndex(u8 region) { return region < kRegion ? region : region - 1; }
 
@@ -63,7 +64,48 @@ void absorbRecords() {
     }
 }
 
-#if !IS_EMULATOR
+#if IS_EMULATOR
+void beginSave() {
+    EmulatorPersistence::Progress *progress = EmulatorPersistence::lockProgress();
+    if (!progress) return;
+    Records::stageInto(progress->achievements, progress->stats[kRegion]);
+    for (u8 region = 0; region < SUSAMUNE_PROGRESS_REGION_COUNT; ++region) {
+        if (region == kRegion) continue;
+        memcpy(progress->stats[region], sOtherRegional[otherIndex(region)],
+               sizeof(progress->stats[region]));
+    }
+    sSaveSeq = EmulatorPersistence::commitProgress();
+    sPending = true;
+    sPendingReset = sResetWritesRemaining != 0;
+    sDirty = false;
+    sUrgent = false;
+    sWaitFrames = 0;
+    sLastError = 0;
+}
+
+void pollSave() {
+    if (!sPending) return;
+    u32 error = 0;
+    const auto result = EmulatorPersistence::poll(sSaveSeq, &error);
+    if (result == EmulatorPersistence::SAVE_PENDING) {
+        if (++sWaitFrames > kSaveTimeoutFrames) sLastError = 0xffffffffu;
+        return;
+    }
+
+    sPending = false;
+    sWaitFrames = 0;
+    sLastError = error;
+    if (result == EmulatorPersistence::SAVE_ERROR) {
+        sDirty = true;
+        sSaveDelay = kRetryFrames;
+    } else if (sPendingReset && sResetWritesRemaining && --sResetWritesRemaining) {
+        // Prevent fallback from reviving progress after a reset.
+        sDirty = sUrgent = true;
+        sSaveDelay = 0;
+    }
+    sPendingReset = false;
+}
+#else
 void beginSave() {
     volatile SusamuneProgressCfg *progress = SUSAMUNE_PROGRESS_PPC_PTR;
 
@@ -137,10 +179,8 @@ void init() {
     sPending = false;
     sDirty = false;
     sUrgent = false;
-#if !IS_EMULATOR
     sResetWritesRemaining = 0;
     sPendingReset = false;
-#endif
 
 #if !IS_EMULATOR
     volatile SusamuneCfg *cfg = SUSAMUNE_CFG_PPC_PTR;
@@ -173,20 +213,32 @@ void init() {
 
 }
 
-void update() {
-#if !IS_EMULATOR
-    pollSave();
+#if IS_EMULATOR
+void onPersistenceReady() {
+    const EmulatorPersistence::Progress *progress = EmulatorPersistence::lockProgress();
+    if (!progress) return;
+    for (u8 region = 0; region < SUSAMUNE_PROGRESS_REGION_COUNT; ++region) {
+        if (region == kRegion) continue;
+        memcpy(sOtherRegional[otherIndex(region)], progress->stats[region],
+               sizeof(progress->stats[region]));
+    }
+    Records::adopt(progress->achievements, progress->stats[kRegion]);
+    Records::reconcileRegionalStats(progress->stats, SUSAMUNE_PROGRESS_REGION_COUNT);
+    EmulatorPersistence::unlock();
+    sPersistent = sWritable = true;
+}
 #endif
+
+void update() {
+    pollSave();
     absorbRecords();
 
-#if !IS_EMULATOR
     if (!sPersistent || !sWritable || sPending || !sDirty) return;
     if (!sUrgent && sSaveDelay != 0) {
         sSaveDelay--;
         return;
     }
     beginSave();
-#endif
 }
 
 void checkpoint() {
@@ -202,11 +254,9 @@ void resetAll() {
     absorbRecords();
     sUrgent = true;
     sSaveDelay = 0;
-#if !IS_EMULATOR
     sResetWritesRemaining = 2;
-    // An older immutable request must not count toward this reset.
+    // An earlier request must not count toward this reset.
     sPendingReset = false;
-#endif
 }
 
 u32 stat(Scope scope, Records::StatId id) {

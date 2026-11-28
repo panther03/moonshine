@@ -47,6 +47,9 @@ class MarioColorPersistenceTests(unittest.TestCase):
 #include "susamune/hoverless.h"
 #include "susamune/menu_palette.h"
 const unsigned char MoonshineMenuDefaults[MENU_COLOUR_COUNT][3]=MOONSHINE_MENU_DEFAULT_VALUES;
+static MoonshineHudStyles extraHudStage;
+#undef MOONSHINE_HUD_STYLES_STAGE
+#define MOONSHINE_HUD_STYLES_STAGE (&extraHudStage)
 static MoonshineMenuPalette menuPalette;
 #undef MOONSHINE_MENU_PALETTE_STAGE
 #define MOONSHINE_MENU_PALETTE_STAGE (&menuPalette)
@@ -88,6 +91,9 @@ static SusamuneFinishBreakdownCfg liveBreakdown,stagedBreakdown;
 #define SUSAMUNE_DOLPHIN_FINISH_BREAKDOWN_STAGE_PPC_BASE (&stagedBreakdown)
 #undef SUSAMUNE_FINISH_BREAKDOWN_LIVE_PTR
 #define SUSAMUNE_FINISH_BREAKDOWN_LIVE_PTR (&liveBreakdown)
+static SusamuneOnlineContacts liveContacts, stagedContacts;
+#undef SUSAMUNE_DOLPHIN_CONTACTS_LIVE
+#define SUSAMUNE_DOLPHIN_CONTACTS_LIVE (&liveContacts)
 static SusamuneHoverlessCfg liveHoverless;
 #undef SUSAMUNE_HOVERLESS_PPC_PTR
 #define SUSAMUNE_HOVERLESS_PPC_PTR (&liveHoverless)
@@ -95,6 +101,12 @@ static u8 liveSettingsTail[SUSAMUNE_CFG_SETTINGS_TAIL_SIZE];
 #undef SUSAMUNE_CFG_SETTINGS_TAIL
 #define SUSAMUNE_CFG_SETTINGS_TAIL(cfg) (liveSettingsTail)
 void DCStoreRange(void*p,u32 n){if((p==&liveColors&&n==32)||(p==&liveFluddColors&&n==64)||(p==&liveEpisodes&&n==64)||(p==&livePracticeDisplays&&n==128)||(p==liveSettingsTail&&n==32)||(p==&liveBreakdown&&n==32)||(p==&liveHoverless&&n==sizeof(liveHoverless)))flushes++;else mutexErrors++;}
+'''
+        header = (ROOT / "include/susamune/emulator_persistence.hxx").read_text()
+        progress = header[header.index("struct Progress {"):header.index("// Shares the settings journal")]
+        code += progress + r'''static Progress progressWork;
+#undef SUSAMUNE_DOLPHIN_PROGRESS_STAGE_PPC_BASE
+#define SUSAMUNE_DOLPHIN_PROGRESS_STAGE_PPC_BASE (&progressWork)
 '''
         code += keys + records + state + offsets
         code += r'''
@@ -117,8 +129,8 @@ int CARDClose(CARDFileInfo*){return 0;}
         for name in ("stagedFinishBreakdown", "initBlank", "migrateLegacyPBs", "validPBValue", "migrateProfilesV1",
                      "migrateRecordCfg", "initMarioColors", "publishMarioColors", "initFluddColors", "publishFluddColors", "initILEpisodes", "publishILEpisodes", "initHoverless", "publishHoverless", "publishPracticeDisplays", "checksum",
                      "valid", "validV1", "validV2", "validV3", "validV4", "validV5", "validV6",
-                     "validV7", "validV8", "validV9", "validV10", "validV11", "validV12", "validV13", "validV14", "migrateRecordV6", "migrateRecordV7", "newer", "initState",
-                     "writeRecordLocked", "loadRecords", "lock", "commit"):
+                     "validV7", "validV8", "validV9", "validV10", "validV11", "validV12", "validV13", "validV14", "validV15", "migrateRecordV6", "migrateRecordV7", "newer", "initState",
+                     "writeRecordLocked", "loadRecords", "lock", "unlock", "commit", "lockProgress", "commitProgress"):
             code += function(emulator, name)
         for name in ("ParseU16", "ParseQftU8", "ParseQftRgb", "InitMarioColorsDefaults",
                      "ApplyMarioColorsKey", "EmitMarioColors", "InitFluddColorsDefaults",
@@ -155,7 +167,7 @@ API int migrate(){
 }
 void makeRecord(Record*r,unsigned version,unsigned generation,unsigned enabled){
  memset(r,0,sizeof(*r));r->magic=kRecordMagic;r->version=version;
- r->payloadSize=version==7?kCfgSizeV7:version==8?kRecordPayloadSizeV8:version==9?kRecordPayloadSizeV9:version==10?kRecordPayloadSizeV10:version==11?kRecordPayloadSizeV11:version==12?kRecordPayloadSizeV12:version==13?kRecordPayloadSizeV13:version==14?kRecordPayloadSizeV14:kRecordPayloadSize;r->generation=generation;r->gameVersion=1;
+ r->payloadSize=version==7?kCfgSizeV7:version==8?kRecordPayloadSizeV8:version==9?kRecordPayloadSizeV9:version==10?kRecordPayloadSizeV10:version==11?kRecordPayloadSizeV11:version==12?kRecordPayloadSizeV12:version==13?kRecordPayloadSizeV13:version==14?kRecordPayloadSizeV14:version==15?kRecordPayloadSizeV15:kRecordPayloadSize;r->generation=generation;r->gameVersion=1;
  MoonshineMenuPaletteInit(&r->menuPalette);SusamuneFinishBreakdownInit(&r->finishBreakdown);initHoverless(&r->hoverless);initBlank(&r->cfg);initMarioColors(&r->marioColors);initFluddColors(&r->fluddColors);initILEpisodes(&r->ilEpisodes);SusamunePracticeDisplayStyleInit(&r->practiceDisplays);r->marioColors.enabled=enabled;
  if(version<10)r->cfg.flags&=~SUSAMUNE_CFG_FLAG_IL_EPISODES;
  if(version<11)r->cfg.flags&=~SUSAMUNE_CFG_FLAG_PRACTICE_DISPLAY_STYLE;
@@ -187,24 +199,29 @@ API int cardCommit(){
  if(ticket!=1||!copyBeforeUnlock||state.mutex.held||mutexErrors)return 2;
  if(state.fluddColors.enabled!=0x301||state.fluddColors.rgb[9][2]!=83)return 9;
  if(writeRecordLocked()!=0||!valid(&card[0])||card[0].marioColors.enabled!=0x65||card[0].marioColors.rgb[6][2]!=17)return 3;
- if(card[0].version!=15||card[0].payloadSize!=sizeof(SusamuneCfg)+416+sizeof(SusamuneHoverlessFile)||card[0].fluddColors.enabled!=0x301||card[0].fluddColors.rgb[9][2]!=83)return 4;
+ if(card[0].version!=kRecordVersion||card[0].payloadSize!=sizeof(SusamuneCfg)+416+sizeof(SusamuneHoverlessFile)+sizeof(Progress)||card[0].fluddColors.enabled!=0x301||card[0].fluddColors.rgb[9][2]!=83)return 4;
  if(!lock())return 5;liveColors.enabled=2;commit();writeFails=true;
  if(writeRecordLocked()!=CARD_ERROR_IOERROR||state.activeRecord!=0||state.generation!=1||!valid(&card[0]))return 6;
  writeFails=false;if(writeRecordLocked()!=0||state.activeRecord!=1||!valid(&card[1])||card[1].marioColors.enabled!=2)return 7;
  return mutexErrors?8:0;
 }
-API int cardEpisodes(int legacy){
+API int cardEpisodes(unsigned version){
  mutexErrors=flushes=0;checkCommit=false;writeFails=false;fileExists=true;initState();
- makeRecord(&card[0],kRecordVersion,20,0x45);makeRecord(&card[1],legacy?9:kRecordVersion,21,0x65);
+ if(!version)version=kRecordVersion;
+ const bool noEpisodes=version<10;
+ const unsigned storedCount=version==10?SUSAMUNE_IL_ONLINE_EPISODE_COUNT:SUSAMUNE_IL_EPISODE_COUNT;
+ makeRecord(&card[0],kRecordVersion,20,0x45);makeRecord(&card[1],version,21,0x65);
  card[1].fluddColors.enabled=0x301;card[1].fluddColors.rgb[9][2]=17;
- for(unsigned i=0;i<21;i++)card[1].ilEpisodes.episodes[i]=(i%8)+1;
- if(legacy)memset(&card[1].ilEpisodes,0xa5,64);
+ card[1].ilEpisodes.count=storedCount;
+ for(unsigned i=0;i<storedCount;i++)card[1].ilEpisodes.episodes[i]=(i%8)+1;
+ if(version==kRecordVersion)SusamuneSetILStartValue(card[1].ilEpisodes.starts,33,10);
+ if(noEpisodes)memset(&card[1].ilEpisodes,0xa5,64);
  card[1].checksum=checksum(&card[1]);
  const SusamuneMarioColorsCfg expectedMario=card[1].marioColors;
  const SusamuneFluddColorsCfg expectedFludd=card[1].fluddColors;
  static SusamuneCfg expectedCfg;expectedCfg=card[1].cfg;
  static Record scratch;if(loadRecords(0,&scratch)!=0)return 1;
- if(state.generation!=21||state.initialSave!=(bool)legacy)return 2;
+ if(state.generation!=21||state.initialSave!=(version<kRecordVersion))return 2;
  if(state.cfg.values[12]!=37||state.cfg.nativeTimerStyle.scale!=123)return 3;
  for(unsigned i=0;i<sizeof(SusamuneCfg);i++)
   if(i<__builtin_offsetof(SusamuneCfg,flags)||i>=__builtin_offsetof(SusamuneCfg,flags)+4)
@@ -212,13 +229,19 @@ API int cardEpisodes(int legacy){
  for(unsigned i=0;i<32;i++)if(((u8*)&state.marioColors)[i]!=((const u8*)&expectedMario)[i])return 4;
  for(unsigned i=0;i<64;i++)if(((u8*)&state.fluddColors)[i]!=((const u8*)&expectedFludd)[i])return 5;
  publishILEpisodes();
- if(liveEpisodes.magic!=SUSAMUNE_IL_EPISODE_MAGIC||liveEpisodes.count!=21)return 6;
- for(unsigned i=0;i<21;i++)if(liveEpisodes.episodes[i]!=(legacy?0:(i%8)+1))return 7;
+ if(liveEpisodes.magic!=SUSAMUNE_IL_EPISODE_MAGIC||liveEpisodes.count!=storedCount)return 6;
+ for(unsigned i=0;i<storedCount;i++)if(liveEpisodes.episodes[i]!=(noEpisodes?0:(i%8)+1))return 7;
+ if(SusamuneILStartValue(liveEpisodes.starts,33)!=(version==kRecordVersion?10u:0u))return 15;
  if(!(state.cfg.flags&SUSAMUNE_CFG_FLAG_IL_EPISODES))return 8;
- if(!lock())return 9;for(unsigned i=0;i<21;i++)liveEpisodes.episodes[i]=8-(i%8);commit();
- if(writeRecordLocked()!=0||!valid(&card[0])||card[0].version!=15)return 10;
- for(unsigned i=0;i<21;i++)if(card[0].ilEpisodes.episodes[i]!=8-(i%8))return 11;
- card[0].ilEpisodes.episodes[19]^=1;if(valid(&card[0]))return 12;
+ if(!lock())return 9;
+ liveEpisodes.count=SUSAMUNE_IL_EPISODE_COUNT;
+ for(unsigned i=0;i<liveEpisodes.count;i++)liveEpisodes.episodes[i]=8-(i%8);
+ SusamuneSetILStartValue(liveEpisodes.starts,33,7);
+ commit();
+ if(writeRecordLocked()!=0||!valid(&card[0])||card[0].version!=kRecordVersion)return 10;
+ for(unsigned i=0;i<SUSAMUNE_IL_EPISODE_COUNT;i++)if(card[0].ilEpisodes.episodes[i]!=8-(i%8))return 11;
+ if(SusamuneILStartValue(card[0].ilEpisodes.starts,33)!=7)return 16;
+ card[0].ilEpisodes.starts[16]^=1;if(valid(&card[0]))return 12;
  return mutexErrors?13:0;
 }
 API int cardHoverless(unsigned version){
@@ -254,15 +277,15 @@ API int cardPracticeDisplays(unsigned version){
   expected=card[1].practiceDisplays;}
  card[1].checksum=checksum(&card[1]);
  if(sizeof(Record)!=8192||__builtin_offsetof(Record,practiceDisplays)!=32+kRecordPayloadSizeV10)return 1;
- if((version==10&&!validV10(&card[1]))||(version==11&&!validV11(&card[1]))||(version==12&&!validV12(&card[1]))||(version==13&&!validV13(&card[1]))||(version==14&&!validV14(&card[1]))||(version==15&&!valid(&card[1])))return 2;
+ if((version==10&&!validV10(&card[1]))||(version==11&&!validV11(&card[1]))||(version==12&&!validV12(&card[1]))||(version==13&&!validV13(&card[1]))||(version==14&&!validV14(&card[1]))||(version==15&&!validV15(&card[1])) || (version==16&&!valid(&card[1])))return 2;
  static Record scratch;if(loadRecords(0,&scratch)!=0)return 3;publishPracticeDisplays();
- if(state.generation!=21||state.initialSave!=(version<15)||mutexErrors)return 4;
+ if(state.generation!=21||state.initialSave!=(version<kRecordVersion)||mutexErrors)return 4;
  for(unsigned i=0;i<128;++i)if(((u8*)&livePracticeDisplays)[i]!=((u8*)&expected)[i])return 5;
  if(!(state.cfg.flags&SUSAMUNE_CFG_FLAG_PRACTICE_DISPLAY_STYLE)||state.cfg.values[12]!=37)return 6;
  if(version>=10&&state.ilEpisodes.magic!=SUSAMUNE_IL_EPISODE_MAGIC)return 7;
  if(!lock())return 8;livePracticeDisplays.entries[1].textA=91;commit();expected.entries[1].textA=91;
  for(unsigned i=0;i<128;++i)if(((u8*)&state.practiceDisplays)[i]!=((u8*)&expected)[i])return 9;
- if(writeRecordLocked()!=0||!valid(&card[0])||card[0].version!=15||card[0].generation!=22)return 10;
+ if(writeRecordLocked()!=0||!valid(&card[0])||card[0].version!=kRecordVersion||card[0].generation!=22)return 10;
  initState();if(loadRecords(0,&scratch)!=0)return 11;publishPracticeDisplays();
  if(state.initialSave||state.generation!=22)return 12;
  for(unsigned i=0;i<128;++i)if(((u8*)&livePracticeDisplays)[i]!=((u8*)&expected)[i])return 13;
@@ -284,7 +307,7 @@ API int cardFinishBreakdown(unsigned version,unsigned corrupt){
  if(mutexErrors||state.cfg.values[12]!=37||!(state.cfg.flags&SUSAMUNE_FINISH_BREAKDOWN_FLAG))return 2;
  if(corrupt&&version>=14){if(state.generation!=30||liveBreakdown.x!=611)return 3;}
  else if(version<14){if(state.generation!=31||!state.initialSave||liveBreakdown.x!=22||liveBreakdown.rows!=111||liveBreakdown.halfSeconds!=40)return 4;}
- else if(state.generation!=31||state.initialSave!=(version<15)||liveBreakdown.x!=512||liveBreakdown.padding!=255||liveBreakdown.rows!=65||liveBreakdown.halfSeconds!=0||liveBreakdown.rgb[2][1]!=13)return 5;
+ else if(state.generation!=31||state.initialSave!=(version<kRecordVersion)||liveBreakdown.x!=512||liveBreakdown.padding!=255||liveBreakdown.rows!=65||liveBreakdown.halfSeconds!=0||liveBreakdown.rgb[2][1]!=13)return 5;
  if(version==13&&state.hoverless.values[5]!=789)return 6;
  if(!lock())return 7;liveBreakdown.x=620;liveBreakdown.halfSeconds=120;liveBreakdown.rows=0;commit();
  liveBreakdown.x=15;if(stagedFinishBreakdown().x!=620)return 8;
@@ -301,7 +324,7 @@ API int cardMenuPalette(unsigned version,unsigned damaged){
  if(damaged)card[1].menuPalette.reserved[2]=1;
  card[1].checksum=checksum(&card[1]);
  static Record scratch;if(loadRecords(0,&scratch)!=0||state.generation!=31)return 1;
- if(state.cfg.metadataStyle.reserved0[5]!=173||state.initialSave!=(version<15))return 2;
+ if(state.cfg.metadataStyle.reserved0[5]!=173||state.initialSave!=(version<kRecordVersion))return 2;
  if(!MoonshineMenuPaletteValid(&menuPalette))return 3;
  if(version<15||damaged){if(menuPalette.custom)return 4;}
  else if(menuPalette.custom!=0x8101||menuPalette.rgb[15][2]!=19)return 5;
@@ -310,6 +333,66 @@ API int cardMenuPalette(unsigned version,unsigned damaged){
  initState();if(loadRecords(0,&scratch)!=0||state.initialSave)return 8;
  if(menuPalette.custom!=0xFFFF||menuPalette.rgb[8][0]!=221)return 9;
  return 0;
+}
+API int cardExtraHud(){
+ checkCommit=false;writeFails=false;fileExists=true;initState();
+ makeRecord(&card[0],kRecordVersion,40,3);card[1].magic=0;
+ memset(&card[0].extraHud,0xa5,sizeof(card[0].extraHud));card[0].checksum=checksum(&card[0]);
+ static Record scratch;
+ if(loadRecords(0,&scratch)!=0||!MoonshineHudStylesValid(&extraHudStage)||extraHudStage.showStageDelta)return 1;
+ extraHudStage.showStageDelta=1;extraHudStage.entries[0].x=186;extraHudStage.entries[1].bgA=111;
+ if(!lock())return 2;commit();
+ if(writeRecordLocked()!=0||!valid(&card[1]))return 3;
+ initState();if(loadRecords(0,&scratch)!=0||extraHudStage.showStageDelta!=1)return 4;
+ if(extraHudStage.entries[0].x!=186||extraHudStage.entries[1].bgA!=111)return 5;
+ card[1].extraHud.showStageDelta^=1;initState();
+ if(loadRecords(0,&scratch)!=0||state.generation!=40||extraHudStage.showStageDelta)return 6;
+ return 0;
+}
+API int cardContacts(){
+ mutexErrors=flushes=0;checkCommit=false;writeFails=false;fileExists=true;initState();
+ makeRecord(&card[0],kRecordVersion,40,3);card[1].magic=0;
+ static Record scratch;
+ if(loadRecords(0,&scratch)!=0||stagedContacts.rows[0].name[0])return 1;
+ liveContacts={};
+ memcpy(liveContacts.rows[0].name,"Guest",6);
+ liveContacts.rows[0].code[7]=1;
+ if(!lock())return 2;
+ commit();
+ liveContacts.rows[0].code[7]=2;
+ if(writeRecordLocked()!=0||!valid(&card[1])||card[1].contacts.rows[0].code[7]!=1)return 3;
+ if(!lock())return 4;
+ commit();
+ if(writeRecordLocked()!=0||!valid(&card[0])||card[0].contacts.rows[0].code[7]!=2)return 5;
+ card[0].contacts.rows[0].code[7]^=1;
+ initState();
+ if(loadRecords(0,&scratch)!=0||state.generation!=41)return 6;
+ if(strcmp(stagedContacts.rows[0].name,"Guest")||stagedContacts.rows[0].code[7]!=1)return 7;
+ return mutexErrors?8:0;
+}
+API int cardProgress(){
+ mutexErrors=0;checkCommit=false;writeFails=false;fileExists=true;initState();
+ makeRecord(&card[0],15,20,3);makeRecord(&card[1],15,21,5);
+ memset(&card[1].progress,0xA5,sizeof(Progress));card[1].checksum=checksum(&card[1]);
+ static Record scratch;if(loadRecords(0,&scratch)!=0||!state.initialSave)return 1;
+ if(stagedProgress.achievements[5]||stagedProgress.stats[0][7])return 2;
+ // An unlocked achievement cannot commit a live cosmetic preview or lose old settings.
+ liveColors.enabled=17;
+ Progress *p=lockProgress();if(!p)return 3;
+ p->achievements[5]=0x8; p->stats[0][7]=77; p->stats[2][14]=89;
+ if(commitProgress()!=1||mutexErrors)return 4;
+ if(writeRecordLocked()!=0||!valid(&card[0])||card[0].generation!=22)return 5;
+ if(card[0].marioColors.enabled!=5||card[0].cfg.values[12]!=37)return 6;
+ initState();if(loadRecords(0,&scratch)!=0||state.initialSave)return 7;
+ if(stagedProgress.achievements[5]!=0x8||stagedProgress.stats[0][7]!=77||stagedProgress.stats[2][14]!=89)return 8;
+ p=lockProgress();if(!p)return 9; p->achievements[5]=0xA;commitProgress();
+ writeFails=true;if(writeRecordLocked()!=CARD_ERROR_IOERROR)return 10;writeFails=false;
+ initState();if(loadRecords(0,&scratch)!=0||stagedProgress.achievements[5]!=0x8)return 11;
+ makeRecord(&card[1],15,23,6);  // Mixed generations: newer old settings and older progress.
+ initState();if(loadRecords(0,&scratch)!=0||state.marioColors.enabled!=6||stagedProgress.achievements[5]!=0x8)return 12;
+ card[0].progress.achievements[5]^=1;
+ initState();if(loadRecords(0,&scratch)!=0||stagedProgress.achievements[5])return 13;
+ return mutexErrors?14:0;
 }
 API int cardFinishBreakdownRows(unsigned rows){
  mutexErrors=0;checkCommit=false;writeFails=false;fileExists=true;initState();
@@ -417,18 +500,27 @@ API int cardFinishBreakdownRows(unsigned rows){
     def test_commit_copies_live_colours_under_lock_and_failed_write_keeps_old_record(self):
         self.assertEqual(self.lib.cardCommit(), 0)
 
-    def test_card_v9_migration_and_v10_keep_colours_and_episode_choices(self):
-        for legacy in (0, 1):
-            with self.subTest(legacy=legacy):
-                self.assertEqual(self.lib.cardEpisodes(legacy), 0)
+    def test_v16_optional_hud_styles_roundtrip_and_rollback(self):
+        self.assertEqual(self.lib.cardExtraHud(), 0)
+
+    def test_v16_optional_contacts_are_snapshotted_and_covered_by_the_checksum(self):
+        self.assertEqual(self.lib.cardContacts(), 0)
+
+    def test_card_migration_keeps_colours_and_persists_route_choices(self):
+        for version in (0, 9, 10):
+            with self.subTest(version=version):
+                self.assertEqual(self.lib.cardEpisodes(version), 0)
 
     def test_hoverless_v12_migration_and_v13_keep_all_legacy_profile_values(self):
         for version in (12, 13):
             with self.subTest(version=version):
                 self.assertEqual(self.lib.cardHoverless(version), 0)
 
+    def test_achievements_and_stats_share_the_verified_settings_journal(self):
+        self.assertEqual(self.lib.cardProgress(), 0)
+
     def test_three_practice_styles_roundtrip_and_legacy_records_ignore_padding(self):
-        for version in (7, 9, 10, 11, 12, 13):
+        for version in (7, 9, 10, 11, 12, 13, 14, 15, 16):
             with self.subTest(version=version):
                 self.assertEqual(self.lib.cardPracticeDisplays(version), 0)
 

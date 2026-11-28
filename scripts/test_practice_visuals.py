@@ -146,8 +146,25 @@ class PracticeVisualContracts(unittest.TestCase):
             "gSettings.getBool(SETTING_RICCO_RACE_CHECKPOINTS)", update
         )
         self.assertEqual(update.count("ILing::invalidateForAssist();"), 1)
-        direct = self.main.index("int state = director->direct();")
-        self.assertLess(self.main.index("PracticeVisuals::update();"), direct)
+        visuals = self.main.index("PracticeVisuals::update();")
+        direct = self.main.index("state = director->direct();", visuals)
+        self.assertLess(visuals, direct)
+
+    def test_load_zone_viewer_shows_retail_attack_overlap(self) -> None:
+        zones = self.source.split("void drawLoadZones", 1)[1].split("const char *hiddenLabel", 1)[0]
+        self.assertIn("zone->mAttackRadius + mario->mReceiveRadius", zones)
+        self.assertIn("zone->mAttackHeight + mario->mReceiveHeight", zones)
+        self.assertIn("base.y -= mario->mReceiveHeight", zones)
+        for symbol in ("__vt__16TMapObjStartDemo", "__vt__18TMapObjChangeStage",
+                       "__vt__25TMapObjChangeStageHipDrop"):
+            for region in ("jp", "us", "pal"):
+                self.assertIn(symbol + " =", (ROOT / f"maps/{region}.ld").read_text())
+        self.assertIn("gSettings.overlayEnabled(SETTING_LOAD_ZONE_VIEWER)", self.source)
+
+    def test_long_toast_remains_null_terminated(self) -> None:
+        toast = self.menu.split("void Menu::toast(", 1)[1].split("void Menu::drawToast(", 1)[0]
+        self.assertIn("strncpy(mToastBuf, msg, sizeof(mToastBuf) - 1)", toast)
+        self.assertIn(r"mToastBuf[sizeof(mToastBuf) - 1] = '\0'", toast)
 
     def test_pinna_timer_shift_brackets_the_actual_retail_hud_draw(self) -> None:
         draw = self.source.split("void drawHudScreen", 1)[1].split(

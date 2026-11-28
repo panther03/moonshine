@@ -42,28 +42,61 @@ namespace PracticeSession { void resetGameplaySpeed(); }
 struct Menu { void toast(const char *) {} };
 extern Menu *gMenu;
 ''')
+        (stubs / "ghost_world_runtime.hxx").write_text('''
+#pragma once
+namespace GhostWorldRuntime {
+bool active();
+unsigned viewingSpeed(bool);
+bool setViewingSpeed(unsigned, bool);
+}
+''')
         wrapper = folder / "wrapper.cpp"
         wrapper.write_text('''
 #include "susamune/binds.hxx"
 #include "susamune/settings.hxx"
 #include "susamune/menu.hxx"
 #include "susamune/slowdown_bind.hxx"
+#include "susamune/ghost_world_runtime.hxx"
 #include "Dolphin/printf.h"
 Binds gBinds;
 Settings gSettings;
 Menu *gMenu;
-unsigned resets;
+unsigned resets, viewer[2];
+bool watching, comparing;
+namespace GhostComparisonNative {
+bool displaying() { return comparing; }
+unsigned speed(bool preset) { return viewer[preset]; }
+bool setSpeed(unsigned percent, bool preset) {
+    viewer[preset]=percent;
+    return true;
+}
+}
+namespace GhostWorldRuntime {
+bool active() { return watching; }
+unsigned viewingSpeed(bool preset) { return viewer[preset]; }
+bool setViewingSpeed(unsigned percent, bool preset) {
+    viewer[preset]=percent;
+    return true;
+}
+}
 namespace PracticeSession { void resetGameplaySpeed() { ++resets; } }
 extern "C" int snprintf(char *,size_t,const char *,...) { return 0; }
 extern "C" __declspec(dllexport) void init(unsigned active,unsigned preset) {
-    gSettings.value[0]=active;gSettings.value[1]=preset;gSettings.writes=0;resets=0;
+    gSettings.value[0]=active;gSettings.value[1]=preset;gSettings.writes=0;resets=0;watching=comparing=false;
+}
+extern "C" __declspec(dllexport) void watch(unsigned current,unsigned preset) {
+    watching=true;viewer[0]=current;viewer[1]=preset;
+}
+extern "C" __declspec(dllexport) void compare(unsigned current,unsigned preset) {
+    comparing=true;viewer[0]=current;viewer[1]=preset;
 }
 extern "C" __declspec(dllexport) void sample(unsigned edge,unsigned allowed) {
     gBinds.edge=edge;SlowdownBind::update(allowed);
 }
 extern "C" __declspec(dllexport) unsigned value(unsigned field) {
     if(field<2) return gSettings.value[field];
-    return field==2?gSettings.writes:resets;
+    if(field<4) return field==2?gSettings.writes:resets;
+    return viewer[field-4];
 }
 ''')
         library = folder / "bind.dll"
@@ -104,6 +137,19 @@ extern "C" __declspec(dllexport) unsigned value(unsigned field) {
         self.assertEqual(self.dll.value(0), 0)
         self.dll.sample(1, 1)
         self.assertEqual(self.dll.value(0), 50)
+
+
+    def test_replay_modes_use_viewer_preset_without_writing_gameplay_settings(self):
+        for enter in (self.dll.watch, self.dll.compare):
+            self.dll.init(35, 80)
+            enter(100, 25)
+            self.dll.sample(1, 0)
+            self.assertEqual(self.dll.value(4), 100)
+            self.dll.sample(1, 1)
+            self.assertEqual(self.dll.value(4), 25)
+            self.dll.sample(1, 1)
+            self.assertEqual(self.dll.value(4), 100)
+            self.assertEqual([self.dll.value(i) for i in range(4)], [35, 80, 0, 0])
 
 
 if __name__ == "__main__":

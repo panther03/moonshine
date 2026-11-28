@@ -157,6 +157,9 @@ typedef s32(*ipccallback)(s32 result,void *usrdata);
 #define HW_GPIO_OUT		(HW_BASE+0xE0)
 #define HW_GPIO_DIR		(HW_BASE+0xE4)
 #define HW_GPIO_IN		(HW_BASE+0xE8)
+#define HW_GPIO_INTLVL	(HW_BASE+0xEC)
+#define HW_GPIO_INTFLAG	(HW_BASE+0xF0)
+#define HW_GPIO_INTMASK	(HW_BASE+0xF4)
 #define HW_GPIO_OWNER	(HW_BASE+0xFC)
 
 #define HW_RESETS (0xd800000 + 0x194)

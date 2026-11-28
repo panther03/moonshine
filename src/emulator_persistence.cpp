@@ -19,7 +19,7 @@ namespace EmulatorPersistence {
 namespace {
 
 constexpr u32 kRecordMagic = 0x53554346u;  // 'SUCF'
-constexpr u16 kRecordVersion = 15;
+constexpr u16 kRecordVersion = 16;
 constexpr u32 kCfgSizeV6 = 5144;
 constexpr u32 kCfgSizeV7 = 5152;
 constexpr u32 kRecordPayloadSizeV8 = sizeof(SusamuneCfg) + sizeof(SusamuneMarioColorsCfg);
@@ -29,7 +29,8 @@ constexpr u32 kRecordPayloadSizeV11 = kRecordPayloadSizeV10 + sizeof(SusamunePra
 constexpr u32 kRecordPayloadSizeV12 = kRecordPayloadSizeV11 + SUSAMUNE_CFG_SETTINGS_TAIL_SIZE;
 constexpr u32 kRecordPayloadSizeV13 = kRecordPayloadSizeV12 + sizeof(SusamuneHoverlessFile);
 constexpr u32 kRecordPayloadSizeV14 = kRecordPayloadSizeV13 + sizeof(SusamuneFinishBreakdownCfg);
-constexpr u32 kRecordPayloadSize = kRecordPayloadSizeV14 + sizeof(MoonshineMenuPalette);
+constexpr u32 kRecordPayloadSizeV15 = kRecordPayloadSizeV14 + sizeof(MoonshineMenuPalette);
+constexpr u32 kRecordPayloadSize = kRecordPayloadSizeV15 + sizeof(Progress);
 constexpr u32 kSectorSize = 0x2000;
 constexpr u32 kFileSize = kSectorSize * 2;
 constexpr char kFileName[] = "susamune_settings";
@@ -51,9 +52,22 @@ struct Record {
     SusamuneHoverlessFile hoverless;
     SusamuneFinishBreakdownCfg finishBreakdown;
     MoonshineMenuPalette menuPalette;
-    u8 padding[kSectorSize - 32 - kRecordPayloadSize];
+    Progress progress;
+    // V16 checksums the entire sector and leaves its tail for optional data.
+    SusamuneOnlineContacts contacts;
+    MoonshineHudStyles extraHud;
+    u8 padding[kSectorSize - 32 - kRecordPayloadSize - sizeof(contacts) - sizeof(extraHud)];
 };
 static_assert(sizeof(Record) == kSectorSize, "card record must fill one sector");
+static_assert(__builtin_offsetof(Record, progress) == 32 + kRecordPayloadSizeV15,
+              "V16 progress must follow the complete unchanged V15 payload");
+static_assert(__builtin_offsetof(Record, contacts) == 32 + kRecordPayloadSize,
+              "Dolphin contacts must start after the V16 payload");
+static_assert(__builtin_offsetof(Record, extraHud) == 32 + kRecordPayloadSize + sizeof(SusamuneOnlineContacts),
+              "Optional HUD styles must follow the existing V16 contact book");
+static_assert(sizeof(Progress) == SUSAMUNE_DOLPHIN_PROGRESS_STAGE_SIZE,
+              "Dolphin progress staging size mismatch");
+Progress &stagedProgress = *reinterpret_cast<Progress *>(SUSAMUNE_DOLPHIN_PROGRESS_STAGE_PPC_BASE);
 static_assert(sizeof(SusamuneCfg) == kCfgSizeV7, "legacy card config prefix moved");
 static_assert(__builtin_offsetof(Record, settingsTail) == 32 + kRecordPayloadSizeV11,
               "V12 settings must follow the complete unchanged V11 payload");
@@ -158,6 +172,7 @@ static_assert(sizeof(State) <= SUSAMUNE_DOLPHIN_PERSIST_SIZE,
 static_assert((SUSAMUNE_DOLPHIN_PERSIST_PPC_BASE & 31u) == 0,
               "emulator persistence state is not cache-line aligned");
 
+auto &stagedContacts = *reinterpret_cast<SusamuneOnlineContacts *>(SUSAMUNE_DOLPHIN_CONTACTS_STAGE_PPC_BASE);
 State *sState;
 InitResult sInitResult = INIT_WAITING;
 u32 sInitError;
@@ -194,7 +209,7 @@ void initBlank(SusamuneCfg *cfg) {
                  SUSAMUNE_CFG_FLAG_NATIVE_TIMER_STYLE |
                  SUSAMUNE_CFG_FLAG_MARIO_COLORS | SUSAMUNE_CFG_FLAG_FLUDD_COLORS |
                  SUSAMUNE_CFG_FLAG_IL_EPISODES | SUSAMUNE_CFG_FLAG_PRACTICE_DISPLAY_STYLE |
-                 SUSAMUNE_CFG_FLAG_SETTINGS_TAIL | SUSAMUNE_HOVERLESS_FLAG | SUSAMUNE_FINISH_BREAKDOWN_FLAG | MOONSHINE_MENU_PALETTE_FLAG;
+                 SUSAMUNE_CFG_FLAG_SETTINGS_TAIL | SUSAMUNE_HOVERLESS_FLAG | SUSAMUNE_FINISH_BREAKDOWN_FLAG | MOONSHINE_MENU_PALETTE_FLAG | MOONSHINE_HUD_STYLES_FLAG;
     cfg->ilingPbs.magic = SUSAMUNE_ILING_PB_MAGIC;
     cfg->ilingPbs.version = SUSAMUNE_ILING_PB_VERSION;
     cfg->ilingPbs.count = SUSAMUNE_ILING_PB_LEGACY_SLOT_COUNT;
@@ -493,6 +508,14 @@ bool validV9(const Record *source) {
            checksum(record) == record->checksum;
 }
 
+bool validV15(const Record *source) {
+    Record *record = const_cast<Record *>(source);
+    return record->magic == kRecordMagic && record->version == 15 &&
+        record->payloadSize == kRecordPayloadSizeV15 && record->gameVersion == SUSAMUNE_GAME_VERSION &&
+        record->cfg.magic == SUSAMUNE_CFG_MAGIC && record->cfg.version == SUSAMUNE_CFG_VERSION &&
+        checksum(record) == record->checksum;
+}
+
 bool validV14(const Record *source) {
     Record *record = const_cast<Record *>(source);
     return record->magic == kRecordMagic && record->version == 14 &&
@@ -633,6 +656,9 @@ s32 writeRecordLocked() {
     memcpy(record->settingsTail, sState->settingsTail, sizeof(sState->settingsTail));
     record->finishBreakdown = stagedFinishBreakdown();
     record->menuPalette = *MOONSHINE_MENU_PALETTE_STAGE;
+    record->progress = stagedProgress;
+    record->contacts = stagedContacts;
+    record->extraHud = *MOONSHINE_HUD_STYLES_STAGE;
     record->hoverless = sState->hoverless;
     record->checksum = checksum(record);
     OSUnlockMutex(&sState->mutex);
@@ -826,6 +852,8 @@ void layoutProfilesLocked() {
 void initState() {
     sState = reinterpret_cast<State *>(SUSAMUNE_DOLPHIN_PERSIST_PPC_BASE);
     memset(sState, 0, sizeof(*sState));
+    memset(&stagedProgress, 0, sizeof(stagedProgress));
+    memset(&stagedContacts, 0, sizeof(stagedContacts));
     sState->activeRecord = -1;
     OSInitMutex(&sState->mutex);
     initBlank(&sState->cfg);
@@ -835,6 +863,7 @@ void initState() {
     SusamunePracticeDisplayStyleInit(&sState->practiceDisplays);
     SusamuneFinishBreakdownInit(&stagedFinishBreakdown());
     MoonshineMenuPaletteInit(MOONSHINE_MENU_PALETTE_STAGE);
+    MoonshineHudStylesInit(MOONSHINE_HUD_STYLES_STAGE);
     memset(sState->settingsTail, SUSAMUNE_CFG_UNSET, sizeof(sState->settingsTail));
     initHoverless(&sState->hoverless);
     publishMarioColors();
@@ -886,13 +915,21 @@ s32 loadRecords(void *mountWork, Record *record) {
     }
 
     bool haveRecord = false;
+    bool haveProgress = false;
     u32 bestGeneration = 0;
+    u32 progressGeneration = 0;
     for (s8 slot = 0; slot < 2; slot++) {
         result = CARDRead(&file, record, sizeof(*record),
                           slot * kSectorSize);
         if (result != CARD_ERROR_READY) break;
         const bool current = valid(record);
-        const bool v14 = !current && validV14(record);
+        if (current && (!haveProgress || newer(record->generation, progressGeneration))) {
+            stagedProgress = record->progress;
+            progressGeneration = record->generation;
+            haveProgress = true;
+        }
+        const bool modern = current || validV15(record);
+        const bool v14 = !modern && validV14(record);
         const bool v13 = !current && validV13(record);
         const bool v12 = !current && validV12(record);
         const bool v11 = !current && validV11(record);
@@ -907,17 +944,17 @@ s32 loadRecords(void *mountWork, Record *record) {
         const bool v2 = !current && !v5 && !v4 && !v3 && validV2(record);
         const bool v1 =
             !current && !v5 && !v4 && !v3 && !v2 && validV1(record);
-        if ((current || v14 || v13 || v12 || v11 || v10 || v9 || v8 || v7 || v6 || v5 || v4 || v3 || v2 || v1) &&
+        if ((modern || v14 || v13 || v12 || v11 || v10 || v9 || v8 || v7 || v6 || v5 || v4 || v3 || v2 || v1) &&
             (!haveRecord || newer(record->generation, bestGeneration))) {
             initMarioColors(&sState->marioColors);
             initFluddColors(&sState->fluddColors);
             initILEpisodes(&sState->ilEpisodes);
-            if (current || v14 || v13 || v12 || v11 || v10 || v9 || v8) {
+            if (modern || v14 || v13 || v12 || v11 || v10 || v9 || v8) {
                 memcpy(&sState->cfg, &record->cfg, sizeof(sState->cfg));
                 memcpy(&sState->marioColors, &record->marioColors,
                        sizeof(sState->marioColors));
-                if (current || v14 || v13 || v12 || v11 || v10 || v9) memcpy(&sState->fluddColors, &record->fluddColors, sizeof(sState->fluddColors));
-                if (current || v14 || v13 || v12 || v11 || v10) memcpy(&sState->ilEpisodes, &record->ilEpisodes, sizeof(sState->ilEpisodes));
+                if (modern || v14 || v13 || v12 || v11 || v10 || v9) memcpy(&sState->fluddColors, &record->fluddColors, sizeof(sState->fluddColors));
+                if (modern || v14 || v13 || v12 || v11 || v10) memcpy(&sState->ilEpisodes, &record->ilEpisodes, sizeof(sState->ilEpisodes));
             } else if (v7) {
                 migrateRecordV7(&sState->cfg, &sState->marioColors, &record->cfg);
             } else if (v6) {
@@ -933,23 +970,40 @@ s32 loadRecords(void *mountWork, Record *record) {
                                  reinterpret_cast<const u8 *>(&record->cfg),
                                  oldSize, v4 || v5, v5);
             }
-            if (current || v14 || v13 || v12 || v11) memcpy(&sState->practiceDisplays, &record->practiceDisplays,
+            if (modern || v14 || v13 || v12 || v11) memcpy(&sState->practiceDisplays, &record->practiceDisplays,
                                 sizeof(sState->practiceDisplays));
             else SusamunePracticeDisplayStyleFromWallkick(&sState->practiceDisplays, &sState->cfg.wallkickStyle);
             sState->cfg.flags |= SUSAMUNE_CFG_FLAG_FLUDD_COLORS | SUSAMUNE_CFG_FLAG_IL_EPISODES |
                                 SUSAMUNE_CFG_FLAG_PRACTICE_DISPLAY_STYLE;
-            if (current || v14 || v13 || v12) memcpy(sState->settingsTail, record->settingsTail, sizeof(sState->settingsTail));
+            if (modern || v14 || v13 || v12) memcpy(sState->settingsTail, record->settingsTail, sizeof(sState->settingsTail));
             else memset(sState->settingsTail, SUSAMUNE_CFG_UNSET, sizeof(sState->settingsTail));
-            sState->cfg.flags |= SUSAMUNE_CFG_FLAG_SETTINGS_TAIL | SUSAMUNE_HOVERLESS_FLAG | SUSAMUNE_FINISH_BREAKDOWN_FLAG | MOONSHINE_MENU_PALETTE_FLAG;
-            if ((current || v14 || v13) && SusamuneHoverlessValid(&record->hoverless, SUSAMUNE_GAME_VERSION))
+            sState->cfg.flags |= SUSAMUNE_CFG_FLAG_SETTINGS_TAIL | SUSAMUNE_HOVERLESS_FLAG | SUSAMUNE_FINISH_BREAKDOWN_FLAG | MOONSHINE_MENU_PALETTE_FLAG | MOONSHINE_HUD_STYLES_FLAG;
+            if ((modern || v14 || v13) && SusamuneHoverlessValid(&record->hoverless, SUSAMUNE_GAME_VERSION))
                 sState->hoverless = record->hoverless;
             else initHoverless(&sState->hoverless);
-            if ((current || v14) && SusamuneFinishBreakdownValid(&record->finishBreakdown))
+            if ((modern || v14) && SusamuneFinishBreakdownValid(&record->finishBreakdown))
                 stagedFinishBreakdown() = record->finishBreakdown;
             else SusamuneFinishBreakdownInit(&stagedFinishBreakdown());
-            if (current && MoonshineMenuPaletteValid(&record->menuPalette))
+            if (modern && MoonshineMenuPaletteValid(&record->menuPalette))
                 *MOONSHINE_MENU_PALETTE_STAGE = record->menuPalette;
             else MoonshineMenuPaletteInit(MOONSHINE_MENU_PALETTE_STAGE);
+            if (current && MoonshineHudStylesValid(&record->extraHud))
+                *MOONSHINE_HUD_STYLES_STAGE = record->extraHud;
+            else
+                MoonshineHudStylesInit(MOONSHINE_HUD_STYLES_STAGE);
+            memset(&stagedContacts, 0, sizeof(stagedContacts));
+            if (current && record->contacts.magic == SUSAMUNE_ONLINE_CONTACTS_MAGIC) {
+                stagedContacts = record->contacts;
+                for (auto &row : stagedContacts.rows) {
+                    row.name[sizeof(row.name) - 1] = 0;
+                    for (const char *c = row.name; *c; ++c) {
+                        if (*c < 32 || *c > 126) {
+                            row = {};
+                            break;
+                        }
+                    }
+                }
+            }
             bestGeneration = record->generation;
             sState->activeRecord = slot;
             sState->initialSave = !current;
@@ -975,6 +1029,7 @@ s32 loadRecords(void *mountWork, Record *record) {
 InitResult init() {
     if (sInitResult != INIT_WAITING) return sInitResult;
     if (!gpCardManager) return INIT_WAITING;
+    memset(SUSAMUNE_DOLPHIN_CONTACTS_LIVE, 0, sizeof(stagedContacts));
     memset(MOONSHINE_LAYOUT_PPC_PTR, 0, sizeof(MoonshineLayoutMailbox));
     const s32 probeResult = probe();
     if (probeResult != CARD_ERROR_READY) {
@@ -1012,6 +1067,7 @@ InitResult init() {
     publishFluddColors();
     publishILEpisodes();
     publishPracticeDisplays();
+    *SUSAMUNE_DOLPHIN_CONTACTS_LIVE = stagedContacts;
     MoonshineLayoutMailbox *layout = MOONSHINE_LAYOUT_PPC_PTR;
     memset(layout, 0, sizeof(*layout));
     layout->magic = MOONSHINE_LAYOUT_MAILBOX_MAGIC;
@@ -1103,6 +1159,8 @@ u32 commit() {
            sizeof(sState->ilEpisodes));
     memcpy(sState->settingsTail, (const void *)SUSAMUNE_CFG_SETTINGS_TAIL(&sState->cfg), sizeof(sState->settingsTail));
     stagedFinishBreakdown() = *SUSAMUNE_FINISH_BREAKDOWN_LIVE_PTR;
+    stagedContacts = *SUSAMUNE_DOLPHIN_CONTACTS_LIVE;
+    stagedContacts.magic = SUSAMUNE_ONLINE_CONTACTS_MAGIC;
     sState->hoverless.activeProfile = SUSAMUNE_HOVERLESS_PPC_PTR->activeProfile;
     memcpy(sState->hoverless.values, SUSAMUNE_HOVERLESS_PPC_PTR->values, sizeof(sState->hoverless.values));
     sState->hoverless.checksum = SusamuneHoverlessChecksum(&sState->hoverless);
@@ -1110,6 +1168,16 @@ u32 commit() {
            sizeof(sState->practiceDisplays));
     const u32 ticket = ++sState->requested;
     OSUnlockMutex(&sState->mutex);
+    return ticket;
+}
+
+Progress *lockProgress() {
+    return lock() ? &stagedProgress : nullptr;
+}
+
+u32 commitProgress() {
+    const u32 ticket = ++sState->requested;
+    unlock();
     return ticket;
 }
 

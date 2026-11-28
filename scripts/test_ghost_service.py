@@ -1,4 +1,5 @@
 """Exercise production HTTPS, framing and catalogue code; --live uses public read-only endpoints."""
+from functools import cache
 from pathlib import Path
 import concurrent.futures
 import ctypes as C
@@ -12,7 +13,7 @@ import time
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'build/ghost-service-tests'
+OUT=Path(os.environ.get('MOONSHINE_TEST_WORK', ROOT/'build'))/'ghost-service-tests'
 CC=Path('C:/msys64/mingw64/bin/gcc.exe')
 
 class Entry(C.Structure):
@@ -23,9 +24,16 @@ class Page(C.Structure):
               ('next',C.c_char*256),('entries',Entry*4)]
 SEND=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_void_p,C.c_uint)
 WAIT=C.CFUNCTYPE(C.c_int,C.c_void_p)
+READ_BODY=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint)
+class Request(C.Structure):
+    _fields_=[('method',C.c_char_p),('headers',C.c_char_p),('body',C.c_void_p),
+              ('bytes',C.c_uint),('readBody',READ_BODY)]
+ACCOUNT_HTTP=C.CFUNCTYPE(C.c_int,C.c_char_p,C.POINTER(Request),C.c_void_p,C.c_uint,
+                        C.POINTER(C.c_uint),C.POINTER(C.c_uint))
 class Io(C.Structure):
     _fields_=[('context',C.c_void_p),('send',SEND),('recv',SEND),('wait',WAIT),('sink',C.c_void_p)]
 
+@cache
 def build():
     os.environ['PATH']=str(CC.parent)+os.pathsep+os.environ.get('PATH','')
     OUT.mkdir(exist_ok=True,parents=True)
@@ -43,6 +51,17 @@ __declspec(dllexport) int test_account(unsigned op,unsigned now,const void *ghos
  struct GhostAccountWork w={0};w.json=j;w.response=response;w.capacity=32768;w.upload=upload;
  int r=GhostAccountRun(&account,&w,op,now,ghost,bytes,http);GhostAccountInfo(&account,now,out);
  free(response);free(j);return r;}
+__declspec(dllexport) int test_account_msgt(const unsigned char hash[32],unsigned bytes,
+ GhostTlsBodyRead readBody,GhostAccountHttp http){
+ struct GhostAccount fake={0};
+ struct GhostJson *j=calloc(1,sizeof(*j));char *response=calloc(1,32768);
+ struct GhostAccountWork w={0};w.json=j;w.response=response;w.capacity=32768;
+ strcpy(fake.secret.access,"dga_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+ strcpy(fake.secret.refresh,"dgr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+ strcpy(w.upload.description,"synthetic replay");
+ int r=GhostAccountRunHashed(&fake,&w,GHOST_ACCOUNT_UPLOAD,1800000000,NULL,bytes,
+   GHOST_SERVICE_FORMAT_MSGT,hash,readBody,http);
+ free(response);free(j);return r;}
 __declspec(dllexport) int test_http(const void *p,unsigned n,unsigned chunk,void *out,unsigned cap,unsigned *used){
  struct GhostHttp h;unsigned at=0;GhostHttpInit(&h,out,cap);
  while(at<n){unsigned take=n-at;if(take>chunk)take=chunk;if(!GhostHttpFeed(&h,(const char*)p+at,take))return 0;at+=take;}
@@ -56,6 +75,7 @@ __declspec(dllexport) void test_session_free(void *p){free(p);}
 __declspec(dllexport) int test_session_get(struct GhostTls *t,const struct GhostTlsIo *io,const char *path,void *out,unsigned cap,unsigned *used,unsigned now,const unsigned char *entropy){return GhostTlsGet(t,io,path,out,cap,used,now,entropy);}
 __declspec(dllexport) const char *test_session_id(struct GhostTls *t){return t->http.requestId;}
 __declspec(dllexport) int test_route_support(const void *p,unsigned n){struct GhostJson *j=calloc(1,sizeof(*j));int r=GhostServiceRouteSortSupported(j,p,n);free(j);return r;}
+__declspec(dllexport) int test_msgt_support(const void *p,unsigned n){struct GhostJson *j=calloc(1,sizeof(*j));int r=GhostServiceMsgtUploadSupported(j,p,n);free(j);return r;}
 __declspec(dllexport) unsigned test_header(const void *p,unsigned n,unsigned kind){struct GhostHttp h;GhostHttpInit(&h,0,32768);GhostHttpFeed(&h,p,n);return kind?h.retryAfter:h.status;}
 __declspec(dllexport) unsigned test_retry_date(const void *p,unsigned n,unsigned now){struct GhostHttp h;GhostHttpInit(&h,0,32768);GhostHttpFeed(&h,p,n);return GhostHttpRetryDelay(&h,now);}
 '''
@@ -78,9 +98,13 @@ __declspec(dllexport) unsigned test_retry_date(const void *p,unsigned n,unsigned
         return obj
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:objects=list(pool.map(compile,files))
     dll=OUT/'ghost-service.dll'
-    subprocess.run([str(CC),'-shared','-static-libgcc','-Wl,--gc-sections','-o',str(dll),*map(str,objects)],check=True,capture_output=True)
+    link_list = OUT / 'objects.rsp'
+    link_list.write_text('\n'.join('"' + obj.name + '"' for obj in objects), encoding='ascii')
+    subprocess.run([str(CC), '-shared', '-static-libgcc', '-Wl,--gc-sections',
+                    '-o', dll.name, '@' + link_list.name], cwd=OUT, check=True, capture_output=True)
     lib=C.CDLL(str(dll))
     lib.test_http.argtypes=[C.c_void_p,C.c_uint,C.c_uint,C.c_void_p,C.c_uint,C.POINTER(C.c_uint)]
+    lib.test_account_msgt.argtypes=[C.c_void_p,C.c_uint,READ_BODY,ACCOUNT_HTTP]
     lib.test_page.argtypes=[C.c_void_p,C.c_uint,C.POINTER(Page)]
     lib.test_tls.argtypes=[C.POINTER(Io),C.c_char_p,C.c_void_p,C.c_uint,C.POINTER(C.c_uint),C.c_uint,C.c_void_p]
     lib.test_session_new.restype=C.c_void_p
@@ -101,6 +125,14 @@ class ServiceTests(unittest.TestCase):
         for size in [1,2,7,1024]:self.assertEqual(self.http(data,size),(1,b'hello'))
         data=b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\nX-Test: yes\r\n\r\n'
         for size in [1,3,13,1024]:self.assertEqual(self.http(data,size),(1,b'hello'))
+    def test_chunk_framing_does_not_consume_header_budget(self):
+        prefix = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n'
+        count = 6000
+        payload = prefix + b'\r\n' + b'1\r\nx\r\n' * count + b'0\r\n\r\n'
+        self.assertEqual(self.http(payload, 67, count), (1, b'x' * count))
+        headers = prefix + b'X-Test: data\r\n' * 1500 + b'\r\n0\r\n\r\n'
+        self.assertEqual(self.http(headers, 67, 1)[0], 0)
+
     def test_reject_ambiguous_and_truncated_messages(self):
         for data in [b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell',
             b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello',
@@ -129,12 +161,51 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((p.entries[0].resultQf,p.entries[0].durationQf),(0xffffffff,1200))
         source['items'][0]['timing']['result_qf']=0x80000000
         self.assertEqual(self.parse(source)[0],0)
+    def test_r2_catalogue_uses_the_pinned_binary_route(self):
+        source = self.fixture()
+        entry = source['items'][0]
+        entry['format'] = {'magic': 'SGHF'}
+        entry['file']['download_url'] = 'https://ghosts.example.org/runner/pinna.smsghost'
+        route = '/functions/v1/moonshine-api/v1/ghosts/12345678-9abc-def0-1234-567890abcdef/raw'
+        origin = 'https://cvadewafbthfhvzgdgay.supabase.co'
+        entry['file']['raw'] = origin + route
+        ok, page = self.parse(source)
+        self.assertEqual((ok, page.count, page.entries[0].path), (1, 1, route.encode()))
+        for url in ('https://ghosts.example.org' + route, origin + route + '?anything=1',
+                    origin + route.replace('/raw', '/file'), origin + route.replace('9abc', '9abg'),
+                    origin + route.replace('-567890abcdef', '/567890abcdef'), origin + route[:-1],
+                    origin + '.ghosts.example.org' + route):
+            with self.subTest(url=url):
+                entry['file']['raw'] = url
+                self.assertEqual(self.parse(source)[0], 0)
+
+    def test_msgt_entries_are_skipped_without_losing_page_cursor(self):
+        source = self.fixture()
+        playable = source['items'][0]
+        oversized = dict(format={'magic': 'MSTR'}, file={'byte_length': 5_000_000})
+        source['items'] = [oversized, playable]
+        source['next_cursor'] = 'page-two'
+        ok, page = self.parse(source)
+        self.assertEqual((ok, page.count, page.next), (1, 1, b'page-two'))
+        self.assertEqual(page.entries[0].path, b'/storage/v1/object/public/ghosts/test.smsghost')
+        source['items'] = [oversized]
+        ok, page = self.parse(source)
+        self.assertEqual((ok, page.count, page.next), (1, 0, b'page-two'))
+        source['items'] *= 5
+        self.assertEqual(self.parse(source)[0], 0)
+
     def test_bad_catalogue(self):
         for key,value in [('byte_length',2000000),('sha256','z'*64),('download_url','https://evil.example/x'),
                           ('download_url','https://cvadewafbthfhvzgdgay.supabase.co.evil.example/x')]:
             p=self.fixture();p['items'][0]['file'][key]=value;self.assertEqual(self.parse(p)[0],0)
         p=self.fixture();p['items']=p['items']*5;self.assertEqual(self.parse(p)[0],0)
         self.assertEqual(self.lib.test_page(b'{"a":[}',8,C.byref(Page())),0)
+
+    def test_catalogue_rejects_a_backslash_followed_by_a_nul(self):
+        source = json.dumps(self.fixture()).encode()
+        malformed = b'"Pianta ' + bytes((92, 0)) + b'"'
+        source = source.replace(b'"Pianta 2"', malformed)
+        self.assertEqual(self.lib.test_page(source, len(source), C.byref(Page())), 0)
 
     def test_rate_limit_headers_and_capabilities(self):
         data=b'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 37\r\nContent-Length: 0\r\n\r\n'
@@ -147,6 +218,78 @@ class ServiceTests(unittest.TestCase):
         for sorts,expected in [(['newest'],0),(['newest','route'],1)]:
             data=json.dumps(dict(catalogue=dict(sorts=sorts))).encode()
             self.assertEqual(self.lib.test_route_support(data,len(data)),expected)
+
+    def test_msgt_account_stream_preserves_description_hash_and_bytes(self):
+        payload = b'MSTR' + bytes(range(256)) * 9000
+        digest = hashlib.sha256(payload).digest()
+        uploaded = bytearray()
+        requests = []
+        offset = 0
+        upload_id = '65e3bb07-cab6-4bf8-b29f-c8133aefcbee'
+
+        @READ_BODY
+        def read(out, capacity):
+            nonlocal offset
+            part = payload[offset:offset + min(capacity, 1024)]
+            C.memmove(out, part, len(part))
+            offset += len(part)
+            return len(part)
+
+        @ACCOUNT_HTTP
+        def http(path, request, out, capacity, used, status):
+            req = request.contents
+            suffix = path.decode().split('/v1/')[-1]
+            body = C.string_at(req.body, req.bytes) if req.body else b''
+            requests.append((suffix, req.method, req.headers, req.bytes, body))
+            if suffix == 'device/refresh':
+                response = dict(access_token='dga_' + 'c' * 43, refresh_token='dgr_' + 'd' * 43,
+                                user=dict(username='fake'))
+            elif suffix == 'uploads':
+                response = dict(upload=dict(upload_id=upload_id))
+            elif suffix.endswith('/content'):
+                buffer = C.create_string_buffer(4096)
+                while len(uploaded) < req.bytes:
+                    count = req.readBody(buffer, min(len(buffer), req.bytes - len(uploaded)))
+                    if count <= 0:
+                        return -24
+                    uploaded.extend(buffer.raw[:count])
+                response = {}
+            else:
+                response = {}
+            encoded = json.dumps(response).encode()
+            C.memmove(out, encoded, len(encoded))
+            used[0], status[0] = len(encoded), 200
+            return 0
+
+        self.assertEqual(self.lib.test_account_msgt(digest, len(payload), read, http), 0)
+        self.assertEqual([r[0] for r in requests], [
+            'device/refresh', 'uploads', f'uploads/{upload_id}/content', f'uploads/{upload_id}/publish',
+        ])
+        self.assertEqual(json.loads(requests[1][4]), dict(
+            byte_length=len(payload), sha256=digest.hex(), filename='moonshine.msgt',
+            tas_declared=None, description='synthetic replay',
+        ))
+        self.assertIn(digest.hex().encode(), requests[1][2])
+        self.assertEqual(requests[2][1], b'PUT')
+        self.assertEqual(requests[2][4], b'')
+        self.assertEqual(uploaded, payload)
+        requests.clear()
+        self.assertEqual(self.lib.test_account_msgt(digest, 104857601, read, http), -35)
+        self.assertEqual(requests, [])
+
+    def test_msgt_requires_explicit_upload_format(self):
+        msgt = dict(magic='MSTR', extension='.msgt', current_version=3)
+        sghf = dict(magic='SGHF', extension='.smsghost', current_version=9)
+        for formats, expected in (
+            ([sghf], 0),
+            ([sghf, msgt], 1),
+            ([dict(msgt, current_version=2)], 0),
+            ([dict(msgt, extension='.smsghost')], 0),
+            ([dict(msgt, magic='MSGT')], 0),
+            ({'current': msgt}, 0),
+        ):
+            data = json.dumps({'formats': formats}).encode()
+            self.assertEqual(self.lib.test_msgt_support(data, len(data)), expected)
 
 def live(lib):
     host='cvadewafbthfhvzgdgay.supabase.co'

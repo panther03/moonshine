@@ -27,6 +27,7 @@ bool automaticStartPending();
 bool finishOrdinary(unsigned run);
 // Finish after the current frame has completed its draw-side observations.
 bool queueOrdinaryFinish(unsigned run);
+void flushOrdinaryFinish();
 bool completion(unsigned run,Completion &);
 unsigned completedRunFlags(unsigned run);
 bool discarded(unsigned run);
@@ -57,6 +58,7 @@ inline bool armAutomaticStage(unsigned,unsigned){return false;}
 inline bool automaticStartPending(){return false;}
 inline bool finishOrdinary(unsigned){return false;}
 inline bool queueOrdinaryFinish(unsigned){return false;}
+inline void flushOrdinaryFinish(){}
 inline bool completion(unsigned,Completion&){return false;}
 inline unsigned completedRunFlags(unsigned){return 0;}
 inline bool discarded(unsigned){return false;}

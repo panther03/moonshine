@@ -62,19 +62,14 @@ def verified_artifact(info, base_dir, label):
 
 def build_mod_bin(manifest, *, format_version=3, base_dir=None):
     if format_version == 4:
-        from mod_transport import ARENA, BASES, GAMES, build_mod_v4, encode_quick
+        from mod_transport import ARENA, BASES, GAMES, StagedFileTooLarge, build_mod_v4, encode_quick
         game = manifest["game_id"]
         if BASES.get(game) != manifest["base_addr"] or manifest.get("region_reserve") != ARENA:
             raise ValueError("manifest revision or arena reservation mismatch")
         segments = []
         for item in manifest["segments"]:
             raw = bytes.fromhex(item["code"])
-            segment = dict(offset=item["offset"], memory_size=item["memory_size"], raw=raw)
-            if raw:
-                packed = encode_quick(raw)
-                if len(packed) < len(raw):
-                    segment["quick"] = packed
-            segments.append(segment)
+            segments.append(dict(offset=item["offset"], memory_size=item["memory_size"], raw=raw))
         cold = cold_vma = None
         flags = 0
         if "cold_image" in manifest or "pinned_link_receipt" in manifest:
@@ -97,15 +92,43 @@ def build_mod_bin(manifest, *, format_version=3, base_dir=None):
                     any(proof.get("cold_image", {}).get(key) != info[key]
                         for key in ("vma", "size", "sha256"))):
                 raise ValueError("pinned link receipt does not bind this cold image")
-        menu_code = menu_vma = None
-        if "menu_code" in manifest:
-            info = manifest["menu_code"]
-            menu_code = verified_artifact(info, base_dir, "menu code")
-            menu_vma = info.get("vma")
-            if not cold or proof.get("menu_code") != info:
-                raise ValueError("Pinned receipt does not bind this menu code")
-        return build_mod_v4(game, segments, manifest["writes"], flags=flags,
-                            cold=cold, cold_vma=cold_vma, menu_code=menu_code, menu_vma=menu_vma)
+        menu_spans = {}
+        for key, suffix in (("menu_code", ""), ("menu_code_low", "_low")):
+            if key not in manifest:
+                continue
+            info = manifest[key]
+            image = verified_artifact(info, base_dir, key)
+            if not cold or proof.get(key) != info or info.get("size") != len(image):
+                raise ValueError("Pinned receipt does not bind " + key)
+            menu_spans["menu_code" + suffix] = image
+            menu_spans["menu_vma" + suffix] = info.get("vma")
+        def pack(exhaustive, dictionary_search=False, optimize_matches=False):
+            packed_segments = []
+            for segment in segments:
+                raw = segment["raw"]
+                if raw:
+                    packed = encode_quick(raw, exhaustive=exhaustive)
+                    if len(packed) < len(raw):
+                        segment = dict(segment, quick=packed)
+                packed_segments.append(segment)
+            return build_mod_v4(game, packed_segments, manifest["writes"], flags=flags,
+                                cold=cold, cold_vma=cold_vma, exhaustive=exhaustive,
+                                compact_shadow=manifest.get("compact_shadow", False),
+                                dictionary_search=dictionary_search, optimize_matches=optimize_matches, **menu_spans)
+
+        try:
+            return pack(exhaustive=False)
+        except StagedFileTooLarge:
+            pass
+        try:
+            return pack(exhaustive=True)
+        except StagedFileTooLarge:
+            if "menu_code_low" not in menu_spans:
+                raise
+        try:
+            return pack(exhaustive=True, dictionary_search=True)
+        except StagedFileTooLarge:
+            return pack(exhaustive=True, dictionary_search=True, optimize_matches=True)
     if format_version != 3:
         raise ValueError("unsupported mod format")
     if "cold_image" in manifest or "pinned_link_receipt" in manifest:

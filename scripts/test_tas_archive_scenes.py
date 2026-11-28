@@ -13,11 +13,14 @@ FIXTURE = r'''
 #include "susamune/state_storage.h"
 static bool archiveBuildCompatible(unsigned int build){return build==123;}
 typedef unsigned int u32;
-enum {SUSAMUNE_GAME_VERSION=1,kSnapshotVersion=17,kSnapshotMagic=0x53555341};
+enum {SUSAMUNE_GAME_VERSION=1,kSnapshotVersion=19,kSnapshotMagic=0x53555341};
 struct Region {u32 buf_offset;};
 struct SavestateHeader {u32 magic,version,game_version,area_id,episode_id,heap_addr,heap_size,region_count;Region regions[2];};
 struct Profile {u32 game,build,config,valid;};
-struct StoredState {SavestateHeader header;u32 packedSize,rawSize,metadataTag,generation,parentEpisode;Profile archiveProfile;u32 ghost,practice;};
+struct StoredState {SavestateHeader header;u32 packedSize,rawSize,metadataTag,generation,parentEpisode;Profile archiveProfile;u32 ghost,practice;struct {u32 magic,game;struct {u32 sequence;}fence;} trace;};
+namespace GhostTrace {
+static bool checkpointValid(decltype(StoredState::trace) const& trace){return !trace.magic;}
+}
 static StoredState sCandidate;static u32 sProjectScene;static bool regionsValid;
 static SusamuneStateArchiveHeader file;
 static u32 archiveBuildId(){return 123;}static u32 archiveGameId(){return 0x474D534A;}
@@ -39,7 +42,7 @@ __declspec(dllexport) void reset(){
  sCandidate.parentEpisode=7;sCandidate.rawSize=h.heap_size+1000+12+256;sCandidate.packedSize=20000;
  sCandidate.ghost=12;sCandidate.practice=256;sCandidate.generation=1;sCandidate.metadataTag=678;
  sCandidate.archiveProfile={1,123,456,1};sProjectScene=0x34030007;regionsValid=true;
- file={};file.metadataSize=sizeof(sCandidate);file.buildCrc=123;file.gameId=archiveGameId();file.snapshotVersion=17;
+ file={};file.metadataSize=sizeof(sCandidate);file.buildCrc=123;file.gameId=archiveGameId();file.snapshotVersion=kSnapshotVersion;
  file.sceneKey=sProjectScene;file.packedSize=sCandidate.packedSize;file.rawSize=sCandidate.rawSize;file.configId=456;
 }
 __declspec(dllexport) u32 validate(u32 fault){switch(fault){
@@ -53,6 +56,7 @@ __declspec(dllexport) u32 validate(u32 fault){switch(fault){
  case 17:sCandidate.ghost=513;break;case 18:++sCandidate.rawSize;++file.rawSize;break;
  case 19:++sCandidate.metadataTag;break;case 20:sCandidate.generation=0;break;
  case 21:sCandidate.header.region_count=0;break;case 22:--file.metadataSize;break;
+ case 23:file.reserved[0]=MS_STATE_TRACE_REFERENCE_MAGIC;break;case 24:sCandidate.trace.magic=1;break;
  }
  return archiveProjectCandidateMatches(file);
 }
@@ -66,7 +70,8 @@ class TasArchiveSceneTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='moonshine-tas-scene-')
         cls.addClassCleanup(cls.temp.cleanup)
         path = Path(cls.temp.name)
-        (path/'test.cpp').write_text(FIXTURE + function_source(SOURCE, 'bool archiveProjectCandidateMatches(') + EXPORTS)
+        (path/'test.cpp').write_text(FIXTURE + function_source(SOURCE, 'bool archiveTraceMatches(') +
+                                     function_source(SOURCE, 'bool archiveProjectCandidateMatches(') + EXPORTS)
         proc = subprocess.run([str(ROOT/'toolchain/clang++.exe'), '--target=x86_64-pc-windows-msvc',
             '-shared', '-O1', '-fno-builtin', '-nostdlib', '-fuse-ld=lld', '-Xlinker', '/noentry',
             '-I', str(ROOT/'include'), str(path/'test.cpp'), '-o', str(path/'test.dll')], capture_output=True, text=True)
@@ -79,19 +84,22 @@ class TasArchiveSceneTests(unittest.TestCase):
         self.assertEqual(self.lib.validate(0), 1)
 
     def test_manifest_metadata_spans_and_owner_identity_are_required(self):
-        for fault in range(1,23):
+        for fault in range(1,25):
             with self.subTest(fault=fault):
                 self.lib.reset()
                 self.assertEqual(self.lib.validate(fault), 0)
 
     def test_actual_restore_still_requires_live_scene_heap_and_owner_match(self):
         body = function_source(SOURCE, 'bool SavestateManager::loadSlot(')
-        for guard in ('heapStart != h->heap_addr', 'heapSize != h->heap_size',
+        self.assertIn('checkLoadSlot(slot, expectedGeneration, fromSD)', body)
+        context = function_source(SOURCE, 'bool SavestateManager::checkLoadSlot(')
+        for guard in ('h->heap_addr != reinterpret_cast<u32>(gpApplication.mCurrentHeap)',
                       'h->area_id    != gpApplication.mCurrentScene.mAreaID',
                       'h->episode_id != gpApplication.mCurrentScene.mEpisodeID',
-                      'saved.parentEpisode != parentEpisode()',
-                      'StateArchiveProfile::matches(saved.archiveProfile, sLiveArchiveProfile)'):
-            self.assertIn(guard, body)
+                      'saved.parentEpisode != parentEpisode()'):
+            self.assertIn(guard, context)
+        self.assertIn('heapSize != h->heap_size', body)
+        self.assertIn('StateArchiveProfile::matches(saved.archiveProfile, sLiveArchiveProfile)', body)
 
 
 if __name__ == '__main__':

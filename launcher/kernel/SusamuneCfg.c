@@ -60,7 +60,9 @@ still dropped, since those sections are regenerated wholesale.
 #include "ff_utf8.h"
 
 #include "susamune/susamune_cfg.h"
+#include "susamune/stage_playlist_extra.h"
 #include "susamune/menu_palette.h"
+#include "susamune/extra_hud_styles.h"
 const unsigned char MoonshineMenuDefaults[MENU_COLOUR_COUNT][3] = MOONSHINE_MENU_DEFAULT_VALUES;
 #include "susamune/data_paths.h"
 #include "susamune/layout_profile.h"
@@ -172,8 +174,7 @@ static u32 StagePlaylistAckSeq = 0;
 static u32 StagePlaylistGeneration = 0;
 static s32 StagePlaylistActiveFile = -1;
 static bool StagePlaylistReady = false;
-static char StagePlaylistPaths[SUSAMUNE_PB_FILE_COUNT][SUSAMUNE_PB_PATH_SIZE];
-static char StagePlaylistV1Paths[SUSAMUNE_PB_FILE_COUNT][SUSAMUNE_PB_PATH_SIZE];
+static bool StagePlaylistActiveV3;
 static u32 StagePlaylistCommittedRevisions[SUSAMUNE_STAGE_PLAYLIST_COUNT];
 static u32 StagePlaylistCommittedHashes[SUSAMUNE_STAGE_PLAYLIST_TOTAL_COUNT];
 static u16 StagePlaylistCommittedBestMask = 0;
@@ -1286,44 +1287,56 @@ static u32 StagePlaylistChecksum(const struct SusamuneStagePlaylistsFile *file)
 	return hash;
 }
 
-static enum PbReadResult ReadStagePlaylistV1File(
-	const char *path, struct SusamuneStagePlaylistsFileV1 *file)
+static int OpenStagePlaylistFile(FIL *file, u32 version, u32 bank, int flags)
+{
+	char path[SUSAMUNE_PB_PATH_SIZE];
+	_sprintf(path, "%s/moonshine_stage_playlists_v%u_%c.bin", SusamuneCfgStoragePrefix(), version, 'a' + bank);
+	return f_open_char(file, path, flags);
+}
+
+// Read only a recognized prefix when a generation is incomplete. Unknown
+// versions stay protected even when their size differs from this build.
+static __attribute__((noinline)) enum PbReadResult ReadStagePlaylistBytes(
+	u32 generation, u32 bank, void *data, u32 size, struct SusamunePlaylistLabels *labels)
 {
 	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = sizeof(file->magic) + sizeof(file->version);
-	int ret;
+	UINT moved = 0;
+	u32 fileSize, bytes, magic;
+	u16 version;
+	const u32 prefix = sizeof(magic) + sizeof(version);
+	int ret = OpenStagePlaylistFile(&f, generation, bank, FA_READ | FA_OPEN_EXISTING);
+	bool complete;
 	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
-	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
-		    file->magic == SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC &&
-		    file->version != SUSAMUNE_STAGE_PLAYLIST_VERSION_V1)
-			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+	if (ret == FR_NO_FILE || ret == FR_NO_PATH) return PB_READ_INVALID;
+	if (ret != FR_OK) return PB_READ_UNSAFE;
+	fileSize = (u32)f_size(&f);
+	complete = fileSize == (labels ? SUSAMUNE_PLAYLIST_V3_FILE_SIZE : size);
+	bytes = complete ? size : fileSize >= prefix ? prefix : 0;
+	if (bytes) {
+		ret = f_read(&f, data, bytes, &moved);
+		if (ret == FR_OK && moved != bytes) ret = FR_DISK_ERR;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
+	if (ret == FR_OK && complete && labels) {
+		ret = f_read(&f, labels, sizeof(*labels), &moved);
+		if (ret == FR_OK && moved != sizeof(*labels)) ret = FR_DISK_ERR;
+	}
 	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
-	if (file->magic == SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC &&
-	    file->version != SUSAMUNE_STAGE_PLAYLIST_VERSION_V1)
-		return PB_READ_UNSAFE;
+	if (ret != FR_OK || closeRet != FR_OK) return PB_READ_UNSAFE;
+	if (bytes) {
+		memcpy(&magic, data, sizeof(magic));
+		memcpy(&version, (const u8 *)data + sizeof(magic), sizeof(version));
+		if (magic == SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC &&
+		    version != (generation == 1 ? SUSAMUNE_STAGE_PLAYLIST_VERSION_V1 : SUSAMUNE_STAGE_PLAYLIST_VERSION))
+			return PB_READ_UNSAFE;
+	}
+	return complete ? PB_READ_VALID : PB_READ_INVALID;
+}
+
+static enum PbReadResult ReadStagePlaylistV1File(
+	u32 bank, struct SusamuneStagePlaylistsFileV1 *file)
+{
+	const enum PbReadResult result = ReadStagePlaylistBytes(1, bank, file, sizeof(*file), NULL);
+	if (result != PB_READ_VALID) return result;
 	if (file->magic != SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC ||
 	    file->slotCount != SUSAMUNE_STAGE_PLAYLIST_COUNT ||
 	    file->capacity != SUSAMUNE_STAGE_PLAYLIST_CAPACITY ||
@@ -1337,44 +1350,33 @@ static enum PbReadResult ReadStagePlaylistV1File(
 	return PB_READ_VALID;
 }
 
-static enum PbReadResult ReadStagePlaylistFile(
-	const char *path, struct SusamuneStagePlaylistsFile *file)
+static u32 StagePlaylistLabelChecksum(const struct SusamunePlaylistLabels *labels)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = sizeof(file->magic) + sizeof(file->version);
-	int ret;
-	int closeRet;
+	const u8 *p = (const u8 *)labels->names;
+	u32 i, hash = 2166136261u;
+	for (i = 0; i < sizeof(labels->names); ++i)
+		hash = (hash ^ p[i]) * 16777619u;
+	return hash;
+}
 
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
-	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
-		    file->magic == SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC &&
-		    file->version != SUSAMUNE_STAGE_PLAYLIST_VERSION)
-			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
-	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
-	if (file->magic == SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC &&
-	    file->version != SUSAMUNE_STAGE_PLAYLIST_VERSION)
-		return PB_READ_UNSAFE;
+static bool StagePlaylistLabelsValid(const struct SusamunePlaylistLabels *labels)
+{
+	u32 slot;
+	if (labels->magic != SUSAMUNE_PLAYLIST_EXTRA_MAGIC ||
+	    labels->checksum != StagePlaylistLabelChecksum(labels))
+		return false;
+	for (slot = 0; slot < SUSAMUNE_STAGE_PLAYLIST_COUNT; ++slot)
+		if (labels->names[slot][SUSAMUNE_PLAYLIST_NAME_BYTES - 1]) return false;
+	return true;
+}
+
+static enum PbReadResult ReadStagePlaylistFile(
+	u32 generation, u32 bank, struct SusamuneStagePlaylistsFile *file,
+	struct SusamunePlaylistLabels *labels)
+{
+	const enum PbReadResult result = ReadStagePlaylistBytes(generation, bank, file, sizeof(*file), labels);
+	if (result != PB_READ_VALID) return result;
+	if (labels && !StagePlaylistLabelsValid(labels)) return PB_READ_INVALID;
 	if (file->magic != SUSAMUNE_STAGE_PLAYLIST_FILE_MAGIC ||
 	    file->slotCount != SUSAMUNE_STAGE_PLAYLIST_COUNT ||
 	    file->capacity != SUSAMUNE_STAGE_PLAYLIST_CAPACITY ||
@@ -1426,51 +1428,44 @@ static bool InitStagePlaylistFiles(
 {
 	struct SusamuneStagePlaylistsFile file;
 	struct SusamuneStagePlaylistsFileV1 v1File;
-	u32 fileIndex;
+	struct SusamunePlaylistExtra *extra = SUSAMUNE_PLAYLIST_EXTRA_PHYS_PTR;
+	struct SusamunePlaylistLabels labels;
+	u32 fileIndex, generation;
 	u32 v1Generation = 0;
 	s32 v1ActiveFile = -1;
 	u32 slot;
 	bool safe = true;
 
 	InitStagePlaylistDefaults(playlists);
-	_sprintf(StagePlaylistPaths[0], "%s/moonshine_stage_playlists_v2_a.bin",
-	         SusamuneCfgStoragePrefix());
-	_sprintf(StagePlaylistPaths[1], "%s/moonshine_stage_playlists_v2_b.bin",
-	         SusamuneCfgStoragePrefix());
-	_sprintf(StagePlaylistV1Paths[0], "%s/moonshine_stage_playlists_v1_a.bin",
-	         SusamuneCfgStoragePrefix());
-	_sprintf(StagePlaylistV1Paths[1], "%s/moonshine_stage_playlists_v1_b.bin",
-	         SusamuneCfgStoragePrefix());
+	memset(extra, 0, sizeof(*extra));
+	extra->labels.magic = SUSAMUNE_PLAYLIST_EXTRA_MAGIC;
 	StagePlaylistGeneration = 0;
 	StagePlaylistActiveFile = -1;
-	for (fileIndex = 0; fileIndex < SUSAMUNE_PB_FILE_COUNT; fileIndex++)
-	{
-		enum PbReadResult readResult =
-			ReadStagePlaylistFile(StagePlaylistPaths[fileIndex], &file);
-		if (readResult == PB_READ_UNSAFE)
-		{
-			safe = false;
-			continue;
+	StagePlaylistActiveV3 = false;
+	for (generation = 3; generation >= 2 && StagePlaylistActiveFile < 0 && safe; --generation) {
+		for (fileIndex = 0; fileIndex < SUSAMUNE_PB_FILE_COUNT; ++fileIndex) {
+			enum PbReadResult readResult = ReadStagePlaylistFile(
+				generation, fileIndex,
+				&file, generation == 3 ? &labels : NULL);
+			if (readResult == PB_READ_UNSAFE) { safe = false; continue; }
+			if (readResult != PB_READ_VALID ||
+			    (StagePlaylistActiveFile >= 0 &&
+			     !PbGenerationIsNewer(file.generation, StagePlaylistGeneration)))
+				continue;
+			memcpy(playlists->counts, file.counts,
+			       sizeof(file) - __builtin_offsetof(struct SusamuneStagePlaylistsFile, counts));
+			if (generation == 3) extra->labels = labels;
+			StagePlaylistGeneration = file.generation;
+			StagePlaylistActiveFile = (s32)fileIndex;
+			StagePlaylistActiveV3 = generation == 3;
 		}
-		if (readResult != PB_READ_VALID)
-			continue;
-		if (StagePlaylistActiveFile >= 0 &&
-		    !PbGenerationIsNewer(file.generation,
-		                         StagePlaylistGeneration))
-			continue;
-
-		memcpy(playlists->counts, file.counts,
-		       sizeof(file) - __builtin_offsetof(
-		           struct SusamuneStagePlaylistsFile, counts));
-		StagePlaylistGeneration = file.generation;
-		StagePlaylistActiveFile = (s32)fileIndex;
 	}
 	if (StagePlaylistActiveFile < 0 && safe)
 	{
 		for (fileIndex = 0; fileIndex < SUSAMUNE_PB_FILE_COUNT; fileIndex++)
 		{
 			enum PbReadResult readResult =
-				ReadStagePlaylistV1File(StagePlaylistV1Paths[fileIndex],
+				ReadStagePlaylistV1File(fileIndex,
 				                            &v1File);
 			if (readResult == PB_READ_UNSAFE)
 			{
@@ -1500,7 +1495,7 @@ static bool InitStagePlaylistFiles(
 						0, playlists->counts[slot],
 						playlists->entries[slot],
 						playlists->actions[slot]);
-			// Ring the V2 doorbell once. The V1 generations remain untouched.
+			// Publish the migrated playlist without replacing the V1 files.
 			playlists->saveSeq = 1;
 		}
 	}
@@ -1508,22 +1503,77 @@ static bool InitStagePlaylistFiles(
 	StagePlaylistAckSeq = 0;
 	StagePlaylistReady = safe;
 	if (safe)
-		playlists->flags |= SUSAMUNE_STAGE_PLAYLIST_FLAG_WRITABLE;
+		playlists->flags |= SUSAMUNE_STAGE_PLAYLIST_FLAG_WRITABLE | SUSAMUNE_PLAYLIST_EXTRA_FLAG;
 	else
 		dbgprintf("Susamune: playlist persistence disabled to preserve unreadable files\r\n");
+	sync_after_write(extra, sizeof(*extra));
 	StagePlaylistRememberIdentities(playlists->revisions,
 	                                playlists->contentHashes,
 	                                playlists->bestQf);
 	return safe;
 }
 
+static int ReadStagePlaylistSplits(struct SusamunePlaylistExtra *extra)
+{
+	FIL f;
+	UINT got = 0;
+	int closeRet, ret;
+	memset(&extra->splits, 0, sizeof(extra->splits));
+	if (extra->index >= SUSAMUNE_PLAYLIST_SPLIT_RECORDS) return FR_INVALID_PARAMETER;
+	if (!StagePlaylistActiveV3) return FR_OK;
+	ret = OpenStagePlaylistFile(&f, 3, StagePlaylistActiveFile, FA_READ | FA_OPEN_EXISTING);
+	if (ret != FR_OK) return ret;
+	ret = f_lseek(&f, SUSAMUNE_PLAYLIST_SPLIT_FILE_OFFSET + extra->index * sizeof(extra->splits));
+	if (ret == FR_OK) ret = f_read(&f, &extra->splits, sizeof(extra->splits), &got);
+	closeRet = f_close(&f);
+	if (ret != FR_OK || closeRet != FR_OK || got != sizeof(extra->splits)) return FR_DISK_ERR;
+	if (!SusamunePlaylistSplitsValid(&extra->splits, extra->key, extra->count))
+		memset(&extra->splits, 0, sizeof(extra->splits));
+	return FR_OK;
+}
+
+static int WriteStagePlaylistTail(FIL *out, const struct SusamunePlaylistExtra *extra)
+{
+	struct SusamunePlaylistSplits split;
+	FIL previous;
+	UINT moved;
+	u32 index;
+	int ret, closeRet;
+	ret = f_write(out, &extra->labels, sizeof(extra->labels), &moved);
+	if (ret != FR_OK || moved != sizeof(extra->labels)) return FR_DISK_ERR;
+	if (StagePlaylistActiveV3) {
+		ret = OpenStagePlaylistFile(&previous, 3, StagePlaylistActiveFile, FA_READ | FA_OPEN_EXISTING);
+		if (ret != FR_OK) return ret;
+		ret = f_lseek(&previous, SUSAMUNE_PLAYLIST_SPLIT_FILE_OFFSET);
+	} else {
+		memset(&split, 0, sizeof(split));
+	}
+	for (index = 0; ret == FR_OK && index < SUSAMUNE_PLAYLIST_SPLIT_RECORDS; ++index) {
+		const struct SusamunePlaylistSplits *value = &split;
+		if (StagePlaylistActiveV3) {
+			ret = f_read(&previous, &split, sizeof(split), &moved);
+			if (ret != FR_OK || moved != sizeof(split)) { ret = FR_DISK_ERR; break; }
+		}
+		if (extra->operation == SUSAMUNE_PLAYLIST_EXTRA_BEST && extra->index == index)
+			value = &extra->splits;
+		ret = f_write(out, value, sizeof(split), &moved);
+		if (ret == FR_OK && moved != sizeof(split)) ret = FR_DISK_ERR;
+	}
+	if (StagePlaylistActiveV3) {
+		closeRet = f_close(&previous);
+		if (ret == FR_OK) ret = closeRet;
+	}
+	return ret;
+}
+
 static int WriteStagePlaylistFile(
 	const struct SusamuneStagePlaylistsCfg *playlists)
 {
 	struct SusamuneStagePlaylistsFile file;
+	struct SusamunePlaylistExtra *extra = SUSAMUNE_PLAYLIST_EXTRA_PHYS_PTR;
 	FIL f;
 	UINT wrote = 0;
-	u32 target = StagePlaylistActiveFile == 0 ? 1u : 0u;
+	u32 target = StagePlaylistActiveV3 && StagePlaylistActiveFile == 0 ? 1u : 0u;
 	int ret;
 	int syncRet;
 	int closeRet;
@@ -1561,14 +1611,20 @@ static int WriteStagePlaylistFile(
 	       sizeof(file) - __builtin_offsetof(
 	           struct SusamuneStagePlaylistsFile, counts));
 	file.checksum = StagePlaylistChecksum(&file);
+	extra->labels.checksum = StagePlaylistLabelChecksum(&extra->labels);
+	if (!StagePlaylistLabelsValid(&extra->labels) ||
+	    extra->operation > SUSAMUNE_PLAYLIST_EXTRA_BEST ||
+	    (extra->operation == SUSAMUNE_PLAYLIST_EXTRA_BEST &&
+	     (extra->index >= SUSAMUNE_PLAYLIST_SPLIT_RECORDS ||
+	      !SusamunePlaylistSplitsValid(&extra->splits, extra->key, extra->count))))
+		return FR_INVALID_PARAMETER;
 
-	ret = f_open_char(&f, StagePlaylistPaths[target],
+	ret = OpenStagePlaylistFile(&f, 3, target,
 	                  FA_WRITE | FA_CREATE_ALWAYS);
 	if (ret != FR_OK)
 		return ret;
 	ret = f_write(&f, &file, sizeof(file), &wrote);
-	if (ret == FR_OK && wrote != sizeof(file))
-		ret = FR_DISK_ERR;
+	if (ret == FR_OK) ret = wrote == sizeof(file) ? WriteStagePlaylistTail(&f, extra) : FR_DISK_ERR;
 	syncRet = f_sync(&f);
 	if (ret == FR_OK && syncRet != FR_OK)
 		ret = syncRet;
@@ -1578,6 +1634,7 @@ static int WriteStagePlaylistFile(
 
 	if (ret == FR_OK)
 	{
+		StagePlaylistActiveV3 = true;
 		StagePlaylistGeneration = file.generation;
 		StagePlaylistActiveFile = (s32)target;
 		StagePlaylistRememberIdentities(file.revisions,
@@ -2095,43 +2152,59 @@ static u32 SplitStatsV8Checksum(const struct SusamuneSplitStatsFileV8 *file)
 	return hash;
 }
 
-static enum PbReadResult ReadSplitStatsV8File(
-	const char *path, struct SusamuneSplitStatsFileV8 *file)
+/* Preserve future-format detection even when the legacy file length differs. */
+static __attribute__((noinline)) enum PbReadResult ReadLegacySplitStatsBytes(
+	const char *path, void *file, u32 fileBytes, u32 prefixBytes, bool *hasPrefix)
 {
 	FIL f;
 	UINT read = 0;
 	u32 size;
-	u32 prefixSize = __builtin_offsetof(
-		struct SusamuneSplitStatsFileV8, generation);
 	int ret;
 	int closeRet;
 
+	*hasPrefix = false;
 	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
 	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
 		return PB_READ_INVALID;
 	if (ret != FR_OK)
 		return PB_READ_UNSAFE;
 	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	if (size != fileBytes)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
+		memset(file, 0, fileBytes);
+		if (size >= prefixBytes)
+			ret = f_read(&f, file, prefixBytes, &read);
 		closeRet = f_close(&f);
 		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
+		    (size >= prefixBytes && read != prefixBytes))
 			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		*hasPrefix = size >= prefixBytes;
+		return PB_READ_INVALID;
+	}
+	ret = f_read(&f, file, fileBytes, &read);
+	closeRet = f_close(&f);
+	if (ret != FR_OK || read != fileBytes || closeRet != FR_OK)
+		return PB_READ_UNSAFE;
+	return PB_READ_VALID;
+}
+
+static enum PbReadResult ReadSplitStatsV8File(
+	const char *path, struct SusamuneSplitStatsFileV8 *file)
+{
+	const u32 prefixSize = __builtin_offsetof(
+		struct SusamuneSplitStatsFileV8, generation);
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
+	{
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V8 ||
 		     !SplitStatsV8SchemaSupported(file->schemaHash)))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V8)
 		return PB_READ_UNSAFE;
@@ -2246,40 +2319,20 @@ static u32 SplitStatsV7Checksum(
 static enum PbReadResult ReadSplitStatsV7File(
 	const char *path, struct SusamuneSplitStatsFileV7 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV7, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V7 ||
 		     !SplitStatsV7SchemaSupported(file->schemaHash)))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V7)
 		return PB_READ_UNSAFE;
@@ -2429,40 +2482,20 @@ static u32 SplitStatsV6Checksum(
 static enum PbReadResult ReadSplitStatsV6File(
 	const char *path, struct SusamuneSplitStatsFileV6 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV6, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V6 ||
 		     file->schemaHash != SUSAMUNE_SPLIT_STATS_V6_SCHEMA_HASH))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V6)
 		return PB_READ_UNSAFE;
@@ -2630,40 +2663,20 @@ static u32 SplitStatsV5Checksum(
 static enum PbReadResult ReadSplitStatsV5File(
 	const char *path, struct SusamuneSplitStatsFileV5 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV5, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V5 ||
 		     file->schemaHash != SUSAMUNE_SPLIT_STATS_V5_SCHEMA_HASH))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V5)
 		return PB_READ_UNSAFE;
@@ -2850,40 +2863,20 @@ static u32 SplitStatsV4Checksum(
 static enum PbReadResult ReadSplitStatsV4File(
 	const char *path, struct SusamuneSplitStatsFileV4 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV4, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V4 ||
 		     file->schemaHash != SUSAMUNE_SPLIT_STATS_V4_SCHEMA_HASH))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V4)
 		return PB_READ_UNSAFE;
@@ -3108,40 +3101,20 @@ static u32 SplitStatsV3Checksum(
 static enum PbReadResult ReadSplitStatsV3File(
 	const char *path, struct SusamuneSplitStatsFileV3 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV3, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V3 ||
 		     file->schemaHash != SUSAMUNE_SPLIT_STATS_V3_SCHEMA_HASH))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V3)
 		return PB_READ_UNSAFE;
@@ -3307,41 +3280,21 @@ static u32 SplitStatsV2Checksum(const struct SusamuneSplitStatsFileV2 *file)
 static enum PbReadResult ReadSplitStatsV2File(
 	const char *path, struct SusamuneSplitStatsFileV2 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = __builtin_offsetof(
+	const u32 prefixSize = __builtin_offsetof(
 		struct SusamuneSplitStatsFileV2, generation);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    (file->version != SUSAMUNE_SPLIT_STATS_VERSION_V2 ||
 		     (file->schemaHash != SUSAMUNE_SPLIT_STATS_V2_SCHEMA_HASH &&
 		      file->schemaHash != SUSAMUNE_SPLIT_STATS_PR7_SCHEMA_HASH)))
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V2)
 		return PB_READ_UNSAFE;
@@ -3548,38 +3501,18 @@ static u32 SplitStatsV1Checksum(const struct SusamuneSplitStatsFileV1 *file)
 static enum PbReadResult ReadSplitStatsV1File(
 	const char *path, struct SusamuneSplitStatsFileV1 *file)
 {
-	FIL f;
-	UINT read = 0;
-	u32 size;
-	u32 prefixSize = sizeof(file->magic) + sizeof(file->version);
-	int ret;
-	int closeRet;
-
-	ret = f_open_char(&f, path, FA_READ | FA_OPEN_EXISTING);
-	if (ret == FR_NO_FILE || ret == FR_NO_PATH)
-		return PB_READ_INVALID;
-	if (ret != FR_OK)
-		return PB_READ_UNSAFE;
-	size = (u32)f_size(&f);
-	if (size != sizeof(*file))
+	const u32 prefixSize = sizeof(file->magic) + sizeof(file->version);
+	bool hasPrefix;
+	const enum PbReadResult readResult =
+		ReadLegacySplitStatsBytes(path, file, sizeof(*file), prefixSize, &hasPrefix);
+	if (readResult != PB_READ_VALID)
 	{
-		memset(file, 0, sizeof(*file));
-		if (size >= prefixSize)
-			ret = f_read(&f, file, prefixSize, &read);
-		closeRet = f_close(&f);
-		if (ret != FR_OK || closeRet != FR_OK ||
-		    (size >= prefixSize && read != prefixSize))
-			return PB_READ_UNSAFE;
-		if (size >= prefixSize &&
+		if (hasPrefix &&
 		    file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 		    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V1)
 			return PB_READ_UNSAFE;
-		return PB_READ_INVALID;
+		return readResult;
 	}
-	ret = f_read(&f, file, sizeof(*file), &read);
-	closeRet = f_close(&f);
-	if (ret != FR_OK || read != sizeof(*file) || closeRet != FR_OK)
-		return PB_READ_UNSAFE;
 	if (file->magic == SUSAMUNE_SPLIT_STATS_FILE_MAGIC &&
 	    file->version != SUSAMUNE_SPLIT_STATS_VERSION_V1)
 		return PB_READ_UNSAFE;
@@ -4650,21 +4583,24 @@ static bool IsSpace(char c)
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-// Trim in place; returns the first non-space character and terminates the
-// string after the last one.
-static char *Trim(char *s)
+static char *SkipIniPrefix(char *s)
 {
-	char *end;
-
 	while (*s && IsSpace(*s))
 		s++;
-	/* A UTF-8 byte order mark (some editors add one) can only open the first line. */
 	if ((u8)s[0] == 0xEF && (u8)s[1] == 0xBB && (u8)s[2] == 0xBF)
 	{
 		s += 3;
 		while (*s && IsSpace(*s))
 			s++;
 	}
+	return s;
+}
+
+// Trim in place for parsing. Copy-through uses the unmodified source bytes.
+static char *Trim(char *s)
+{
+	char *end;
+	s = SkipIniPrefix(s);
 
 	end = s + strlen(s);
 	while (end > s && IsSpace(end[-1]))
@@ -5135,6 +5071,26 @@ static void ApplyMetadataStyleKey(struct SusamuneMetadataStyleCfg *cfg,
 	u8 v8;
 	u32 slot;
 
+	if (strcmp(key, "field_order") == 0)
+	{
+		u8 bytes[8];
+		u32 i;
+		if (strlen(text) != sizeof(bytes) * 2u)
+			return;
+		for (i = 0; i < sizeof(bytes) * 2u; ++i)
+		{
+			const char c = text[i];
+			u8 nibble;
+			if (c >= '0' && c <= '9') nibble = c - '0';
+			else if (c >= 'a' && c <= 'f') nibble = c - 'a' + 10;
+			else if (c >= 'A' && c <= 'F') nibble = c - 'A' + 10;
+			else return;
+			if (i & 1u) bytes[i / 2] |= nibble;
+			else bytes[i / 2] = nibble << 4;
+		}
+		memcpy(&cfg->reserved0[6], bytes, sizeof(bytes));
+		return;
+	}
 	if (ParseMetadataRgbKey(key, &slot) && ParseQftRgb(text, rgb))
 	{
 		cfg->textRgb[slot][0] = rgb[0];
@@ -5740,22 +5696,37 @@ static void ApplyFailureBannerStyleKey(struct SusamuneWallkickStyleCfg *wallkick
 		SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR);
 }
 
-static const char *const PracticeDisplayKeys[SUSAMUNE_PRACTICE_DISPLAY_COUNT] = {
-	"gb_timing", "jump_timing", "buttslide"
+static const char *const PracticeDisplayKeys[] = {
+	"gb_timing", "jump_timing", "buttslide", "swim_jump", "stage_delta"
 };
+#define PRACTICE_STYLE_COUNT (sizeof(PracticeDisplayKeys) / sizeof(PracticeDisplayKeys[0]))
+
+static struct SusamunePracticeDisplayStyle *PracticeDisplayStyle(u32 index)
+{
+	return index < SUSAMUNE_PRACTICE_DISPLAY_COUNT
+	    ? &SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR->entries[index]
+	    : &MOONSHINE_HUD_STYLES_PHYS->entries[index - SUSAMUNE_PRACTICE_DISPLAY_COUNT];
+}
 
 static u8 ApplyPracticeDisplayStyleKey(const char *key, const char *text)
 {
 	u32 i;
-	for (i = 0; i < SUSAMUNE_PRACTICE_DISPLAY_COUNT; ++i) {
+	if (strcmp(key, "stage_delta_enabled") == 0) {
+		u8 value;
+		if (ParseQftU8(text, &value) && value <= 1) MOONSHINE_HUD_STYLES_PHYS->showStageDelta = value;
+		return 0;
+	}
+	for (i = 0; i < PRACTICE_STYLE_COUNT; ++i) {
 		const char *prefix = PracticeDisplayKeys[i];
 		const u32 length = strlen(prefix);
 		struct SusamuneMovementOverlayStyleCfg style;
-		struct SusamunePracticeDisplayStyle *target = &SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR->entries[i];
+		struct SusamunePracticeDisplayStyle *target;
 		if (strncmp(key, prefix, length) || key[length] != '_') continue;
-		memset(&style, 0, sizeof(style));
+		target = PracticeDisplayStyle(i);
 		memcpy(&style, target, sizeof(*target));
-		ApplyMovementOverlayStyleKey(&style, prefix, key, text, SUSAMUNE_PRACTICE_DISPLAY_COLOR_COUNT);
+		if (!ApplyMovementOverlayStyleKey(&style, prefix, key, text,
+		        i == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA ? 4 : SUSAMUNE_PRACTICE_DISPLAY_COLOR_COUNT))
+			return 0;
 		memcpy(target, &style, sizeof(*target));
 		return 1u << i;
 	}
@@ -5890,9 +5861,17 @@ static const char *const ILEpisodeKeys[] = {
 static void ApplyILEpisodeKey(const char *key, const char *text)
 {
 	u32 i;
-	u8 value;
+	u8 entry, value;
+	if (!ParseU8(text, &value)) return;
+	if (strncmp(key, "il_start_", 9) == 0 && ParseU8(key + 9, &entry))
+	{
+		const int index = SusamuneILStartIndex(entry);
+		if (index >= 0 && value <= 10)
+			SusamuneSetILStartValue(SUSAMUNE_IL_EPISODES_PHYS_PTR->starts, index, value);
+		return;
+	}
 	for (i = 0; i < SUSAMUNE_IL_EPISODE_COUNT; ++i)
-		if (strcmp(key, ILEpisodeKeys[i]) == 0 && ParseU8(text, &value) && value <= 8)
+		if (strcmp(key, ILEpisodeKeys[i]) == 0 && value <= 8)
 		{
 			SUSAMUNE_IL_EPISODES_PHYS_PTR->episodes[i] = value;
 			return;
@@ -6276,6 +6255,21 @@ static void EmitMetadataDisplaySection(FIL *f, int *err, const struct SusamuneCf
 	EmitMetadataStyleU8(f, err, "value_gap", s->reserved0[4], s->present,
 	                    SUSAMUNE_METADATA_STYLE_VALUE_GAP);
 	EmitMetadataStyleU8(f,err,"extra_fields",s->reserved0[5],s->present,SUSAMUNE_METADATA_STYLE_EXTRA_FIELDS);
+	for (i = 6; i < 14; ++i)
+	{
+		if (!s->reserved0[i]) continue;
+		char *at = line + _sprintf(line, "field_order = ");
+		static const char hex[] = "0123456789abcdef";
+		for (i = 6; i < 14; ++i)
+		{
+			*at++ = hex[s->reserved0[i] >> 4];
+			*at++ = hex[s->reserved0[i] & 15];
+		}
+		*at++ = '\r';
+		*at++ = '\n';
+		Emit(f, err, line, at - line);
+		break;
+	}
 	for (i = 0; i < SUSAMUNE_METADATA_STYLE_TEXT_SLOTS; i++)
 	{
 		if (s->slotPresent[i >> 3] & (1u << (i & 7)))
@@ -6388,11 +6382,12 @@ static void EmitPracticeDisplayStyles(FIL *f, int *err)
 	if (cfg->magic != SUSAMUNE_PRACTICE_DISPLAY_STYLE_MAGIC ||
 	    cfg->version != SUSAMUNE_PRACTICE_DISPLAY_STYLE_VERSION ||
 	    cfg->count != SUSAMUNE_PRACTICE_DISPLAY_COUNT) return;
-	for (i = 0; i < SUSAMUNE_PRACTICE_DISPLAY_COUNT; ++i) {
+	EmitQftU8(f, err, "stage_delta_enabled", MOONSHINE_HUD_STYLES_PHYS->showStageDelta, 1, 1);
+	for (i = 0; i < PRACTICE_STYLE_COUNT; ++i) {
 		struct SusamuneMovementOverlayStyleCfg style;
-		memset(&style, 0, sizeof(style));
-		memcpy(&style, &cfg->entries[i], sizeof(cfg->entries[i]));
-		EmitMovementOverlayStyle(f, err, PracticeDisplayKeys[i], &style, SUSAMUNE_PRACTICE_DISPLAY_COLOR_COUNT);
+		memcpy(&style, PracticeDisplayStyle(i), sizeof(cfg->entries[0]));
+		EmitMovementOverlayStyle(f, err, PracticeDisplayKeys[i], &style,
+		    i == SUSAMUNE_PRACTICE_DISPLAY_COUNT + MOONSHINE_HUD_STAGE_DELTA ? 4 : SUSAMUNE_PRACTICE_DISPLAY_COLOR_COUNT);
 	}
 }
 
@@ -6480,6 +6475,13 @@ static void EmitILEpisodes(FIL *f, int *err)
 		if (choices->episodes[i] <= 8)
 			Emit(f, err, line, (u32)_sprintf(line, "%s = %u\r\n",
 				ILEpisodeKeys[i], choices->episodes[i]));
+	for (i = 0; i < SUSAMUNE_IL_START_COUNT; ++i)
+	{
+		const u32 start = SusamuneILStartValue(choices->starts, i);
+		if (start && start <= 10)
+			Emit(f, err, line, (u32)_sprintf(line, "il_start_%u = %u\r\n",
+				SusamuneILStartEntry(i), start));
+	}
 }
 
 static void EmitCreationSection(FIL *f, int *err,
@@ -6793,6 +6795,11 @@ static int WriteIniFile(const struct SusamuneCfg *cfg)
 				return ret;
 			return closeRet != FR_OK ? closeRet : FR_DISK_ERR;
 		}
+		if (memchr(buf, '\0', read))
+		{
+			free(buf);
+			return FR_INT_ERR;
+		}
 		buf[read] = '\0';
 	}
 	else if (ret != FR_NO_FILE && ret != FR_NO_PATH)
@@ -6821,20 +6828,15 @@ static int WriteIniFile(const struct SusamuneCfg *cfg)
 	line = buf;
 	while (*line)
 	{
-		char *next;
-		char *text;
-
-		next = strchr(line, '\n');
-		if (next)
-			*next++ = '\0';
-		else
-			next = line + strlen(line);
-
-		text = Trim(line);  // also drops the \r of a CRLF file
+		char *newline = strchr(line, '\n');
+		char *next = newline ? newline + 1 : line + strlen(line);
+		if (newline)
+			*newline = '\0';
+		const char *text = SkipIniPrefix(line);
 
 		if (text[0] == '[')
 		{
-			char *close = strchr(text, ']');
+			const char *close = strchr(text, ']');
 			if (close)
 			{
 				// Copy the name out rather than punching a NUL into the line:
@@ -6851,32 +6853,32 @@ static int WriteIniFile(const struct SusamuneCfg *cfg)
 				}
 
 				skipping = (kind != SECTION_OTHER);
-				if (kind == SECTION_SETTINGS)
+				if (kind == SECTION_SETTINGS && !wroteSettings)
 				{
 					EmitSettingsSection(&f, &err, cfg);
 					wroteSettings = true;
 				}
-				else if (kind == SECTION_BINDS)
+				else if (kind == SECTION_BINDS && !wroteBinds)
 				{
 					EmitBindsSection(&f, &err, cfg);
 					wroteBinds = true;
 				}
-				else if (kind == SECTION_INPUT_DISPLAY)
+				else if (kind == SECTION_INPUT_DISPLAY && !wroteInputDisplay)
 				{
 					EmitInputDisplaySection(&f, &err, cfg);
 					wroteInputDisplay = true;
 				}
-				else if (kind == SECTION_METADATA_DISPLAY)
+				else if (kind == SECTION_METADATA_DISPLAY && !wroteMetadataDisplay)
 				{
 					EmitMetadataDisplaySection(&f, &err, cfg);
 					wroteMetadataDisplay = true;
 				}
-				else if (kind == SECTION_QFT_DISPLAY)
+				else if (kind == SECTION_QFT_DISPLAY && !wroteQftDisplay)
 				{
 					EmitQftDisplaySection(&f, &err, cfg);
 					wroteQftDisplay = true;
 				}
-				else if (kind == SECTION_CREATION)
+				else if (kind == SECTION_CREATION && !wroteCreation)
 				{
 					EmitCreationSection(&f, &err, cfg);
 					wroteCreation = true;
@@ -6886,8 +6888,9 @@ static int WriteIniFile(const struct SusamuneCfg *cfg)
 
 		if (!skipping)
 		{
-			EmitStr(&f, &err, text);
-			EmitStr(&f, &err, "\r\n");
+			if (newline)
+				*newline = '\n';
+			Emit(&f, &err, line, (u32)(next - line));
 		}
 		line = next;
 	}
@@ -7116,6 +7119,7 @@ void SusamuneCfgInit(void)
 	memset(splitStats, 0, sizeof(struct SusamuneSplitStatsCfg));
 	CfgReady = false;
 	PbReady = false;
+	HoverlessReady = false;
 	ProgressReady = false;
 	StagePlaylistReady = false;
 	StageTargetReady = false;
@@ -7211,6 +7215,7 @@ void SusamuneCfgInit(void)
 	SusamunePracticeDisplayStyleInit(SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR);
 	SusamuneFinishBreakdownInit(SUSAMUNE_FINISH_BREAKDOWN_PHYS_PTR);
 	MoonshineMenuPaletteInit(MOONSHINE_MENU_PALETTE_PHYS_PTR);
+	MoonshineHudStylesInit(MOONSHINE_HUD_STYLES_PHYS);
 	memset(SUSAMUNE_ONLINE_NAME_PHYS_PTR, 0, sizeof(struct SusamuneOnlineNameCfg));
 	SUSAMUNE_ONLINE_NAME_PHYS_PTR->magic = SUSAMUNE_ONLINE_NAME_MAGIC;
 	SUSAMUNE_ONLINE_NAME_PHYS_PTR->contactsAbi = 1;
@@ -7234,7 +7239,7 @@ void SusamuneCfgInit(void)
 	                 SUSAMUNE_CFG_FLAG_FLUDD_COLORS |
 	                 SUSAMUNE_CFG_FLAG_IL_EPISODES |
 	                 SUSAMUNE_CFG_FLAG_PRACTICE_DISPLAY_STYLE | SUSAMUNE_CFG_FLAG_SETTINGS_TAIL |
-	                 SUSAMUNE_FINISH_BREAKDOWN_FLAG | SUSAMUNE_ONLINE_NAME_FLAG | MOONSHINE_MENU_PALETTE_FLAG |
+	                 SUSAMUNE_FINISH_BREAKDOWN_FLAG | SUSAMUNE_ONLINE_NAME_FLAG | MOONSHINE_MENU_PALETTE_FLAG | MOONSHINE_HUD_STYLES_FLAG |
 	                 SUSAMUNE_CFG_FLAG_STATE_POOL_EXPANSION |
 	                 SUSAMUNE_CFG_FLAG_STATE_CODEC_RELOCATED |
 	                 MOONSHINE_LAYOUT_CFG_FLAG;
@@ -7282,7 +7287,8 @@ void SusamuneCfgInit(void)
 				ret = f_read(&f, buf, (u32)fileSize,
 				             &read);
 				closeRet = f_close(&f);
-				if (ret == FR_OK && read == fileSize && closeRet == FR_OK)
+				if (ret == FR_OK && read == fileSize && closeRet == FR_OK &&
+				    !memchr(buf, '\0', read))
 				{
 					buf[read] = '\0';
 					ParseIni(buf, cfg);
@@ -7291,7 +7297,8 @@ void SusamuneCfgInit(void)
 				}
 				else if (ret == FR_OK)
 				{
-					ret = closeRet != FR_OK ? closeRet : FR_DISK_ERR;
+					ret = closeRet != FR_OK ? closeRet :
+					      read == fileSize ? FR_INT_ERR : FR_DISK_ERR;
 				}
 				free(buf);
 			}
@@ -7334,6 +7341,7 @@ void SusamuneCfgInit(void)
 	sync_after_write(SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR, sizeof(struct SusamunePracticeDisplayStyleCfg));
 	sync_after_write(SUSAMUNE_FINISH_BREAKDOWN_PHYS_PTR, sizeof(struct SusamuneFinishBreakdownCfg));
 	sync_after_write(MOONSHINE_MENU_PALETTE_PHYS_PTR, sizeof(struct MoonshineMenuPalette));
+	sync_after_write(MOONSHINE_HUD_STYLES_PHYS, sizeof(struct MoonshineHudStyles));
 	sync_after_write(SUSAMUNE_ONLINE_NAME_PHYS_PTR, sizeof(struct SusamuneOnlineNameCfg));
 	sync_after_write(SUSAMUNE_ONLINE_CONTACTS_PHYS_PTR, sizeof(struct SusamuneOnlineContacts));
 	sync_after_write((void *)SUSAMUNE_CFG_SETTINGS_TAIL(cfg), SUSAMUNE_CFG_SETTINGS_TAIL_SIZE);
@@ -7382,6 +7390,7 @@ void SusamuneCfgService(void)
 	sync_before_read(SUSAMUNE_PRACTICE_DISPLAY_STYLE_PHYS_PTR, sizeof(struct SusamunePracticeDisplayStyleCfg));
 	sync_before_read(SUSAMUNE_FINISH_BREAKDOWN_PHYS_PTR, sizeof(struct SusamuneFinishBreakdownCfg));
 	sync_before_read(MOONSHINE_MENU_PALETTE_PHYS_PTR, sizeof(struct MoonshineMenuPalette));
+	sync_before_read(MOONSHINE_HUD_STYLES_PHYS, sizeof(struct MoonshineHudStyles));
 	sync_before_read(SUSAMUNE_ONLINE_NAME_PHYS_PTR, sizeof(struct SusamuneOnlineNameCfg));
 	sync_before_read(SUSAMUNE_ONLINE_CONTACTS_PHYS_PTR, sizeof(struct SusamuneOnlineContacts));
 	sync_before_read((void *)SUSAMUNE_CFG_SETTINGS_TAIL(cfg), SUSAMUNE_CFG_SETTINGS_TAIL_SIZE);
@@ -7482,9 +7491,6 @@ bool SusamunePbPending(void)
 	struct SusamuneStagePlaylistsCfg *playlists = StagePlaylistBlock();
 	struct SusamuneStageTargetsCfg *targets = StageTargetBlock();
 	struct SusamuneSplitStatsCfg *splitStats = SplitStatsBlock();
-
-	if (!CfgReady)
-		return false;
 	return PbSavePending(profiles) || HoverlessPending() || ProgressSavePending(progress) ||
 	       StagePlaylistSavePending(playlists) || StageTargetSavePending(targets) ||
 	       SplitStatsSavePending(splitStats);
@@ -7500,9 +7506,6 @@ void SusamunePbService(void)
 	struct SusamuneSplitStatsCfg *splitStats = SplitStatsBlock();
 	u32 seq;
 	int ret;
-
-	if (!CfgReady)
-		return;
 
 	// Binary journals share this main-loop service slot. Preserve PB priority;
 	// progress and playlists follow on later idle passes when several ring.
@@ -7548,7 +7551,16 @@ void SusamunePbService(void)
 		sync_before_read(playlists->counts,
 		                 sizeof(*playlists) - __builtin_offsetof(
 		                     struct SusamuneStagePlaylistsCfg, counts));
-		ret = WriteStagePlaylistFile(playlists);
+		{
+			struct SusamunePlaylistExtra *extra = SUSAMUNE_PLAYLIST_EXTRA_PHYS_PTR;
+			sync_before_read(extra, sizeof(*extra));
+			if (extra->operation == SUSAMUNE_PLAYLIST_EXTRA_READ) {
+				ret = ReadStagePlaylistSplits(extra);
+				sync_after_write(extra, sizeof(*extra));
+			} else {
+				ret = WriteStagePlaylistFile(playlists);
+			}
+		}
 		if (ret != FR_OK)
 			dbgprintf("Susamune: failed to write stage playlists (%d)\r\n", ret);
 

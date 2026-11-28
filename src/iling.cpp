@@ -383,7 +383,7 @@ const char kLiteralEntryLabels[] =
 constexpr char kLiteralShortLabels[] =
     "AS1\0ASR\0CM\0BOW\0DCS\0PAC\0DSL\0LIL\0GRS\0LHS\0BG1\0BG2\0LB\0RB\0"
     "CHK\0SG\0D100\0UB\0BS\0GB\0BP\0DSM\0TS\0GP\0PE\0HS\0RE\0B2E\0"
-    "SE\0NE\0CE\0GGBS\0GE";
+    "SE\0NE\0CE\0GGBS\0GE\0PPE";
 
 constexpr int packedLabelCount(const char *pool, u32 bytes) {
     int count = 1;
@@ -555,10 +555,13 @@ const u32 kPbSaveTimeoutFrames = 300;
 const u32 kPbRetryDelayFrames = 300;
 
 static_assert(sizeof(Entry) == 6, "ILing entry layout changed");
-static_assert(kEntryCount == 133, "ILing entry count changed");
+static_assert(kEntryCount == 134, "ILing entry count changed");
 static_assert(kEntryCount <= 0x100, "recent IL entry index exceeds u8");
 static_assert(sizeof(kAnyPercentTheorySlots) == 55,
               "Any% theory route changed");
+static_assert(sizeof(kAnyPercentTheorySlots) * SUSAMUNE_ILING_PB_MAX_QF <=
+                  (0x7fffffffu / 1001u - 1u) * 120u,
+              "Any% theory time exceeds its display range");
 static_assert(kGroupFirst[GROUP_AIRSTRIP] == kGeneratedLabelCount,
               "generated IL label range changed");
 static_assert(packedLabelCount(kLiteralShortLabels,
@@ -585,6 +588,7 @@ struct AttemptState {
     u8 finish;
     bool secretOnly;
     u8 rejectionCause;
+    u8 alternateStart;
     int selectedEntry; // Disarmed secrets retain only their retry mode.
     u32 serial;
 };
@@ -697,6 +701,7 @@ static_assert(sizeof(ILingRuntime) <= SUSAMUNE_ILING_RUNTIME_SIZE,
 #define sFinishKind sAttemptState.finish
 #define sSecretOnly sAttemptState.secretOnly
 #define sRejectionCause sAttemptState.rejectionCause
+#define sAlternateStart sAttemptState.alternateStart
 #define sSelectedEntry sAttemptState.selectedEntry
 #define sAttemptSerial sAttemptState.serial
 #define sCustomPbProfileNames sRuntime.customProfileNames
@@ -1013,6 +1018,7 @@ bool isBonusShine(const Entry &item) {
 }
 
 u8 sEpisodeChoices[SUSAMUNE_IL_EPISODE_COUNT];
+u8 sStartChoices[SUSAMUNE_IL_START_BYTES];
 
 int episodeChoiceIndex(int entry) {
     if (!validEntry(entry)) return -1;
@@ -1041,31 +1047,90 @@ bool sameCourseEpisode(const LevelWarp::Dest &a,
     return sameCourse(a, b) && a.gameInt3 == b.gameInt3;
 }
 
-LevelWarp::Dest selectedStart(int entry) {
-    LevelWarp::Dest original = kEntries[entry].start;
-    if (StageLoader::fastAnyStart(entry)) {
-        const u8 course = parentOrSelf(original.area);
+const u8 kPlazaScenarios[] = {0, 1, 5, 2, 7, 8, 9, 2};
+const u8 kPlazaSources[] = {1, 0, 2, 3, 4, 5, 6, 9, 8, 0x34};
+const u8 kPinnaParkScenarios[] = {0, 255, 1, 255, 2, 3, 4, 5};
+const u8 kSirenaHotelScenarios[] = {255, 0, 1, 2, 2, 255, 3, 4};
+
+bool plazaEnter(int entry) {
+    return isPlazaEntry(entry) && episodeChoiceIndex(entry) >= 0;
+}
+
+LevelWarp::Dest defaultStart(int entry) {
+    LevelWarp::Dest start = kEntries[entry].start;
+    if (isPlazaEntry(entry) && start.episode == 2 && pbSlot(entry) != 112)
+        start.gameInt3 |= LevelWarp::Dest::POST_CORONA;
+    return start;
+}
+
+LevelWarp::Dest episodeStart(int entry, bool usePreset) {
+    LevelWarp::Dest start = defaultStart(entry);
+    if (usePreset && StageLoader::fastAnyStart(entry)) {
+        const u8 course = parentOrSelf(start.area);
         if (course == TGameSequence::AREA_PINNABEACH ||
             entry == kEntryNoki3Inside)
-            original = {course, original.gameInt3, original.gameInt3};
+            start = {course, start.gameInt3, start.gameInt3};
     }
     const int index = episodeChoiceIndex(entry);
-    if (index < 0 || !sEpisodeChoices[index] ||
-        (pbSlot(entry) != 112 && sEpisodeChoices[index] == original.gameInt3 + 1)) return original;
-    const u8 episode = sEpisodeChoices[index] - 1;
-    if (pbSlot(entry) == 112) {
-        static const u8 scenarios[] = {0, 1, 5, 2, 7, 8, 9, 2};
-        original.episode = scenarios[episode];
-        if (episode == 7) original.gameInt3 |= LevelWarp::Dest::POST_CORONA;
-        return original;
+    if (index < 0 || !sEpisodeChoices[index]) return start;
+    const u8 choice = sEpisodeChoices[index] - 1;
+    if (plazaEnter(entry)) {
+        start.episode = kPlazaScenarios[choice];
+        start.gameInt3 &= ~LevelWarp::Dest::POST_CORONA;
+        if (choice == 7) start.gameInt3 |= LevelWarp::Dest::POST_CORONA;
+    } else if (choice != start.gameInt3) {
+        start = {parentOrSelf(start.area), choice, choice};
     }
-    return {parentOrSelf(original.area), episode, episode};
+    return start;
+}
+
+int locationCount(const LevelWarp::Dest &start) {
+    if (start.area == TGameSequence::AREA_DOLPIC)
+        return sizeof(kPlazaSources) + 1;
+    if (start.gameInt3 >= 8) return 0;
+    const u8 course = parentOrSelf(start.area);
+    if (course == TGameSequence::AREA_PINNABEACH)
+        return kPinnaParkScenarios[start.gameInt3] == 255 ? 0 : 3;
+    if (course != TGameSequence::AREA_SIRENA) return 0;
+    if (start.gameInt3 == 3 || start.gameInt3 == 4) return 4;
+    return kSirenaHotelScenarios[start.gameInt3] == 255 ? 2 : 3;
+}
+
+unsigned configuredLocation(int entry) {
+    const int index = SusamuneILStartIndex(entry);
+    return index < 0 ? 0 : SusamuneILStartValue(sStartChoices, index);
+}
+
+LevelWarp::Dest selectedStart(int entry, bool usePreset = true) {
+    LevelWarp::Dest start = episodeStart(entry, usePreset);
+    const unsigned choice = configuredLocation(entry);
+    if (!choice || choice >= static_cast<unsigned>(locationCount(start))) return start;
+    if (start.area == TGameSequence::AREA_DOLPIC) {
+        start.gameInt3 = kPlazaSources[choice - 1] |
+                         (start.gameInt3 & LevelWarp::Dest::POST_CORONA);
+        return start;
+    }
+    const u8 parent = start.gameInt3;
+    const u8 course = parentOrSelf(start.area);
+    if (choice == 1) return {course, parent, parent};
+    if (course == TGameSequence::AREA_PINNABEACH)
+        return {TGameSequence::AREA_PINNAPARCO, kPinnaParkScenarios[parent], parent};
+    if (choice == 2) return {TGameSequence::AREA_DELFINO, kSirenaHotelScenarios[parent], parent};
+    return {TGameSequence::AREA_CASINO, static_cast<u8>(parent - 3), parent};
+}
+
+bool customStartChanged(int entry) {
+    if (plazaEnter(entry))
+        return !sameDest(sAttemptStart, pbSlot(entry) == 112
+            ? episodeStart(entry, false) : defaultStart(entry));
+    return configuredLocation(entry) && !sameDest(sAttemptStart, episodeStart(entry, false));
 }
 
 bool sessionStartChanged() {
     return validEntry(sSelectedEntry) &&
-           StageLoader::fastAnyStart(sSelectedEntry) &&
-           !sameDest(sAttemptStart, kEntries[sSelectedEntry].start);
+           (sAlternateStart == 1 ||
+            (StageLoader::fastAnyStart(sSelectedEntry) &&
+             !sameDest(sAttemptStart, kEntries[sSelectedEntry].start)));
 }
 
 bool acceptsSkipOrigin(const Entry &item) {
@@ -1123,6 +1188,9 @@ bool isInternalScene(const LevelWarp::Dest &start,
         scene.mEpisodeID == 0) {
         return true;
     }
+    if ((start.area == TGameSequence::AREA_DELFINO || start.area == TGameSequence::AREA_CASINO) &&
+        LevelWarp::parentArea(scene.mAreaID) == TGameSequence::AREA_SIRENA)
+        return true;
     if (start.area == 0x34 && scene.mAreaID == TGameSequence::AREA_CORONABOSS) {
         return true;
     }
@@ -1313,8 +1381,8 @@ void applyPlazaOverlay(int entry) {
         sHaveSetupMovieFlag = true;
         flags->setBool(true, movieFlag);
     }
-    if (scenario == 5 || scenario == 2) {
-        const u8 minimum = scenario == 5 ? 5 : 20;
+    if (scenario == 5 || scenario == 7 || scenario == 2) {
+        const u8 minimum = scenario == 5 ? 5 : scenario == 7 ? 10 : 20;
         const s32 count = flags->getFlag(0x40000);
         if (count < minimum) {
             sSetupShineCount = (u8)count;
@@ -1330,8 +1398,8 @@ void applyPlazaOverlay(int entry) {
 
     switch (scenario) {
     case 2:
-        applyOverlayFlag(kPostCoronaFlag, pbSlot(entry) != 112 ||
-            (sAttemptStart.gameInt3 & LevelWarp::Dest::POST_CORONA), true);
+        applyOverlayFlag(kPostCoronaFlag,
+            (sAttemptStart.gameInt3 & LevelWarp::Dest::POST_CORONA) != 0, true);
         break;
     case 7:
         applyOverlayFlag(kPinnaUnlockFlag, false, true);
@@ -1463,8 +1531,12 @@ void clearAttemptForRetry() {
         ((kEntries[child].flags & ENTRY_FLAG_MASK) != ENTRY_CARRY_OVERLAY ||
          kEntries[child].prerequisite == kNoShine))
         child = -1;
+    if (validEntry(sSelectedEntry) && isBonusShine(kEntries[sSelectedEntry]) &&
+        sceneMatches(gpApplication.mCurrentScene, sAttemptStart)) {
+        child = sSelectedEntry;
+    }
     clearAttempt();
-    // Keep only the scene's Secret/Reds identity; loaded/finished time stays disarmed.
+    // Keep the retry identity while disarming the loaded/finished time.
     sSelectedEntry = child;
 }
 
@@ -1518,6 +1590,7 @@ void armAttempt(const Entry &entry, int selected,
     sAttemptStart = start ? *start : entry.start;
     sFinishKind = entryFinish(entry);
     sSelectedEntry = selected;
+    sAlternateStart = validEntry(selected) && customStartChanged(selected);
     int identity = selected;
     if (!validEntry(identity) &&
         sceneMatches(gpApplication.mCurrentScene, entry.start)) {
@@ -1582,7 +1655,7 @@ bool secretAttemptUsedFludd() {
 
 bool recordPB(int entry, s32 qf) {
     if(ReplaySession::blocksResults())return false;
-    if (!attemptPBRecordingEnabled()) {
+    if (!attemptPBRecordingEnabled() || (u32)qf > SUSAMUNE_ILING_PB_MAX_QF) {
         return false;
     }
 
@@ -1721,12 +1794,15 @@ u32 ghostBrowseFilter(int entry) {
            ((u32)(entry + 1) << 16);
 }
 
-bool canChooseEpisode(int entry) { return episodeChoiceIndex(entry) >= 0; }
+bool canChooseEpisode(int entry) {
+    const int index = episodeChoiceIndex(entry);
+    return index >= 0 && index < SUSAMUNE_IL_ONLINE_EPISODE_COUNT;
+}
 
-bool choosesPlazaState(int entry) { return validEntry(entry) && pbSlot(entry) == 112; }
+bool choosesPlazaState(int entry) { return plazaEnter(entry); }
 int onlineDefaultEpisode(int entry) {
     if (!validEntry(entry)) return -1;
-    if (choosesPlazaState(entry)) return 3;
+    if (pbSlot(entry) == 112) return 3;
     return canChooseEpisode(entry) ? kEntries[entry].start.gameInt3 : 0;
 }
 const char *plazaStateName(int choice) {
@@ -1736,19 +1812,63 @@ const char *plazaStateName(int choice) {
 int selectedEpisode(int entry) {
     if (choosesPlazaState(entry)) {
         const u8 value = sEpisodeChoices[episodeChoiceIndex(entry)];
-        return value ? value - 1 : 3;
+        if (value) return value - 1;
+        const LevelWarp::Dest start = defaultStart(entry);
+        if (start.gameInt3 & LevelWarp::Dest::POST_CORONA) return 7;
+        for (unsigned i = 0; i < 7; ++i)
+            if (kPlazaScenarios[i] == start.episode) return i;
+        return 3;
     }
     return validEntry(entry) ? selectedStart(entry).gameInt3 : -1;
 }
 
 void setEpisode(int entry, int episode) {
     const int index = episodeChoiceIndex(entry);
-    if (index < 0 || episode < 0 || episode >= 8) return;
+    if (index < 0 || episode < 0 || episode >= 8 || StageLoader::active()) return;
     sEpisodeChoices[index] = episode + 1;
     gSettings.markDirty();
 }
 
-void resetEpisodeChoices() { memset(sEpisodeChoices, 0, sizeof(sEpisodeChoices)); }
+int startChoiceCount(int entry) {
+    return SusamuneILStartIndex(entry) >= 0 ? locationCount(episodeStart(entry, false)) : 0;
+}
+
+int startChoice(int entry) {
+    const int choice = configuredLocation(entry);
+    return choice && choice < startChoiceCount(entry) ? choice : 0;
+}
+
+const char *startChoiceName(int entry, int choice) {
+    if (!choice) return "Default";
+    if (isPlazaEntry(entry))
+        return PackedText::at("Plaza\0Airstrip\0Bianco\0Ricco\0Gelato\0Pinna\0Sirena\0Noki\0Pianta\0Corona", choice - 1);
+    if (choice == 1) return "Beach";
+    if (parentOrSelf(kEntries[entry].start.area) == TGameSequence::AREA_PINNABEACH)
+        return "Park";
+    return choice == 2 ? "Hotel" : "Casino";
+}
+
+void setStartChoice(int entry, int choice) {
+    const int index = SusamuneILStartIndex(entry);
+    if (index < 0 || choice < 0 || choice >= startChoiceCount(entry) ||
+        StageLoader::active()) return;
+    SusamuneSetILStartValue(sStartChoices, index, choice);
+    gSettings.markDirty();
+}
+
+u32 selectedStartKey(int entry) {
+    if (!validEntry(entry)) return 0;
+    const LevelWarp::Dest start = selectedStart(entry, false);
+    const unsigned choice = configuredLocation(entry);
+    if ((!choice || choice >= static_cast<unsigned>(locationCount(start))) &&
+        sameDest(start, defaultStart(entry))) return 0;
+    return (unsigned(start.area) << 16) | (unsigned(start.episode) << 8) | start.gameInt3 | 0x1000000u;
+}
+
+void resetEpisodeChoices() {
+    memset(sEpisodeChoices, 0, sizeof(sEpisodeChoices));
+    memset(sStartChoices, 0, sizeof(sStartChoices));
+}
 
 void adoptEpisodes(const volatile SusamuneILEpisodesCfg *cfg) {
     resetEpisodeChoices();
@@ -1757,6 +1877,8 @@ void adoptEpisodes(const volatile SusamuneILEpisodesCfg *cfg) {
         cfg->count > SUSAMUNE_IL_EPISODE_COUNT) return;
     for (u32 i = 0; i < cfg->count; ++i)
         if (cfg->episodes[i] <= 8) sEpisodeChoices[i] = cfg->episodes[i];
+    if (cfg->count == SUSAMUNE_IL_EPISODE_COUNT)
+        memcpy(sStartChoices, (const void *)cfg->starts, sizeof(sStartChoices));
 }
 
 void stageEpisodes(volatile SusamuneILEpisodesCfg *cfg) {
@@ -1765,6 +1887,7 @@ void stageEpisodes(volatile SusamuneILEpisodesCfg *cfg) {
     cfg->version = SUSAMUNE_IL_EPISODE_VERSION;
     cfg->count = SUSAMUNE_IL_EPISODE_COUNT;
     memcpy((void *)cfg->episodes, sEpisodeChoices, sizeof(sEpisodeChoices));
+    memcpy((void *)cfg->starts, sStartChoices, sizeof(sStartChoices));
 }
 
 bool streakEntrySelectable(int entry) {
@@ -1994,10 +2117,10 @@ const char *groupName(int entry) {
 int menuEntryAt(int position) {
     if (position < 0 || position >= kEntryCount) return -1;
     static const u8 kInsertAfter[] = {
-        4, 9, 19, 27, 37, 41, 48, 55, 59, 73, 84, 120
+        4, 9, 19, 27, 37, 41, 48, 55, 59, 73, 84, 120, 120
     };
     static const u8 kInsertedEntry[] = {
-        122, 123, 124, 125, 121, 126, 127, 128, 129, 130, 131, 132
+        122, 123, 124, 125, 121, 126, 127, 128, 129, 130, 131, 132, 133
     };
     int projected = 0;
     for (int entry = 0; entry < kEntryGelatoGbs; entry++) {
@@ -2005,7 +2128,6 @@ int menuEntryAt(int position) {
         for (u32 insert = 0; insert < sizeof(kInsertAfter); insert++) {
             if (kInsertAfter[insert] == entry) {
                 if (projected++ == position) return kInsertedEntry[insert];
-                break;
             }
         }
     }
@@ -2156,7 +2278,8 @@ bool start(int entry, u32 approvedDiscardToken) {
             cancelWarpStart();
             return false;
         }
-        const LevelWarp::Dest source = {item.start.gameInt3, 0, 0};
+        const LevelWarp::Dest source = {
+            static_cast<u8>(sAttemptStart.gameInt3 & ~LevelWarp::Dest::POST_CORONA), 0, 0};
         const LevelWarp::Dest destination = {item.start.area, sAttemptStart.episode,
             (u8)(sAttemptStart.gameInt3 & LevelWarp::Dest::POST_CORONA)};
         LevelWarp::warpFromGuarded(source, destination,
@@ -2164,7 +2287,7 @@ bool start(int entry, u32 approvedDiscardToken) {
         return true;
     }
 
-    if (entry == kEntryPinna8) {
+    if (entry == kEntryPinna8 && sameDest(destination, item.start)) {
         // Pinna 8 reuses the park scene for its entrance and post-coaster
         // phases. A synthetic self-source resets retail's entrance selector.
         LevelWarp::warpFromGuarded(item.start, item.start,
@@ -2185,11 +2308,15 @@ bool startOnline(int entry, int episode) {
     if (!validEntry(entry) || episode < 0 || episode >= 8) return false;
     const int index = episodeChoiceIndex(entry);
     const u8 previous = index >= 0 ? sEpisodeChoices[index] : 0;
-    if (index >= 0) sEpisodeChoices[index] = static_cast<u8>(episode + 1);
+    const int location = SusamuneILStartIndex(entry);
+    const unsigned savedLocation = configuredLocation(entry);
+    if (location >= 0) SusamuneSetILStartValue(sStartChoices, location, 0);
+    if (index >= 0) sEpisodeChoices[index] = index < SUSAMUNE_IL_ONLINE_EPISODE_COUNT ? static_cast<u8>(episode + 1) : 0;
     char name[64]; u32 token;
     const bool blocked = copyWarpDiscardName(entry, name, sizeof(name), &token);
     const bool started = !blocked && start(entry);
     if (index >= 0) sEpisodeChoices[index] = previous;
+    if (location >= 0) SusamuneSetILStartValue(sStartChoices, location, savedLocation);
     sOnlineStartValid = started;
     if (started) { sOnlineStart = sAttemptStart; sOnlineEntry = entry; }
     return started;
@@ -2315,15 +2442,19 @@ void beforeStageSetup() {
         clearAttempt();
     }
 
+    const bool bonusRetry = validEntry(sSelectedEntry) &&
+                            isBonusShine(kEntries[sSelectedEntry]);
     const int selected = validEntry(sSelectedEntry) &&
-                         sceneMatches(scene, kEntries[sSelectedEntry].start)
+                         sceneMatches(scene, bonusRetry ? sAttemptStart
+                                                        : kEntries[sSelectedEntry].start)
                              ? sSelectedEntry : -1;
-    sSelectedEntry = -1;
     const int entry = selected >= 0 ? selected : entryForStartScene(scene);
+    sSelectedEntry = -1;
     if (entry >= 0) {
         // Natural entry and ordinary level reset arm every valid result from
         // this start scene; the exact TShine id chooses the PB at the finish.
-        armAttempt(kEntries[entry], selected);
+        armAttempt(kEntries[entry], selected, bonusRetry && selected >= 0
+                                                ? &sAttemptStart : nullptr);
         beginAttemptScene(entry);
         if (selected >= 0) applyEntryOverlay(selected);
     }

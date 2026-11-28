@@ -17,10 +17,13 @@ struct GhostTlsIo {
     int (*wait)(void *);
     int (*sink)(void *, const void *, unsigned);
 };
+/* Positive bytes copied, zero while waiting for input, or a GhostServiceError. */
+typedef int (*GhostTlsBodyRead)(void *, unsigned);
 struct GhostTlsRequest {
     const char *method, *headers;
     const void *body;
     unsigned bytes;
+    GhostTlsBodyRead readBody;
 };
 int GhostTlsRequest(struct GhostTls *, const struct GhostTlsIo *, const char *,
     const struct GhostTlsRequest *, void *, unsigned, unsigned *, unsigned, const unsigned char[32]);

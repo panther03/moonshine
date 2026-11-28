@@ -6,6 +6,8 @@
 #include "susamune/ghost.hxx"
 #if MOONSHINE_GHOST_TRACE
 #include "susamune/ghost_memory.hxx"
+#include "susamune/ghost_recording.hxx"
+#include "susamune/dolphin_trace.hxx"
 #include "susamune/ghost_trace_hooks.hxx"
 #include "susamune/ghost_trace_codec.h"
 #include "susamune/ghost_trace_compression.h"
@@ -64,15 +66,17 @@ struct State {
     GhostSpinObservation::Queue spin;
     unsigned practiceContext[11], holdControl, heldSinceFrame, craneGeneration, craneMask;bool spinInstalled;
     GhostSimulation::Snapshot settings;
-    StageStart stageStart;unsigned stageEmitted,initialScene,game,runFlags;bool waitingStage,ordinary,finishPending,publishFinish,retainedRelease;
+    StageStart stageStart;unsigned stageEmitted,initialScene,game,runFlags,pinnaFireGeneration;bool waitingStage,ordinary,finishPending,publishFinish,retainedRelease;
     bool automatic,openingAutomatic;
     unsigned rngCount,rngFirst,rngLast,rngNames;unsigned rngCaller[64];unsigned char rngIndex[512];
     unsigned contactMask;ContactSample contacts[4];CameraSample cameraMeta;
     unsigned prepareHello,parentNonce,parentRun,parentChunk;unsigned char prepareKnown;
     bool inputSeen,cameraSeen,mirrorSeen;unsigned char previousMirrors[80];unsigned char previousInput[24+sizeof(TMarioGamePad)+sizeof(TMarioControllerWork)];
 };
-struct Actor { unsigned pointer,id,seen,size; unsigned char data[0x150], padding[32]; };
-static_assert(sizeof(Actor)==384 && sizeof(Actor)*1024==MOONSHINE_GHOST_ARAM_BYTES,"charged actor cache");
+struct Actor { unsigned id,seen,size; alignas(16) unsigned char data[0x150]; };
+// Clearing only the keys invalidates every cached actor before the next frame.
+using ActorKeys = unsigned[1024];
+static_assert(sizeof(Actor)%32==0 && sizeof(ActorKeys)+1024*sizeof(Actor)<=MOONSHINE_GHOST_ARAM_BYTES,"charged actor cache");
 static_assert(sizeof(State)<=0x1000,"trace producer ends before private replay control");
 State &s=*reinterpret_cast<State*>(MS_TRACE_CONTROL_PPC+MS_TRACE_PPC_OFFSET);
 volatile MsTraceMailbox &mailbox=*reinterpret_cast<volatile MsTraceMailbox*>(MS_TRACE_CONTROL_PPC);
@@ -80,12 +84,30 @@ bool bootReady;
 CheckpointController*checkpoints;
 void checkpointPoll();unsigned checkpointBoundary();bool sourcePinned();bool forkBlocksCapture();bool issueCheckpointFence();
 bool atomicContinuationPending();
-Actor *actors=reinterpret_cast<Actor*>(MS_TRACE_ACTOR_CACHE_PPC);
+// A blocked writer can lend an unpublished bank to the restored timeline.
+// Its last cache lines hold the old producer state until that writer releases both banks.
+enum RamBankPhase { RAM_BANK_IDLE, RAM_BANK_CAPTURE, RAM_BANK_STORAGE };
+struct RamBank { unsigned bank; RamBankPhase phase; };
+RamBank ramBank{};
+constexpr unsigned kRamBankPayload = (MS_TRACE_BUFFER_BYTES - sizeof(State)) & ~31u;
+bool bufferingRam(){return ramBank.phase==RAM_BANK_CAPTURE;}
+void serviceRamBank();
+ActorKeys &actorKeys=*reinterpret_cast<ActorKeys*>(MS_TRACE_ACTOR_CACHE_PPC);
+Actor *const actors=reinterpret_cast<Actor*>(MS_TRACE_ACTOR_CACHE_PPC+sizeof(actorKeys));
 unsigned char *buffer(unsigned index){return reinterpret_cast<unsigned char*>(index?MS_TRACE_BUFFER1_PPC:MS_TRACE_BUFFER0_PPC);}
 bool readable(const void *p,unsigned bytes) {
     const unsigned n=reinterpret_cast<unsigned>(p);return !(n&3u)&&n>=0x80000000u&&n<=0x81800000u-bytes;
 }
-void poll(){DCInvalidateRange((void*)&mailbox.response,64);memcpy(&s.response,(const void*)&mailbox.response,32);memcpy(&s.metrics,(const void*)&mailbox.metrics,32);}
+void poll(){
+    if(bufferingRam())return;
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    DolphinTrace::service(0);
+#else
+    DCInvalidateRange((void*)&mailbox.response,64);
+#endif
+    memcpy(&s.response,(const void*)&mailbox.response,32);
+    memcpy(&s.metrics,(const void*)&mailbox.metrics,32);
+}
 bool automaticReply() {
     return s.command==MS_TRACE_START&&mailbox.request.operation==MS_TRACE_START&&
         mailbox.request.sequence==s.request&&mailbox.request.run==s.run&&mailbox.request.scene==s.initialScene&&
@@ -117,6 +139,7 @@ void append(unsigned kind,const void *data,unsigned bytes) {
     if(s.ending){OSRestoreInterrupts(irq);return;}
     unsigned i=s.active;
     if(s.sealed[i]){stop(MS_TRACE_OVERFLOW);OSRestoreInterrupts(irq);return;}
+    if(bufferingRam() && bytes+12>kRamBankPayload-s.used[i]){stop(MS_TRACE_OVERFLOW);OSRestoreInterrupts(irq);return;}
     if(bytes+12>MS_TRACE_BUFFER_BYTES-s.used[i]){seal();i=s.active;}
     if(s.sealed[i]){stop(MS_TRACE_OVERFLOW);OSRestoreInterrupts(irq);return;}
     unsigned char *out=buffer(i)+s.used[i];out[0]=kind>>8;out[1]=kind;out[2]=bytes>>8;out[3]=bytes;
@@ -164,15 +187,17 @@ void actor(const void *p,unsigned size) {
     if(!readable(p,size))return;
     const unsigned pointer=reinterpret_cast<unsigned>(p);unsigned index=(pointer>>4)&1023u,free=1024;
     for(unsigned n=0;n<1024;++n,index=(index+1)&1023u){
-        Actor &a=actors[index];
-        if(a.pointer==pointer){free=index;break;}
-        if(a.pointer<=1u&&free==1024)free=index;
-        if(!a.pointer)break;
+        const unsigned key=actorKeys[index];
+        if(key==pointer){free=index;break;}
+        if(key<=1u&&free==1024)free=index;
+        if(!key)break;
     }
     if(free==1024){stop(MS_TRACE_LIMIT);return;}
-    Actor &a=actors[free];if(a.pointer==pointer&&a.seen==s.frame)return;
-    const bool created=a.pointer!=pointer||a.size!=size;
-    if(created){a.pointer=pointer;a.id=++s.actorSerial;a.size=size;memset(a.data,0,sizeof(a.data));}
+    Actor &a=actors[free];
+    unsigned &key=actorKeys[free];
+    if(key==pointer&&a.seen==s.frame)return;
+    const bool created=key!=pointer||a.size!=size;
+    if(created){key=pointer;a.id=++s.actorSerial;a.size=size;}
     unsigned char record[0x170];unsigned mask[3]={},at=28;
     MsTracePut(record,a.id);MsTracePut(record+4,pointer);MsTracePut(record+8,size);MsTracePut(record+12,created);
     const unsigned *words=static_cast<const unsigned*>(p);
@@ -207,8 +232,8 @@ void roster() {
         if(!validNode(it)){stop(MS_TRACE_BAD_SOURCE);return;}
         if(++alone>2048){stop(MS_TRACE_LIMIT);return;}actor(*it,0xf4);
     }
-    for(unsigned i=0;i<1024;++i)if(actors[i].pointer>1u&&actors[i].seen!=s.frame){
-        const unsigned id=actors[i].id;append(MS_TRACE_ACTOR_END,&id,4);actors[i].pointer=1;
+    for(unsigned i=0;i<1024;++i)if(actorKeys[i]>1u&&actors[i].seen!=s.frame){
+        const unsigned id=actors[i].id;append(MS_TRACE_ACTOR_END,&id,4);actorKeys[i]=1;
     }
 }
 void contacts(TMario *mario) {
@@ -315,7 +340,7 @@ bool sameAttempt() {
     s.attempt=attempt;s.introStage=0;return true;
 }
 void flushBackground() {
-    if(!recording())return;
+    if(bufferingRam() || !recording())return;
     const bool irq=OSDisableInterrupts();
     const unsigned other=s.active^1u;
     // Keep both full buffers for SD stalls, but hand off smaller ready batches
@@ -324,6 +349,7 @@ void flushBackground() {
     OSRestoreInterrupts(irq);
 }
 void service() {
+    if (bufferingRam()) { serviceRamBank(); return; }
     poll();
     if(s.openingAutomatic) {
         // Both banks remain private until the writer acknowledges this exact start.
@@ -399,9 +425,15 @@ __attribute__((noinline)) void visualSample(unsigned char record[64]) {
 
 void init(){
     bootReady=GhostMemory::admitted();if(!bootReady)return;
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    bootReady=DolphinTrace::init();if(!bootReady)return;
+#endif
     memset(&s,0,sizeof(s));s.magic=MS_TRACE_MAGIC;poll();
     if(s.response.magic!=MS_TRACE_MAGIC||s.response.version!=MS_TRACE_VERSION){bootReady=false;return;}
-    DCInvalidateRange((void*)&mailbox.request,32);s.request=mailbox.request.sequence;
+#if !IS_EMULATOR || MOONSHINE_GHOST_TRACE_CONTROL
+    DCInvalidateRange((void*)&mailbox.request,32);
+#endif
+    s.request=mailbox.request.sequence;
     if(s.response.phase==MS_TRACE_RECORDING||s.response.phase==MS_TRACE_OPENING){s.run=mailbox.request.run;command(MS_TRACE_DISCARD);}
 }
 #if SUSAMUNE_SAVE_PROBE
@@ -417,7 +449,7 @@ bool saveProbeIdle(){
 }
 #endif
 bool recording(){
-    if(!bootReady||s.command!=MS_TRACE_START||s.ending||s.waitingStage||s.publishFinish||forkBlocksCapture())return false;
+    if(!bootReady||s.command!=MS_TRACE_START||s.ending||s.waitingStage||s.publishFinish||(!bufferingRam()&&forkBlocksCapture()))return false;
     return s.openingAutomatic?automaticWritable():s.response.phase==MS_TRACE_RECORDING;
 }
 void stageSetup(unsigned area,unsigned episode,unsigned generation) {
@@ -430,6 +462,10 @@ void stageSetup(unsigned area,unsigned episode,unsigned generation) {
         }
         s.waitingStage=false;s.attempt=gQFTTimer.attemptSerial();s.introStage=generation;
         if(!GhostTraceHooks::setActive(recording()||GhostWorldRuntime::hooksActive())){stop(MS_TRACE_BAD_SOURCE);return;}
+    } else if (s.ordinary && !s.automatic && s.frame && recording() &&
+               GhostRecording::continueOrdinaryStage(s.stageStart.words[2], (unsigned(area) << 8) | episode)) {
+        // A retail child can start a new QFT epoch without starting a new take.
+        s.introStage = generation;
     }
     StageStart &sample=s.stageStart;memset(&sample,0,sizeof(sample));
     sample.words[0]=3;sample.words[1]=recording()?4u:0u;sample.words[2]=(area<<8)|episode;
@@ -498,11 +534,16 @@ namespace {
 volatile MsTracePrepareMailbox &prepareBox=*reinterpret_cast<volatile MsTracePrepareMailbox*>(MS_TRACE_PREPARE_PPC);
 bool prepareResponse(MsTracePrepareResponse &r,unsigned *retirement=nullptr){
     if(!bootReady||!GhostMemory::admitted()||!s.response.nonce)return false;
-    DCInvalidateRange((void*)&prepareBox.response,32);memcpy(&r,(const void*)&prepareBox.response,32);
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    DolphinTrace::service(0);
+#else
+    DCInvalidateRange((void*)&prepareBox.response,32);
+#endif
+    memcpy(&r,(const void*)&prepareBox.response,32);
     const unsigned flags=r.status&~MS_TRACE_PREPARE_ERROR_MASK;
     const bool valid=r.magic==MS_TRACE_PREPARE_MAGIC&&r.version>=MS_TRACE_PREPARE_LEGACY_VERSION&&r.version<=MS_TRACE_PREPARE_VERSION&&
         r.bootNonce==s.response.nonce&&r.phase<=MS_PREP_LINKING&&(r.phase<=MS_PREP_CONSUMED||r.version>=3)&&
-        !(flags&~MS_TRACE_RETIRE_PENDING)&&(!flags||r.version>=2)&&
+        !(flags & ~(r.version >= 3 ? (MS_TRACE_RETIRE_PENDING | MS_TRACE_QUEUE_AVAILABLE) : r.version == 2 ? MS_TRACE_RETIRE_PENDING : 0u)) &&
         (r.status&MS_TRACE_PREPARE_ERROR_MASK)<=MS_PREP_BUSY;
     if(retirement)*retirement=valid?flags:0;
     r.status&=MS_TRACE_PREPARE_ERROR_MASK;
@@ -519,18 +560,26 @@ void preparePermit(bool allow,unsigned heldState=~0u,unsigned reasons=0,bool fro
     const unsigned queued=s.used[0]+s.used[1];
     const bool common=d&&d->_260&&OSIsThreadTerminated(&gSetupThread)&&!GhostWorldRuntime::busy()&&!GhostTraceFlat::active()&&
         !PracticeSession::freeCamera()&&queued<=MS_TRACE_PREPARE_MAX_QUEUED;
-    const bool normalTime=!gSettings.get(SETTING_GAMEPLAY_SPEED)&&!actionsFastForwardActive()&&!PracticeSession::recording()&&!PracticeSession::replaying();
-    allow=allow&&s.prepareKnown&&((r.phase>=MS_PREP_MKDIR&&r.phase<=MS_PREP_SYNC)||r.phase==MS_PREP_FAILED||r.phase==MS_PREP_CANCELED||r.phase==MS_PREP_LINKING||retirement)&&
-        common&&LevelWarp::readyForOnlineRace()&&(!forkBlocksCapture()||fastContinuationUntracked())&&!PracticeSession::paused()&&normalTime;
-    // Required graph work may progress under a stable UI or frame-advance hold.
+    const bool liveTime=!actionsFastForwardActive()&&!PracticeSession::recording()&&!PracticeSession::replaying();
+    const bool normalTime=liveTime&&!gSettings.get(SETTING_GAMEPLAY_SPEED);
+    const bool practiceWindow = allow || (frozen && reasons && !(reasons & ~(MS_HOLD_MENU | MS_HOLD_PRACTICE)));
+    bool fileOnly = s.prepareKnown >= 3 && practiceWindow && heldState <= 255u &&
+        (PracticeSession::paused() || gSettings.get(SETTING_GAMEPLAY_SPEED)) &&
+        r.phase >= MS_PREP_MKDIR && r.phase <= MS_PREP_SYNC &&
+        common && !forkBlocksCapture() && liveTime &&
+        LevelWarp::readyForStorageMaintenance(static_cast<unsigned char>(heldState));
+    allow=allow&&s.prepareKnown&&((r.phase>=MS_PREP_MKDIR&&r.phase<=MS_PREP_SYNC)||r.phase==MS_PREP_FAILED||r.phase==MS_PREP_CANCELED||r.phase==MS_PREP_LINKING||(retirement&MS_TRACE_RETIRE_PENDING))&&
+        common&&LevelWarp::readyForStorageMaintenance(d->mCurState,true)&&
+        (!forkBlocksCapture()||fastContinuationUntracked())&&!PracticeSession::paused()&&normalTime;
+    // Required graph work can also progress at reduced speed or under a stable UI hold.
     bool metadata=s.prepareKnown>=3&&r.version>=3&&r.phase==MS_PREP_LINKING&&continuationBackgroundPending()&&common&&heldState<=255u&&
         !(reasons&~(MS_HOLD_MENU|MS_HOLD_PRACTICE))&&(d->mCurState!=TMarDirector::STATE_STAGE_EXIT_2||frozen)&&LevelWarp::readyForStorageMaintenance(static_cast<unsigned char>(heldState))&&
-        (frozen||heldState==TMarDirector::STATE_PAUSE_MENU||normalTime);
+        (frozen||heldState==TMarDirector::STATE_PAUSE_MENU||liveTime);
 #if TIMEWARP_LIVE_RACING
-    if(allow||metadata){const bool offline=!LiveRace::status().active;allow=allow&&offline;metadata=metadata&&offline;}
+    if(allow||metadata||fileOnly){const bool offline=!LiveRace::status().active;allow=allow&&offline;metadata=metadata&&offline;fileOnly=fileOnly&&offline;}
 #endif
     MsTracePreparePermit permit={MS_TRACE_PREPARE_MAGIC,r.version,s.response.nonce,prepareBox.permit.sequence+1,
-        metadata?MS_TRACE_PREPARE_METADATA_FLAG:allow?MS_TRACE_PREPARE_READY_FLAG:0u,queued,s.frame,0};
+        metadata?MS_TRACE_PREPARE_METADATA_FLAG:allow?MS_TRACE_PREPARE_READY_FLAG:fileOnly?MS_TRACE_PREPARE_FILE_ONLY_FLAG:0u,queued,s.frame,0};
     if(!permit.sequence)permit.sequence=1;
     memcpy((void*)&prepareBox.permit,&permit,32);DCStoreRange((void*)&prepareBox.permit,32);
 }
@@ -563,15 +612,31 @@ unsigned prepareNextRun(unsigned run){
         if(!r.ownerSequence)return 3;
         prepareRequest(MS_PREP_CANCEL,r.run,q.sequence+1,r.version,r.ownerSequence);return 1;
     }
-    if(r.status==MS_PREP_BUSY)return 1;
-    if(r.status)return 3;
+    if (r.status == MS_PREP_BUSY) return 1;
+    if (r.phase == MS_PREP_FAILED && r.status == MS_PREP_IO && r.run &&
+        r.ownerSequence && (q.operation != MS_PREP_CANCEL || q.run != r.run)) {
+        // A failed close keeps its file handle until CANCEL permits another close.
+        prepareRequest(MS_PREP_CANCEL,r.run,q.sequence+1,r.version,r.ownerSequence);
+        return 1;
+    }
+    if (r.status && r.phase != MS_PREP_FAILED) return 3;
     prepareRequest(MS_PREP_FILE,run,q.sequence+1,r.version);return 1;
 }
-bool fastPreparedRun(unsigned run){
-    MsTracePrepareResponse r;if(!run||!prepareResponse(r)||s.prepareKnown<3||r.version<3||r.phase!=MS_PREP_READY||r.status||r.run!=run)return false;
+bool queueCapacityReady(unsigned run){
+    MsTracePrepareResponse r;unsigned flags=0;
+    return prepareResponse(r,&flags)&&r.version>=3&&r.phase==MS_PREP_LINKING&&r.run==run&&
+        !r.status&&(flags&MS_TRACE_QUEUE_AVAILABLE);
+}
+bool fastPreparedRun(unsigned run, bool forLoad = false){
+    MsTracePrepareResponse r;unsigned retirement=0;
+    if(!run||!prepareResponse(r,&retirement)||(forLoad&&(retirement&MS_TRACE_RETIRE_PENDING)&&s.response.phase==MS_TRACE_RECORDING)||s.prepareKnown<3||r.version<3||r.status)return false;
     MsTracePrepareRequest q;memcpy(&q,(const void*)&prepareBox.request,32);
-    return q.magic==MS_TRACE_PREPARE_MAGIC&&q.version==r.version&&q.bootNonce==s.response.nonce&&q.operation==MS_PREP_FILE&&
-        q.run==run&&q.sequence==r.ack&&r.ownerSequence==q.sequence&&q.capabilities==captureCapabilities();
+    if(q.magic!=MS_TRACE_PREPARE_MAGIC||q.version!=r.version||q.bootNonce!=s.response.nonce||
+       q.operation!=MS_PREP_FILE||q.run!=run||q.capabilities!=captureCapabilities())return false;
+    // RAM restore can finish its own matching preopen under foreground DI arbitration.
+    if(forLoad && q.sequence!=r.ack)return true;
+    return r.run==run&&q.sequence==r.ack&&r.ownerSequence==q.sequence&&
+        (r.phase==MS_PREP_READY||(forLoad&&r.phase>=MS_PREP_MKDIR&&r.phase<=MS_PREP_SYNC));
 }
 unsigned discardOperation(){
     MsTracePrepareResponse r;
@@ -588,10 +653,14 @@ void reset(){
     // A failed writer cannot finish. Close it without deleting a possible checkpoint prefix.
     if(s.response.phase==MS_TRACE_FAILED&&s.command)s.ending=MS_TRACE_RELEASE;
     else if(s.command==MS_TRACE_START)s.ending=sourcePinned()?retainOperation():discardOperation();
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    // The local writer can retire the draft before the next stage hook runs.
+    if (s.ending) service();
+#endif
 }
 __attribute__((noinline)) bool initializeCapture(unsigned run,unsigned scene,bool waitForStage) {
     const unsigned request=s.request,nonce=s.response.nonce,hello=s.prepareHello;const unsigned char known=s.prepareKnown;
-    if(!GhostSpinObservation::uninstall())return false;
+    if(ramBank.phase!=RAM_BANK_STORAGE && !GhostSpinObservation::uninstall())return false;
     const bool automaticContinuation=!waitForStage&&s.automatic&&forkBlocksCapture()&&
         checkpoints->snapshot.prefix.run==s.run&&checkpoints->snapshot.prefix.nonce==nonce;
     StageStart initial=s.stageStart;initial.words[1]&=~4u;initial.observations|=8u;
@@ -599,8 +668,8 @@ __attribute__((noinline)) bool initializeCapture(unsigned run,unsigned scene,boo
     s.request=request;s.response.nonce=nonce;s.run=run;s.prepareHello=hello;s.prepareKnown=known;
     s.scene=s.initialScene=scene;s.waitingStage=waitForStage;s.automatic=automaticContinuation;s.game=*reinterpret_cast<volatile const unsigned*>(0x80000000u);
     s.capabilities=captureCapabilities();s.next=1;s.hash[0]=s.hash[1]=2166136261u;
-    memset(actors,0,MOONSHINE_GHOST_ARAM_BYTES);
-    memset((void*)&mailbox.chunks,0,sizeof(mailbox.chunks));DCStoreRange((void*)&mailbox.chunks,64);
+    if(ramBank.phase!=RAM_BANK_STORAGE)memset(actorKeys,0,sizeof(actorKeys));
+    if(!bufferingRam()){memset((void*)&mailbox.chunks,0,sizeof(mailbox.chunks));DCStoreRange((void*)&mailbox.chunks,64);}
     return true;
 }
 __attribute__((noinline)) bool startCapture(unsigned run,unsigned scene,bool waitForStage) {
@@ -637,12 +706,19 @@ bool automaticStartPending(){return bootReady&&s.openingAutomatic;}
 unsigned ownedRun(){return bootReady?s.run:0;}
 unsigned failure(unsigned run){if(!bootReady||s.run!=run)return 0;poll();
     if(s.openingAutomatic)return s.error;
+    // An unowned continuation refusal describes the request, not the old writer.
+    if(checkpoints&&!checkpoints->fast&&checkpoints->atomicRequest==s.response.ackRequest&&
+       s.response.phase==MS_TRACE_RECORDING)return s.error;
+    // A BUSY receipt leaves its writer healthy, including while the next
+    // request is posted but storage has not yet replaced that receipt.
+    if(s.response.error==MS_TRACE_BUSY&&s.response.phase==MS_TRACE_RECORDING)return s.error;
     if(s.retainedRelease&&s.command==MS_TRACE_RELEASE&&s.request!=s.response.ackRequest&&s.response.error==MS_TRACE_BUSY)return 0;
     return s.error?s.error:s.response.error;}
 bool finishOrdinary(unsigned run) {
     if(s.openingAutomatic||!s.ordinary||s.run!=run||!recording())return false;
     drainSpin();contextObservation();provenance(true);
     flushRandom();
+    if(bufferingRam()){s.publishFinish=true;return true;}
     if(continuationPublicationPending()){seal();s.publishFinish=true;return true;}
     s.ending=MS_TRACE_KEEP;return true;
 }
@@ -651,7 +727,7 @@ bool queueOrdinaryFinish(unsigned run) {
     s.finishPending=true;return true;
 }
 void flushOrdinaryFinish() {
-    if(s.publishFinish){if(!continuationPublicationPending()){s.publishFinish=false;s.ending=MS_TRACE_KEEP;}return;}
+    if(s.publishFinish){if(!bufferingRam()&&!continuationPublicationPending()){s.publishFinish=false;s.ending=MS_TRACE_KEEP;}return;}
     if(s.finishPending){s.finishPending=false;finishOrdinary(s.run);}
 }
 bool discarded(unsigned run){if(!bootReady||s.run!=run)return false;
@@ -674,9 +750,15 @@ bool completion(unsigned run,Completion &out) {
     MsTracePut(footer+12,s.response.bytes-32);MsTracePut(footer+16,s.capabilities);
     MsTracePut(footer+20,s.metrics.reserved[0]);MsTracePut(footer+24,s.metrics.reserved[1]);MsTracePut(footer+28,s.metrics.reserved[3]);
     out={s.response.nonce,s.run,game,s.response.bytes,s.response.ackChunk,s.frame,s.capabilities,
-        MsTraceHash(2166136261u,header,60),MsTraceHash(2166136261u,footer,32)};return true;
+        MsTraceHash(2166136261u,header,60),MsTraceHash(2166136261u,footer,32)};
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    return DolphinTrace::completionHashes(run,out.chunks,out.headerHash,out.footerHash);
+#else
+    return true;
+#endif
 }
 #include "ghost_trace_producer.inc"
+
 bool receive(LiveRaceSession::Session &session,const void *data,unsigned bytes) {
     if(bytes!=16||!session.info.connected||strcmp(session.info.remoteName,"Memory monitor"))return false;
     const unsigned char *p=static_cast<const unsigned char*>(data);if(MSRRead32(p)!=0x4d4d5131u)return false;
@@ -714,8 +796,24 @@ bool receive(LiveRaceSession::Session &session,const void *data,unsigned bytes) 
     else if(op==4&&s.command==MS_TRACE_START&&s.response.phase==MS_TRACE_RECORDING){drainSpin();contextObservation();provenance(true);flushRandom();s.ending=MS_TRACE_KEEP;}
     return true;
 }
+static void pinnaFireStartup(const TMarDirector *director,unsigned *scratch,unsigned slots) {
+    const unsigned generation=s.stageStart.words[7];
+    if(!director||director->mAreaID!=TGameSequence::AREA_PINNABEACH||!director->_260||
+       !generation||generation==s.pinnaFireGeneration||!OSIsThreadTerminated(&gSetupThread))return;
+    s.pinnaFireGeneration=generation;
+    // The retail constructor leaves the walking-animation counter untouched.
+    struct {unsigned schema,type;GhostWorldWitness::PinnaFireStartup state;} observation;
+    observation.schema=MS_TRACE_OBSERVATION_SCHEMA;
+    observation.type=MS_OBSERVE_PINNA_FIRE_STARTUP;
+    observation.state.generation=generation;
+    if(GhostWorldWitness::capturePinnaFireStartup(reinterpret_cast<unsigned>(gpConductor),scratch,slots,observation.state))
+        append(MS_TRACE_OBSERVATION,&observation,16+8*observation.state.count);
+}
 void frame(unsigned *worldScratch,unsigned worldSlots) {
     if(!bootReady||!GhostMemory::admitted()||s.magic!=MS_TRACE_MAGIC)return;
+#if IS_EMULATOR && !MOONSHINE_GHOST_TRACE_CONTROL
+    DolphinTrace::service(8);
+#endif
     drainSpin();
     // ARAM is acquired only after stage setup; idle boot has no attempt to cancel.
     if(!GhostMemory::ready()&&s.run&&s.command==MS_TRACE_START)s.ending=sourcePinned()?MS_TRACE_KEEP:discardOperation();
@@ -733,7 +831,7 @@ void frame(unsigned *worldScratch,unsigned worldSlots) {
         append(MS_TRACE_STAGE_START,&s.stageStart,sizeof(s.stageStart));s.stageEmitted=s.stageStart.words[7];
     }
     const unsigned scene=(unsigned(gpApplication.mCurrentScene.mAreaID)<<8)|gpApplication.mCurrentScene.mEpisodeID;
-    if(scene!=s.scene){s.scene=scene;s.contactMask=0;s.inputSeen=s.cameraSeen=s.mirrorSeen=false;memset(actors,0,MOONSHINE_GHOST_ARAM_BYTES);memset(s.blobPointer,0,sizeof(s.blobPointer));}
+    if(scene!=s.scene){s.scene=scene;s.contactMask=0;s.inputSeen=s.cameraSeen=s.mirrorSeen=false;memset(actorKeys,0,sizeof(actorKeys));memset(s.blobPointer,0,sizeof(s.blobPointer));}
     unsigned words[8]={scene,unsigned(gpApplication.mContext),VIGetRetraceCount(),OSGetTick(),
         *reinterpret_cast<volatile const unsigned*>(SUSAMUNE_ADDR_LIBC_RAND_SEED),s.tick,0,0};
     const TMarDirector *director=RetailInput::stageDirector();
@@ -742,6 +840,7 @@ void frame(unsigned *worldScratch,unsigned worldSlots) {
     if(director&&OSIsThreadTerminated(&gSetupThread))words[7]|=4u;
     if(s.heldSinceFrame)words[7]|=8u;s.heldSinceFrame=0;
     append(MS_TRACE_FRAME,words,sizeof(words));visual();contextObservation();animationObservation();craneObservations();
+    pinnaFireStartup(director,worldScratch,worldSlots);
     unsigned char worldRecord[GhostWorldWitness::kWireBytes];
     GhostWorldWitness::encode(worldRecord,worldSample(worldScratch,worldSlots));
     append(MS_TRACE_WORLD_WITNESS,worldRecord,sizeof(worldRecord));

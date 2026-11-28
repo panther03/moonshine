@@ -7,6 +7,27 @@ void invalidate(Client&c,volatile void*p,unsigned bytes){c.hooks.invalidate(c.ho
 void flush(Client&c,volatile void*p,unsigned bytes){c.hooks.flush(c.hooks.context,const_cast<void*>(p),bytes);}
 bool response(Client&c,MsTraceExportResponse&r){invalidate(c,&c.hooks.mailbox->response,32);__builtin_memcpy(&r,const_cast<const MsTraceExportResponse*>(&c.hooks.mailbox->response),32);
     return r.magic==MS_TRACE_EXPORT_MAGIC&&r.version==MS_TRACE_EXPORT_VERSION&&r.bootNonce==c.bootNonce;}
+unsigned appendChecksums(const void *data, unsigned bytes, unsigned &adler) {
+    constexpr unsigned modulus = 65521u;
+    unsigned checksum = 2166136261u;
+    unsigned a = adler & 0xffffu, b = adler >> 16;
+    const auto *cursor = static_cast<const unsigned char *>(data);
+    // Bound the Adler sums before each modulo reduction.
+    while (bytes) {
+        unsigned count = bytes < 5552 ? bytes : 5552;
+        bytes -= count;
+        while (count--) {
+            const unsigned byte = *cursor++;
+            checksum = (checksum ^ byte) * 16777619u;
+            a += byte;
+            b += a;
+        }
+        a %= modulus;
+        b %= modulus;
+    }
+    adler = (b << 16) | a;
+    return checksum;
+}
 bool issue(Client&c,unsigned op,unsigned bytes,unsigned adler,unsigned flags){
     if(c.operation)return false;auto&box=*c.hooks.mailbox;MsTraceExportResponse r;
     if(!response(c,r))return false;invalidate(c,&box.request,32);
@@ -14,7 +35,10 @@ bool issue(Client&c,unsigned op,unsigned bytes,unsigned adler,unsigned flags){
     const unsigned sequence=r.ack+1;MsTraceExportTransfer b={};A::Span out=A::write(c.arena,c.lease,A::WORKSPACE);
     if(bytes){
         unsigned physical=0;if(!out.data||out.bytes!=MS_TRACE_EXPORT_BUFFER_BYTES||!c.hooks.physical(c.hooks.context,out,physical)||physical!=MS_TRACE_EXPORT_BUFFER_PHYS)return false;
-        b={physical,out.bytes,bytes,c.lease.serial,MsTraceHash(2166136261u,out.data,bytes),c.bytes,adler,flags};
+        const unsigned checksum = op == MS_TRACE_EXPORT_APPEND
+            ? appendChecksums(out.data, bytes, adler)
+            : MsTraceHash(2166136261u, out.data, bytes);
+        b={physical,out.bytes,bytes,c.lease.serial,checksum,c.bytes,adler,flags};
         const auto direction=op==MS_TRACE_EXPORT_COMMIT?A::WRITES_MEMORY:A::READS_MEMORY;
         if(!A::pin(c.arena,c.lease,A::WORKSPACE,sequence,direction))return false;
         flush(c,out.data,op==MS_TRACE_EXPORT_COMMIT?out.bytes:(bytes+31u)&~31u);
@@ -42,7 +66,7 @@ bool begin(Client&c,unsigned nonce,unsigned run,unsigned game,unsigned destinati
 }
 bool append(Client&c,unsigned bytes){
     if(c.phase!=IDLE||!c.nonce||!bytes||bytes>MS_TRACE_EXPORT_MAX_WRITE||bytes>MS_TRACE_FILE_LIMIT-c.bytes)return false;
-    const A::Span out=buffer(c);if(!out.data)return false;return issue(c,MS_TRACE_EXPORT_APPEND,bytes,MsTraceAdler(c.adler,out.data,bytes),0);
+    return issue(c,MS_TRACE_EXPORT_APPEND,bytes,c.adler,0);
 }
 bool commit(Client&c,unsigned finalAdler){return c.phase==IDLE&&c.nonce&&c.bytes>=96&&issue(c,MS_TRACE_EXPORT_COMMIT,64,finalAdler,0);}
 Phase poll(Client&c){
@@ -65,6 +89,13 @@ Phase poll(Client&c){
     if(op==MS_TRACE_EXPORT_COMMIT){invalidate(c,&c.hooks.mailbox->identity,32);__builtin_memcpy(&c.identity,const_cast<const MsTraceFileIdentity*>(&c.hooks.mailbox->identity),32);
         if(c.identity.bytes!=c.bytes||c.identity.game!=c.game){c.error=MS_TRACE_BAD_SOURCE;c.phase=FAILED;}}
     return c.phase;
+}
+bool discardUpload(Client&c,unsigned nonce,unsigned run,unsigned game) {
+    if (c.phase!=CLOSED || c.nonce || !nonce || c.run!=run || c.game!=game) return false;
+    c.nonce=nonce;
+    if (issue(c,MS_TRACE_EXPORT_ABORT,0,0,0)) return true;
+    c.nonce=0;
+    return false;
 }
 bool close(Client&c){
     if(c.operation){

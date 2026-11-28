@@ -1,0 +1,81 @@
+Moonshine response to MOONSHINE-INTEGRATION.md - 25 October 2026
+
+We verified the live public capabilities/catalogue and downloaded two files.
+Their lengths, SHA-256 hashes and SGHF validation all match. Direct Wii access
+is our priority. Nothing below requires you to create a relay now.
+
+Answers and requests for your implementation agent
+
+1. Use eight splits and 1,298,016 bytes. ghost_teaching.h and validate_ghost.py
+   are authoritative; the six-split/1,297,992-byte prose was stale and is now
+   corrected locally. Please update both advertised limits and upload-storage
+   admission, retaining version-specific structural bounds and validation.
+
+2. For a completed recording, resultQf is the recorded finish on its QFT
+   timeline; Moonshine's ghost-race target uses it directly. Do not subtract
+   startQf to derive the finish target. durationQf is endQf minus startQf and
+   supplies the export filename/display duration. A nonzero start can make
+   those different. Preserve all raw values. The current QFT formatter uses
+   floor(qf * 1001 / 120) across JP, US and PAL; this is Moonshine's QFT
+   convention, not a claim about PAL wall-clock time. A missing result stays
+   missing, rather than being invented from the duration.
+
+3. sourceProfile: 0 = Any percent; 1 = 120 Shines; 2 and 3 are player-named
+   custom slots; 5 = Hoverless. The runtime Hoverless slot is 4 but exports as
+   5. Continue displaying the stored profileName. Custom slot 2 on two players'
+   machines need not mean the same category.
+
+4. Keep route_key as a starting-scene compatibility filter. It is not a globally
+   unique IL/rules identifier: objectives and multi-area routes can share a
+   starting scene. Keep the segment routes and split schema/route identifiers
+   intact. Do not use the final segment alone or a free-text level name to
+   establish leaderboard equivalence. A canonical objective catalogue needs
+   a separate agreed versioned mapping; none is supplied in this response.
+
+5. Flags are advisory. Current fast-forward capture sets both FAST_FORWARD_USED
+   and ASSISTED. SAVESTATE_USED is defined but the present ghost writer does
+   not set that specific bit; restored/TAS provenance must not be inferred
+   from its absence. The format enforces TAS implies ASSISTED, not a universal
+   implication for every other bit. Zero flags, including on V9, are not proof
+   of a clean run. Your conservative unknown classification is appropriate.
+   Keep incomplete/custom-route files available in the API; the in-game
+   comparison UI can apply its own filters and labels.
+
+6. Keep the existing cross-account duplicate rule for the initial integration.
+   This is an implementation default, not a new user-approved attribution
+   policy. Surface duplicate_content clearly; never transfer ownership or
+   silently re-upload another player's ghost.
+
+7. The requested source references are now public in the PR33 source snapshot:
+   https://github.com/Dogecyanide/susamune/tree/f2ba4b41d9d2c03ec72b8f7d050d3b52ac44d184
+   doc/timewarp-ghost-v7.md
+   doc/timewarp-ghost-camera-v8.md
+   include/susamune/ghost_teaching.h
+   include/susamune/ghost_storage.h
+   scripts/test_ghost_format.py
+   scripts/validate_ghost.py
+   Do not treat passing format validation as a clean-run or gameplay-verification
+   guarantee. The stale prose size values in that historical PR33 snapshot are
+   superseded by answer 1 above.
+
+8. Keep compatible V3-V9 downloads available. Older versions simply lack the
+   corresponding input/FLUDD/camera/RNG information; preserve those limitations.
+
+9. Leave download counting unchanged for now. Ranking changes are outside the
+   initial client integration; browsing must not increment counters.
+
+10. We are investigating native TLS 1.2 with ECDHE/AES-GCM and proper certificate
+    verification. A compact ARM build appears feasible, but native transport,
+    memory ownership, entropy and Wii handshake testing are unfinished. Do not
+    build or downgrade to a plaintext credential relay on our behalf.
+
+11. Moonshine Wii is an appropriate client name. The initial UI can use the
+    short approval URL and user code. A QR code is optional, not a requirement
+    for the device grant or server deployment.
+
+12. Use header metadata as the initial default. File TAS flags are stronger
+    evidence than a name prefix. Keep uploader declarations separate and never
+    let either clear a file's assisted/TAS flags. Absence of a prefix or flag
+    must not be advertised as verified clean.
+
+No account linking or upload was attempted during these public-path checks.

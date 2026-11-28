@@ -25,9 +25,10 @@ IMPORTANT DETAILS
 - Use the matching game REGION, compatible Moonshine build, and the same
   launcher/game setup. This does not convert PAL states to JP or US.
 - The helper checks file structure and all three integrity checksums. It
-  also checks snapshot-18 metadata, including the region's layout, internal
-  identity, memory ranges and resource ownership fingerprint. Older snapshot
-  versions need the helper and Moonshine build supplied with those versions.
+  also checks snapshot 18 and 19 metadata, including the region's layout,
+  internal identity, memory ranges and resource ownership fingerprint.
+  Use a Moonshine build that supports the file's snapshot version.
+  Snapshot 19 files must come from Moonshine's portable state export.
   It cannot prove that your console has the same live resource layout. Moonshine
   still checks the build, region, settings, stage, heap and resource owners.
   If a load is refused, keep the error and ask the sender about their setup.

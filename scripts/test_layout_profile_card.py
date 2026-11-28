@@ -33,6 +33,11 @@ enum{INIT_READY=1};int sInitResult=INIT_READY;
 void OSLockMutex(OSMutex*m){if(m->held)mutexErrors++;m->held=true;}
 void OSUnlockMutex(OSMutex*m){if(!m->held)mutexErrors++;m->held=false;}
 bool OSTryLockMutex(OSMutex*m){if(managerLocked||m->held)return false;m->held=true;return true;}
+namespace DolphinFiles {
+bool pending(){return false;}
+void fail(s32){++mutexErrors;}
+void perform(void*){++mutexErrors;}
+}
 s32 writeRecordLocked(){configWrites++;return 0;}
 u32 errorCode(s32 r){return r<0?(u32)-r:(u32)r;}
 bool newer(u32 a,u32 b){return (s32)(a-b)>0;}
@@ -125,6 +130,15 @@ API u32 upgraded(){
  for(u32 i=0;i<sizeof(expected);++i)
   if(((u8*)&expected)[i]!=((u8*)&mailbox.file.layout.practiceDisplays)[i])return 0;
  return 1;
+}
+API void legacyV2(u32 slot){
+ MoonshineLayoutFile*r=(MoonshineLayoutFile*)card[slot];
+ r->version=2;r->bytes=MOONSHINE_LAYOUT_V2_FILE_SIZE;
+ r->layout.practiceDisplays.entries[1].x=143;r->checksum=MoonshineLayoutChecksum(r);
+}
+API u32 upgradedV2(){
+ return mailbox.file.version==MOONSHINE_LAYOUT_VERSION && MoonshineLayoutValid(&mailbox.file) &&
+        mailbox.file.layout.practiceDisplays.entries[1].x==143 && mailbox.file.layout.extraHud.magic==0;
 }
 API void legacyRequest(){mailbox.file.version=1;mailbox.file.bytes=MOONSHINE_LAYOUT_V1_FILE_SIZE;mailbox.file.checksum=MoonshineLayoutChecksum(&mailbox.file);}
 API void oldMailbox(){mailbox.version=1;}
@@ -237,6 +251,14 @@ class LayoutProfileCardTests(unittest.TestCase):
                 self.assertEqual(self.lib.generation(1), 1)
                 self.assertEqual(self.command(3, 1), 0)
                 self.assertEqual(C.c_ubyte.from_address(self.lib.payload()).value, 33)
+
+    def test_v2_card_ignores_recycled_sector_tail_on_upgrade(self):
+        self.lib.legacy(0, 1)
+        self.lib.legacyV2(0)
+        self.lib.reboot()
+        self.assertEqual(self.command(1), 0)
+        self.assertEqual(self.command(3, 0), 0)
+        self.assertTrue(self.lib.upgradedV2())
 
     def test_corrupt_latest_falls_back_and_stale_request_rejects(self):
         self.save(value=11)

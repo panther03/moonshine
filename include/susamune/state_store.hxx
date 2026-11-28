@@ -18,6 +18,26 @@ struct Store {
     unsigned int magic, pending, sealed, pin;
 };
 
+// Published slots may use only pool banks. The temporary write root may use
+// staging, so exclude it and its transaction before borrowing the physical pool.
+class PoolReadScope {
+    Store &store;
+    const TWStageMemory *original;
+    TWStageMemory view;
+    bool granted;
+public:
+    PoolReadScope(Store &s,bool poolOnly):store(s),original(nullptr),view{},granted(!poolOnly) {
+        if(!poolOnly || !s.memory || s.pending || s.pin)return;
+        view=*s.memory;view.size=0;
+        if(!TWSLayout(&view))return;
+        original=s.memory;s.memory=&view;granted=true;
+    }
+    ~PoolReadScope(){if(original)store.memory=original;}
+    explicit operator bool() const{return granted;}
+    PoolReadScope(const PoolReadScope &)=delete;
+    PoolReadScope &operator=(const PoolReadScope &)=delete;
+};
+
 // Initialize only an unoccupied, exclusively owned map. No legacy migration.
 bool init(Store &store, const TWStageMemory &memory, unsigned int epoch,
           void *nativeScratch = nullptr, unsigned int nativeBytes = 0);
@@ -31,6 +51,9 @@ StateCodec::Result produceQuick(Store &store, void *workspace, unsigned int work
                                StateCodec::ZeroRange zero = {});
 StateCodec::Result produceDeflate(Store &store, void *workspace, unsigned int workspaceBytes,
     const StateCodec::ReadSpan *source, unsigned int sourceCount, bool compact,
+    StateCodec::ZeroRange zero = {});
+StateCodec::Result produceDenseDeflate(Store &store, void *workspace, unsigned int workspaceBytes,
+    const StateCodec::ReadSpan *source, unsigned int sourceCount, unsigned int ordinaryPacked,
     StateCodec::ZeroRange zero = {});
 // Begin the replacement first. This keeps its old root pinned during both
 // measurement and writing; allocation occurs between those two borrows.

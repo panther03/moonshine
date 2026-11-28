@@ -1,4 +1,4 @@
-"""Exercise the production 3DP draw scope, timing input and retail ownership."""
+"""Exercise the production precision draw scope, timing input and retail ownership."""
 import ctypes
 from pathlib import Path
 import re
@@ -40,7 +40,11 @@ struct TMarDirector {bool _260;TGCConsole2*mGCConsole;};TMarDirector*gpMarDirect
 namespace RetailInput {bool matches=true;TMarDirector*stageDirector(){return matches?gpMarDirector:nullptr;}}
 namespace PracticeSession {bool held;bool paused(){return held;}}
 enum {SETTING_TIMER_SUNSHINE_VISIBILITY,SETTING_NATIVE_TIMER_DECIMAL_SEPARATOR};
-struct Settings {u8 visibility,separator;u8 get(int id){return id==SETTING_TIMER_SUNSHINE_VISIBILITY?visibility:separator;}}gSettings;
+struct Settings {
+ u8 visibility,separator;bool twoDecimals;
+ u8 get(int id){return id==SETTING_TIMER_SUNSHINE_VISIBILITY?visibility:separator;}
+ bool twoDecimalTimers()const{return twoDecimals;}
+}gSettings;
 struct Style {u8 scale;};struct Extras {Style style;const Style&nativeTimerStyle(){return style;}}gCreationExtras;
 constexpr int kSectionHistoryCount=16;
 ''' + structs + r'''
@@ -67,7 +71,7 @@ void reset(){
  table[8]=(void*)draw;table[10]=(void*)matrix;
  screen.panes=panes;console.mMainScreen=&screen;console.mIsTimerMoving=false;
  director={true,&console};gpMarDirector=&director;RetailInput::matches=true;
- gQFTTimer={0,-1,false,false,true};gSettings.visibility=0;gSettings.separator=0;PracticeSession::held=false;gCreationExtras.style.scale=100;
+ gQFTTimer={0,-1,false,false,true};gSettings={};PracticeSession::held=false;gCreationExtras.style.scale=100;
  for(unsigned i=0;i<10;++i){numbers[i].digit=i;console.numbers[i]=numbers+i;}
  for(unsigned i=0;i<11;++i){panes[i].vtable=table;panes[i].mIsVisible=true;panes[i].mTypeMagic=i<2?'PAN1':'PIC1';
   panes[i].mTag=i==0?'\0t_0':i==1?'\0t_1':i<8?'t_n1'+i-2:'t_c1'+i-8;
@@ -108,6 +112,24 @@ extern "C" __declspec(dllexport) int scoped(int scale,int transform){
  for(unsigned i:{0u,1u,7u})if(panes[i].mClipRect.mX2!=3)return 7;
  return 0;
 }
+extern "C" __declspec(dllexport) unsigned shortScope(int qf){
+ reset();gQFTTimer.qf=qf;gSettings.twoDecimals=true;
+ // No expanded digit means no need to inspect the pair's spacing.
+ panes[7].mRect.mX1=panes[6].mRect.mX1;
+ if(qf==19)console.numbers[8]=nullptr;
+ NativeHudPrecision::capture(false);
+ if(!NativeHudPrecision::beginDraw(&screen)||NativeHudPrecision::normalDigits()!=6||
+    NativeHudPrecision::beginDraw(&screen))return 0xffffffff;
+ unsigned result=0;
+ for(unsigned i=0;i<6;++i)result=result*10+panes[i+2].mTextures[0]->digit;
+ for(unsigned i=0;i<8;++i)
+  if(panes[i].vtable!=table||panes[i].mClipRect.mX2!=3)return 0xffffffff;
+ ((void(*)(J2DPicture*,int,int,Mtx*))panes[7].vtable[8])(panes+7,0,0,nullptr);
+ if(calls!=1||extraPass[0])return 0xffffffff;
+ NativeHudPrecision::endDraw();
+ for(unsigned i=0;i<6;++i)if(panes[i+2].mTextures[0]!=original+i)return 0xffffffff;
+ return result;
+}
 extern "C" __declspec(dllexport) int admission(int test){
  reset();gQFTTimer.qf=20;gSettings.separator=1;
  if(test==0)gQFTTimer.owned=true;
@@ -139,8 +161,9 @@ extern "C" __declspec(dllexport) int loading(int test){
  if(!NativeHudPrecision::beginDraw(&screen))return 3;
  NativeHudPrecision::endDraw();return 0;
 }
-extern "C" __declspec(dllexport) int separator(int option,int scale,int rotated,int fault){
- reset();gSettings.separator=option;gQFTTimer.qf=4;gCreationExtras.style.scale=scale;
+extern "C" __declspec(dllexport) int separator(int option,int scale,int rotated,int fault,int twoDecimals){
+ reset();gSettings.separator=option;gSettings.twoDecimals=twoDecimals;
+ gQFTTimer.qf=4;gCreationExtras.style.scale=scale;
  J2DPicture&p=panes[9];p.mRect={131,-33,149,3};
  if(fault==1)p.mTag=0;
  if(fault==2)p.mTextureCount=0;
@@ -186,6 +209,7 @@ extern "C" __declspec(dllexport) unsigned clock(int test){
         cls.dll = ctypes.CDLL(str(dll))
         cls.dll.digits.restype = ctypes.c_uint
         cls.dll.clock.restype = ctypes.c_uint
+        cls.dll.shortScope.restype = ctypes.c_uint
         cls.addClassCleanup(lambda: ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(cls.dll._handle)))
 
     def test_all_digits_use_truncated_qf_precision_with_minute_carries_and_cap(self):
@@ -198,6 +222,11 @@ extern "C" __declspec(dllexport) unsigned clock(int test){
         for scale in (50, 75, 100, 125, 200):
             for transform in (0, 1):
                 self.assertEqual(self.dll.scoped(scale, transform), 0, (scale, transform))
+
+    def test_two_decimals_drop_the_thousandths_glyph_without_borrowing_scissors(self):
+        for qf in (-1, 0, 1, 2, 4, 19, 119, 120, 7192, 7193, 719281):
+            with self.subTest(qf=qf):
+                self.assertEqual(self.dll.shortScope(qf), self.dll.digits(qf) // 10)
 
     def test_native_running_and_finished_races_stay_2dp_and_failed_admission_is_inert(self):
         for case in range(9):
@@ -212,12 +241,14 @@ extern "C" __declspec(dllexport) unsigned clock(int test){
             self.assertEqual(self.dll.loading(case), 0, case)
 
     def test_decimal_uses_lower_native_dot_and_restores_geometry_binding_and_transforms(self):
-        for option in (0, 1):
-            for scale in (50, 100, 200):
-                for rotated in (0, 1):
-                    for fault in range(6):
-                        with self.subTest(option=option, scale=scale, rotated=rotated, fault=fault):
-                            self.assertEqual(self.dll.separator(option, scale, rotated, fault), 0)
+        for two_decimals in (0, 1):
+            for option in (0, 1):
+                for scale in (50, 100, 200):
+                    for rotated in (0, 1):
+                        for fault in range(6):
+                            args = (option, scale, rotated, fault, two_decimals)
+                            with self.subTest(args=args):
+                                self.assertEqual(self.dll.separator(*args), 0)
 
 
 if __name__ == "__main__":

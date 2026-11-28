@@ -100,6 +100,9 @@ public:
                              int color) const;
     void drawRolloutDisplay(Menu *menu, const char *message, int color) const;
     void drawDustDisplay(Menu *menu, const char *message, int color) const;
+    void drawSwimDisplay(Menu *menu, const char *message, int color) const {
+        drawPracticeDisplay(menu, message, SUSAMUNE_PRACTICE_DISPLAY_COUNT, color);
+    }
     void drawPracticeDisplay(Menu *menu, const char *message, unsigned display,
                              int color) const;
     void drawToast(Menu *menu, const char *message) const;

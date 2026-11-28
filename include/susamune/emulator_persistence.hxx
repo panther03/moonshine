@@ -31,6 +31,15 @@ SusamuneCfg *lock();
 void unlock();
 u32 commit();
 
+struct Progress {
+    u8 achievements[SUSAMUNE_PROGRESS_ACHIEVEMENT_BYTES];
+    u32 stats[SUSAMUNE_PROGRESS_REGION_COUNT][SUSAMUNE_PROGRESS_STAT_COUNT];
+};
+
+// Shares the settings journal; updating progress does not stage live settings.
+Progress *lockProgress();
+u32 commitProgress();
+
 SaveResult poll(u32 ticket, u32 *error);
 bool needsInitialSave();
 u32 initError();

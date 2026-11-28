@@ -49,7 +49,7 @@ class LiveRaceWireTests(unittest.TestCase):
                 lib.decode.argtypes = [C.c_void_p, C.c_uint, C.c_void_p, C.c_void_p]
                 lib.after.argtypes = [C.c_uint, C.c_uint]
                 for region in range(3):
-                    header = struct.pack('>IHBBHHIIII4B', 0x4d535231, 7, 3, 0, 56, 0,
+                    header = struct.pack('>IHBBHHIIII4B', 0x4d535231, 8, 3, 0, 56, 0,
                         0xfffffffe, 0x12345678, 0x9abcdef0, 7, region, 1, 1, 0)
                     pose = struct.pack('>4BIIiii4HIBBH', 7, 2, 6, 3, 0xfffffff0, 19,
                         -8000000, 17, 8000000, 65535, 335, 4095, 0xbeef,
@@ -73,7 +73,7 @@ class LiveRaceWireTests(unittest.TestCase):
                 for length in (0, 47, 49, 55, 57):
                     self.assertEqual(lib.compact(pose, length, compact), 0)
                 invalid = [packet[:n] for n in range(88)] + [packet + b'\0']
-                for offset, value in [(0, 0), (5, 1), (7, 1), (9, 55), (10, 1),
+                for offset, value in [(0, 0), (5, 7), (7, 1), (9, 55), (10, 1),
                         (28, 3), (29, 0), (30, 4), (31, 1), (70, 1),
                         (68, 6), (69, 2), (72, 0x81), (79, 1), (80, 0x80), (81, 0xff)]:
                     altered = bytearray(packet)

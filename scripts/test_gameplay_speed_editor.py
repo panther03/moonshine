@@ -24,7 +24,7 @@ class SpeedEditorTests(unittest.TestCase):
         (stubs / "susamune/menu.hxx").write_text('''
 #pragma once
 #include "Dolphin/types.h"
-namespace JUtility { struct TColor { TColor(int,int,int,int) {} }; }
+#include "JSystem/JUtility/JUTColor.hxx"
 class Menu {
 public:
     unsigned errors;
@@ -57,6 +57,14 @@ public:
     static Status mPadStatus[4];
 };
 ''')
+        (stubs / "susamune/ghost_comparison_native.hxx").write_text('''
+#pragma once
+namespace GhostComparisonNative {
+inline bool displaying() { return false; }
+inline unsigned speed(bool) { return 100; }
+inline bool setSpeed(unsigned, bool) { return false; }
+}
+''')
         wrapper = folder / "wrapper.cpp"
         wrapper.write_text('''
 #include "susamune/menu.hxx"
@@ -67,6 +75,12 @@ public:
 extern "C" int snprintf(char*,size_t,const char*,...){return 0;}
 Settings gSettings;
 JUTGamePad::Status JUTGamePad::mPadStatus[4];
+#include "susamune/menu_theme.hxx"
+namespace MenuTheme {
+void panel(Menu *, int, int, int, int, const char *, MenuThemeAssets::Asset) {}
+void selection(Menu *, int, int, int, int, bool) {}
+JUtility::TColor textColor(bool) { return {0,0,0,0}; }
+}
 Menu menu;
 static int owners[2];
 static unsigned number, numberResult;
@@ -115,9 +129,13 @@ extern "C" __declspec(dllexport) void cancel(unsigned owner) {
 extern "C" size_t strlen(const char *s){size_t n=0;while(s[n])++n;return n;}
 namespace ILing {void formatTime(s32,char*,unsigned){}}
 namespace StageTargets {void set(int,s32){}}
+namespace StageLoader {
+void customPlaylistName(int, char *, unsigned) {}
+bool renameCustomPlaylist(int, const char *) { return false; }
+}
 class StreakFixture { public:
- enum Editor {EDIT_NONE,EDIT_FINISHES,EDIT_TARGET};
- u16 mGoal; s32 mTargetQf; int mStreakEntry;char mText[32];u8 mTextLength,mTextCursor,mTextPage;
+ enum Editor {EDIT_NONE,EDIT_FINISHES,EDIT_TARGET,EDIT_PLAYLIST_NAME};
+ u16 mGoal; s32 mTargetQf; int mStreakEntry,mCustomSlot;char mText[32];u8 mTextLength,mTextCursor,mTextPage;
  bool mTextUpper;RawPromptInput mTextInput;Editor mEditor;
  static u16 keyboardMask(){return 0;}static bool parseTarget(const char*,s32*){return false;}
  void updateTimeKeyboard(u16){}

@@ -3,6 +3,8 @@
 namespace GhostTraceInitialFlags {
 namespace {
 
+constexpr unsigned kGameIntsOffset = 0x0d0;
+
 int readInt(const unsigned char* p) {
     const unsigned value = static_cast<unsigned>(p[0]) << 24 |
         static_cast<unsigned>(p[1]) << 16 | static_cast<unsigned>(p[2]) << 8 | p[3];
@@ -75,11 +77,19 @@ bool decode(Snapshot& out, const unsigned char* image, unsigned bytes, unsigned 
     decodeBools(candidate.cardBools, image, kCardBits);
     decodeInts(candidate.cardInts, image + 0x078, 21);
     decodeBools(candidate.gameBools, image + 0x0cc, kGameBits);
-    decodeInts(candidate.gameInts, image + 0x0d0, 5);
+    decodeInts(candidate.gameInts, image + kGameIntsOffset, 5);
     decodeBools(candidate.stageBools, image + 0x0e4, kStageBits);
     decodeInts(candidate.stageInts, image + 0x0f4, 100);
     if (!validate(candidate, scenarioCount)) return false;
     out = candidate;
+    return true;
+}
+
+bool parentEpisode(int& out, const unsigned char* image, unsigned bytes) {
+    if (!image || bytes != kImageBytes) return false;
+    const int variant = readInt(image + kGameIntsOffset + 3 * sizeof(int));
+    if (static_cast<unsigned>(variant) > 255u) return false;
+    out = variant;
     return true;
 }
 

@@ -7,7 +7,7 @@ static MenuButtonEdges sMenuButtons;
 class MenuSoundsDisplayTab final : public MenuTab {
 public:
     explicit MenuSoundsDisplayTab(NestedMenuTab *parent)
-        : mParent(parent), mTopRow(0), mEditingBackground(false), mPreviousButtons(0) {}
+        : mParent(parent), mTopRow(0), mEditingBackground(false) {}
     const char *title() const override { return mParent->title(); }
     bool grabsInput() const override { return mEditingBackground || mParent->grabsInput(); }
     bool suppressesBinds() const override { return mEditingBackground || mParent->suppressesBinds(); }
@@ -79,7 +79,6 @@ public:
     NestedMenuTab *mParent;
     u8 mTopRow;
     bool mEditingBackground;
-    u16 mPreviousButtons;
 };
 static_assert(sizeof(MenuSoundsDisplayTab) <= sizeof(sMenuRuntime.soundDisplay),
               "menu sound controls exceed the existing runtime window");
@@ -164,17 +163,17 @@ void Menu::updateWithSounds(TMarioGamePad *pad) {
     const u16 held = JUTGamePad::mPadStatus[0].mButton;
     sMenuButtons.sample(held);
     const u16 pressed = sMenuButtons.pressed;
-    display->mPreviousButtons = held;
     if (!mShown || searchActive() || mTabs[mCurTab]->grabsInput()) sMenuButtons.deferred = 0;
-    const bool recording = gBinds.recording();
     const bool wasShown = mShown;
-    const u32 before = soundState();
     const u32 directions = TMarioGamePad::CSTICK_UP | TMarioGamePad::CSTICK_DOWN |
                            TMarioGamePad::CSTICK_LEFT | TMarioGamePad::CSTICK_RIGHT;
     const bool navigation = (pad->mButtons.mInput & directions) ||
         (pad->mButtons.mRapidInput & (TMarioGamePad::L | TMarioGamePad::R)) ||
         (pressed & (JUTGamePad::DPAD_UP | JUTGamePad::DPAD_DOWN |
                     JUTGamePad::DPAD_LEFT | JUTGamePad::DPAD_RIGHT));
+    const bool audibleAction = (pressed || navigation) && !gBinds.recording();
+    const bool wasEnabled = audibleAction && gSettings.getBool(SETTING_MENU_SOUNDS);
+    const u32 before = wasEnabled ? soundState() : 0;
     // Retail repeat/edge fields may survive a frozen director. Menu actions
     // use one physical edge, while directional scrolling keeps its repeat.
     const u32 buttons = JUTGamePad::A | JUTGamePad::B | JUTGamePad::X | JUTGamePad::Y |
@@ -185,6 +184,7 @@ void Menu::updateWithSounds(TMarioGamePad *pad) {
     update(pad);
     pad->mButtons.mFrameInput = frame;
     pad->mButtons.mRapidInput = rapid;
-    MenuSounds::play(MenuSounds::choose({wasShown, mShown, before != soundState(),
-        navigation, gSettings.getBool(SETTING_MENU_SOUNDS), recording, pressed}));
+    if (audibleAction && gSettings.getBool(SETTING_MENU_SOUNDS))
+        MenuSounds::play(MenuSounds::choose({wasShown, mShown, !wasEnabled || before != soundState(),
+            navigation, true, false, pressed}));
 }

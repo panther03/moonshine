@@ -79,11 +79,11 @@ extern "C" __declspec(dllexport) unsigned run(unsigned mode,unsigned enabled,
         cls.lib.run.argtypes = [ctypes.c_uint] * 5
         cls.lib.run.restype = ctypes.c_uint
 
-    def test_only_enabled_ordinary_ram_uses_experimental_backend(self):
+    def test_all_ordinary_ram_loads_use_trusted_boot_local_backend(self):
         for mode in (0, 1, 2):
             for enabled in (0, 1):
                 for durable in (0, 1):
-                    expected = 0x10 if mode != 0 and enabled and not durable else 1
+                    expected = 0x10 if mode != 0 and not durable else 1
                     self.assertEqual(self.lib.run(mode, enabled, durable, 0, 0), 0x10000 | expected)
 
     def test_selected_sd_keeps_its_checked_import_path(self):

@@ -8,6 +8,7 @@
 #include "SMS/Camera/CubeMapTool.hxx"
 #include "SMS/Camera/PolarSubCamera.hxx"
 #include "SMS/MapObj/MapObjHide.hxx"
+#include "SMS/Player/Mario.hxx"
 #include "SMS/Strategic/Strategy.hxx"
 #include "SMS/System/Application.hxx"
 #include "SMS/System/MarDirector.hxx"
@@ -22,6 +23,10 @@
 #include "susamune/ghost_camera.hxx"
 #include "susamune/creation_extras.hxx"
 #include "susamune/settings.hxx"
+
+extern "C" u8 loadZoneDemoVTable[] asm("__vt__16TMapObjStartDemo");
+extern "C" u8 loadZoneExitVTable[] asm("__vt__18TMapObjChangeStage");
+extern "C" u8 loadZoneHipDropVTable[] asm("__vt__25TMapObjChangeStageHipDrop");
 
 namespace PracticeVisuals {
 namespace {
@@ -201,10 +206,9 @@ void fillCylinder(Menu *menu, const s16 *lower, const s16 *upper,
     }
 }
 
-void drawCylinder(Menu *menu, const Projection &projection,
-                  const THitActor *actor, u8 mode, u8 target) {
-    if (!validVolume(actor, target)) return;
-
+__attribute__((noinline))
+void drawCylinder(Menu *menu, const Projection &projection, const TVec3f &base,
+                  f32 radius, f32 height, u8 mode, const JUtility::TColor &line) {
     static const s8 kCircle[16] = {
         100, 0, 71, 71, 0, 100, -71, 71,
         -100, 0, -71, -71, 0, -100, 71, -71,
@@ -220,14 +224,11 @@ void drawCylinder(Menu *menu, const Projection &projection,
     int minY = kScreenHeight;
     int maxY = 0;
     for (int i = 0; i < 8; ++i) {
-        TVec3f p(actor->mTranslation.x +
-                     actor->mReceiveRadius * kCircle[i * 2] * 0.01f,
-                 actor->mTranslation.y,
-                 actor->mTranslation.z +
-                     actor->mReceiveRadius * kCircle[i * 2 + 1] * 0.01f);
+        TVec3f p(base.x + radius * kCircle[i * 2] * 0.01f, base.y,
+                 base.z + radius * kCircle[i * 2 + 1] * 0.01f);
         lowerValid[i] =
             projection.point(p, &lower[i * 2], &lower[i * 2 + 1]);
-        p.y += actor->mReceiveHeight;
+        p.y += height;
         upperValid[i] =
             projection.point(p, &upper[i * 2], &upper[i * 2 + 1]);
         allValid = allValid && lowerValid[i] && upperValid[i];
@@ -253,7 +254,6 @@ void drawCylinder(Menu *menu, const Projection &projection,
     }
     fillSafe = fillSafe && maxX - minX <= 400 && maxY - minY <= 360;
 
-    const JUtility::TColor line(35, 255, 120, 235);
     if (allValid) {
         if (fillSafe && mode == HURTBOX_TRANSPARENT)
             fillCylinder(menu, lower, upper,
@@ -288,8 +288,35 @@ void drawGroupHurtboxes(Menu *menu, const Projection &projection,
     for (JGadget::TList_pointer_void::iterator it =
              group->mViewObjList.begin();
          it != group->mViewObjList.end(); ++it) {
-        drawCylinder(menu, projection, static_cast<THitActor *>(*it), mode,
-                     target);
+        const THitActor *actor = static_cast<const THitActor *>(*it);
+        if (validVolume(actor, target))
+            drawCylinder(menu, projection, actor->mTranslation,
+                         actor->mReceiveRadius, actor->mReceiveHeight,
+                         mode, JUtility::TColor(35, 255, 120, 235));
+    }
+}
+
+void drawLoadZones(Menu *menu, const Projection &projection, TIdxGroupObj *group) {
+    if (!group || !gpMarioOriginal) return;
+    const TMario *mario = gpMarioOriginal;
+    for (auto it = group->mViewObjList.begin(); it != group->mViewObjList.end(); ++it) {
+        const THitActor *zone = static_cast<const THitActor *>(*it);
+        if (!zone) continue;
+        const u32 vtable = *reinterpret_cast<const u32 *>(zone);
+        if (vtable != reinterpret_cast<u32>(loadZoneDemoVTable) &&
+            vtable != reinterpret_cast<u32>(loadZoneExitVTable) &&
+            vtable != reinterpret_cast<u32>(loadZoneHipDropVTable)) continue;
+        if (zone->mObjectType & kNoCollision) continue;
+        // Retail hit registration overlaps the two actors' cylinders.
+        if (!(zone->mAttackRadius > 0.0f && zone->mAttackHeight > 0.0f)) continue;
+        const f32 radius = zone->mAttackRadius + mario->mReceiveRadius;
+        const f32 height = zone->mAttackHeight + mario->mReceiveHeight;
+        if (!(radius > 0.0f && radius < 50000.0f && height > 0.0f && height < 50000.0f))
+            continue;
+        TVec3f base = zone->mTranslation;
+        base.y -= mario->mReceiveHeight;
+        drawCylinder(menu, projection, base, radius, height,
+                     HURTBOX_WIREFRAME, JUtility::TColor(255, 203, 62, 235));
     }
 }
 
@@ -664,7 +691,8 @@ PaneShift shiftPinnaTimerPanel(J2DScreen *screen) {
 void update() {
     if (gSettings.get(SETTING_PINNA_HIDDEN_ITEMS) != HIDDEN_ITEMS_OFF ||
         gSettings.get(SETTING_ENEMY_HURTBOXES) != HURTBOX_OFF ||
-        gSettings.getBool(SETTING_RICCO_RACE_CHECKPOINTS)) {
+        gSettings.getBool(SETTING_RICCO_RACE_CHECKPOINTS) ||
+        gSettings.overlayEnabled(SETTING_LOAD_ZONE_VIEWER)) {
         ILing::invalidateForAssist();
     }
 }
@@ -696,8 +724,9 @@ void draw(Menu *menu) {
     const u8 hiddenMode = gSettings.get(SETTING_PINNA_HIDDEN_ITEMS);
     const bool checkpoints =
         gSettings.getBool(SETTING_RICCO_RACE_CHECKPOINTS);
+    const bool loadZones = gSettings.overlayEnabled(SETTING_LOAD_ZONE_VIEWER);
     if (hurtboxMode == HURTBOX_OFF && hiddenMode == HIDDEN_ITEMS_OFF &&
-        !checkpoints) {
+        !checkpoints && !loadZones) {
         return;
     }
 
@@ -717,6 +746,10 @@ void draw(Menu *menu) {
         drawHiddenItems(menu, projection, hiddenMode,
                         gSettings.getBool(SETTING_HIDDEN_ITEM_LABELS));
     if (checkpoints) drawRiccoCheckpoints(menu, projection);
+    if (loadZones) {
+        drawLoadZones(menu, projection, gpStrategy->mObjectGroup);
+        drawLoadZones(menu, projection, gpStrategy->mMapGroup);
+    }
 }
 
 }  // namespace PracticeVisuals

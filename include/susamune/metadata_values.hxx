@@ -8,8 +8,9 @@ struct Extra {
     u16 floor;
     bool moving, ground, fludd;
 };
-Extra read(const TMario *, u32 quarterFrame);
+// Bits follow the field order used by label() and format().
+Extra read(const TMario *, u32 quarterFrame, unsigned visible = 0xffu);
 void reset();
-void format(char *, u32, unsigned field, const Extra &);
+void format(char *, u32, unsigned field, const Extra &, int precision = -1);
 const char *label(unsigned field, bool longLabel);
 }

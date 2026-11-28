@@ -28,6 +28,9 @@ class HudPreviewTests(unittest.TestCase):
         code = r'''
 #include "susamune/susamune_cfg.h"
 typedef unsigned char u8;typedef unsigned short u16;typedef unsigned u32;
+alignas(32) static u8 menuWindow[SUSAMUNE_MENU_RUNTIME_SIZE + 32];
+#undef SUSAMUNE_HUD_PREVIEW_GEOMETRY_PPC_BASE
+#define SUSAMUNE_HUD_PREVIEW_GEOMETRY_PPC_BASE (menuWindow + SUSAMUNE_HUD_PREVIEW_MENU_OFFSET)
 extern "C" void*memset(void*p,int v,unsigned long long n){u8*b=(u8*)p;while(n--)*b++=(u8)v;return p;}
 extern "C" void*memcpy(void*d,const void*s,unsigned long long n){u8*a=(u8*)d;const u8*b=(const u8*)s;while(n--)*a++=*b++;return d;}
 struct JUTRect {int mX1,mY1,mX2,mY2;};
@@ -52,6 +55,14 @@ static u8 before[sizeof(screen)+sizeof(children)+sizeof(ancestors)+sizeof(timer)
 static bool equal(const void*a,const void*b,unsigned n){const u8*x=(const u8*)a,*y=(const u8*)b;while(n--)if(*x++!=*y++)return false;return true;}
 static void link(J2DPane&parent,J2DPane&child){child.mPtrLink.mItemPtr=&child;child.mPtrLink.mParentList=&parent.mChildrenList;
  child.mPtrLink.mNextLink=parent.mChildrenList.mFirst;parent.mChildrenList.mFirst=&child.mPtrLink;}
+extern "C" __declspec(dllexport) int geometryWindow(){
+ memset(menuWindow,0xa7,sizeof(menuWindow));
+ for(unsigned i=0;i<kMaxPanes;++i)memset(geometryAt(i),i,sizeof(Geometry));
+ for(unsigned i=0;i<kMaxPanes;++i)for(u8 byte:geometryAt(i))if(byte!=i)return 0;
+ for(unsigned n=0;n<SUSAMUNE_HUD_PREVIEW_MENU_OFFSET;++n)if(menuWindow[n]!=0xa7)return 0;
+ for(unsigned n=SUSAMUNE_MENU_RUNTIME_SIZE;n<sizeof(menuWindow);++n)if(menuWindow[n]!=0xa7)return 0;
+ return 1;
+}
 extern "C" __declspec(dllexport) unsigned redOffset(unsigned which){return which?kCounters[1].last:kCounters[1].root;}
 extern "C" __declspec(dllexport) int run(unsigned color,unsigned fault,unsigned depth,unsigned timerVisible){
  memset(&screen,0,sizeof(screen));memset(children,0,sizeof(children));memset(ancestors,0,sizeof(ancestors));memset(&timer,0,sizeof(timer));
@@ -113,6 +124,10 @@ extern "C" __declspec(dllexport) int run(unsigned color,unsigned fault,unsigned 
             dll = ctypes.CDLL(str(library))
             cls.dlls.append(dll)
             cls.addClassCleanup(lambda dll=dll: ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(dll._handle)))
+
+    def test_geometry_preserves_debug_tabs_and_the_next_window(self):
+        for lib in self.dlls:
+            self.assertEqual(lib.geometryWindow(), 1)
 
     def test_hidden_counters_and_life_text_use_actual_bounds_then_restore_every_byte(self):
         for dll in self.dlls:

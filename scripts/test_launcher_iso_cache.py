@@ -34,6 +34,7 @@ extern "C" void *memset(void*d,int c,__SIZE_TYPE__ n){u8*a=(u8*)d;while(n--)*a++
 #define FA_READ 1
 #define FA_OPEN_EXISTING 0
 #define FR_OK 0
+#define NULL nullptr
 alignas(32) static u8 memory[CACHE_SIZE+64],scratch[0x80000+64],extraMemory[0x180000+128];
 #ifdef TEST_EXTRA_CACHE
 #if TEST_EXTRA_CACHE == 2
@@ -81,8 +82,9 @@ static void ConfigSetMemcardBlocks(u32){++configWrites;}
 static u32 GCNCard_GetTotalSize(){return memCard[0].size+memCard[1].size;}
 static u32 reads,bytesRead,lastReadSize,lastReturned,overruns,lastDestination;
 static u64 lastReadOffset;
+static u32 shortReads;
 static u8 sample(u64 address){return (u8)(address^(address>>8)^(address>>16)^(address>>32));}
-static void ISOReadDirect(void*dst,u32 length,u64 offset){
+static bool ISOReadDirect(void*dst,u32 length,u64 offset){
  ++reads;bytesRead+=length;lastReadSize=length;lastReadOffset=offset;
  lastDestination=(u32)((u8*)dst-CACHE_START);
  u8*out=(u8*)dst;
@@ -91,9 +93,12 @@ static void ISOReadDirect(void*dst,u32 length,u64 offset){
  bool inExtra=(out>=extraMemory+32&&out<=extraMemory+0x100020&&length<=(u32)(extraMemory+0x100020-out)) ||
  (out>=extraMemory+0x100060&&out<=extraMemory+0x180060&&length<=(u32)(extraMemory+0x180060-out));
  if(inExtra)lastDestination=0x10000000u+(u32)(out-extraMemory);
- if(!inCache&&!inScratch&&!inExtra){++overruns;return;}
- for(u32 i=0;i<length;++i)out[i]=sample(offset+i);
- LastOffset64=offset+length;
+ if(!inCache&&!inScratch&&!inExtra){++overruns;return false;}
+ u32 written=length;
+ if(shortReads){--shortReads;written/=2;}
+ for(u32 i=0;i<written;++i)out[i]=sample(offset+i);
+ LastOffset64=written==length?offset+length:~0ull;
+ return written==length;
 }
 '''
 
@@ -105,7 +110,7 @@ API void reset(u32 cardBytes,u32 cached){
  cacheProof=true;reportedExtra=reportedBanks=0;
  ISOFileOpen=1;CacheInited=TempCacheCount=CacheEntryCount=0;ExtraCacheAdmitted=0;wiiVCInternal=false;
  DCCache=CACHE_START;DCacheLimit=CACHE_SIZE;LastOffset64=~0ull;ISOShift64=0;gameID=0x474D5350u;
- reads=bytesRead=lastReadSize=lastReturned=overruns=0;TRIGame=0;
+ reads=bytesRead=lastReadSize=lastReturned=overruns=shortReads=0;TRIGame=0;
  memCard[0].size=cardBytes;config.Config=1;
  cardReads=cardCloses=shutdowns=configWrites=0;bootStatus=bootError=0;
  if(cached)ISOSetupCache();
@@ -128,9 +133,15 @@ API u32 invalidBank(u32 which){ISOCacheBanks b={};
 }
 API void shift(u64 value){ISOShift64=value;}
 API void sequential(u32 value){LastOffset64=ISOShift64+value;}
+API u32 failAt(u32 offset,u32 length,u32 failures){
+ shortReads=failures;
+ const u8*out=ISORead(&length,offset);lastReturned=length;
+ return out==nullptr && length==0;
+}
+API void failReads(u32 count){shortReads=count;}
 API u32 readAt(u32 offset,u32 length){
  const u8*out=ISORead(&length,offset);lastReturned=length;
- if(overruns)return 0;
+ if(overruns||!out)return 0;
  for(u32 i=0;i<length;++i)if(out[i]!=sample(ISOShift64+offset+i))return 0;
  return 1;
 }
@@ -218,6 +229,25 @@ class LauncherIsoCacheTests(unittest.TestCase):
         before=self.lib.get(0)
         self.read(0x901000,0x1000)
         self.assertEqual(self.lib.get(0),before)
+
+    def test_failed_prefetch_retries_exact_read_without_caching(self):
+        self.lib.reset(0,1)
+        self.lib.sequential(0x900000)
+        self.lib.failReads(1)
+        self.read(0x900000,0x1000)
+        self.assertEqual((self.lib.get(0),self.lib.get(3),self.lib.get(14)),(2,0x1000,0))
+        self.read(0x900000,0x1000)
+        self.assertEqual((self.lib.get(0),self.lib.get(14)),(3,1))
+
+    def test_short_reads_propagate_and_a_later_read_recovers(self):
+        for cached in (0,1):
+            with self.subTest(cached=cached):
+                self.lib.reset(0,cached)
+                self.assertEqual(self.lib.failAt(0x900000,0x1000,1+cached),1)
+                self.assertEqual(self.lib.get(14),0)
+                self.read(0x900000,0x1000)
+                self.assertEqual(self.lib.get(0),2+cached)
+                self.assertEqual(self.lib.get(14),cached)
 
     def test_zero_read_and_metadata_slot_wrap_are_bounded(self):
         self.lib.reset(0,1)
@@ -434,6 +464,156 @@ class InvalidExtraCacheTests(unittest.TestCase):
         for offset in (0x100000,0x300000,0x500000):
             self.read(offset,0x100000)
             self.assertEqual(self.lib.get(17),0x200000)
+
+
+class DiscErrorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        compiler=ROOT/'toolchain/clang++.exe'
+        if not compiler.exists():raise unittest.SkipTest('Bundled Windows compiler required')
+        cls.temp=tempfile.TemporaryDirectory(prefix='moonshine-disc-errors-')
+        cls.addClassCleanup(cls.temp.cleanup)
+        root=ROOT/'launcher/kernel'
+        source=r"""
+using u8=unsigned char;
+using u16=unsigned short;
+using u32=unsigned;
+using s32=int;
+using u64=unsigned long long;
+using UINT=unsigned;
+extern "C" void *memset(void *destination,int value,__SIZE_TYPE__ size){
+    auto *bytes=static_cast<u8*>(destination);
+    while(size--)*bytes++=value;
+    return destination;
+}
+#define FR_OK 0
+#define CISO_HEADER_SIZE 0x8000u
+#define CISO_BLOCK_SIZE 0x200000u
+#define CISO_MAP_SIZE 4u
+#define f_tell(file) ((file)->position)
+static constexpr u32 HW_TIMER=0;
+static bool ISOFileOpen=true,ISO_IsCISO,wiiVCInternal;
+static u64 LastOffset64;
+static u16 ciso_block_map[CISO_MAP_SIZE];
+static u32 USBReadTimer;
+static u32 seekCount,readCount,fault;
+static struct File {u64 position;} GameFile;
+static u32 f_lseek(File *file,u64 offset){
+    ++seekCount;
+    if(fault==1)return 1;
+    file->position=offset-(fault==2?1:0);
+    return FR_OK;
+}
+static u32 f_read(File *file,void *buffer,u32 count,UINT *transferred){
+    ++readCount;
+    *transferred=fault==3?count/2:count;
+    auto *bytes=static_cast<u8*>(buffer);
+    for(u32 i=0;i<*transferred;++i)bytes[i]=0x35+((file->position+i)&0x7f);
+    file->position+=*transferred;
+    return fault==4?1:FR_OK;
+}
+static u32 WDVD_FST_LSeek(u32 offset){return offset;}
+static s32 WDVD_FST_Read(void*,u32 count){return count;}
+static void sync_before_read(void*,u32){}
+static void sync_after_write(void*,u32){}
+static u32 read32(u32 address);
+"""
+        for name in ('static bool ISOSeekFile(','static bool ISOReadFile(','static bool ISOReadDirectRaw('):
+            source+=function_source(root/'ISO.c',name)
+        source+=r"""
+#define DI_ASYNC_PENDING (-1)
+#define DI_ISO_READ_FAILED (-2)
+static struct {u32 result;} DI_CallbackMsg;
+static bool GuestISOReadActive,GuestISOReadFailed,ISOReadError,DI_IRQ;
+static constexpr u32 TRI_NONE=0;
+static u32 RealDiscCMD,RealDiscError,TITLE_ID,TRIGame;
+static constexpr u32 DI_BASE=0,DI_CONTROL=4,DI_STATUS=8,DI_DMA_ADR=12,DI_DMA_LEN=16;
+static constexpr u32 DI_INV_ADR=20,DI_INV_LEN=24,DI_INT=28,HW_IPC_ARMCTRL=32;
+static u32 registers[9];
+static u32 read32(u32 address){return registers[address/4];}
+static void write32(u32 address,u32 value){registers[address/4]=value;}
+static bool ReadSpeed_End(){return true;}
+static void RealDI_Update(){}
+"""
+        for name in ('bool DiscCheckAsync(','void DIInterrupt('):
+            source+=function_source(root/'DI.c',name)
+        source+=r"""
+#define API extern "C" __declspec(dllexport)
+#define CHECK(condition) do{if(!(condition))return __LINE__;}while(0)
+API unsigned filesystemError(unsigned kind){
+    u8 bytes[32]={};
+    LastOffset64=~0ULL;
+    fault=kind;
+    seekCount=readCount=0;
+    CHECK(!ISOReadDirectRaw(bytes,sizeof(bytes),0x1234));
+    CHECK(LastOffset64==~0ULL && seekCount==1);
+    CHECK(readCount==(kind>=3));
+    fault=0;
+    CHECK(ISOReadDirectRaw(bytes,sizeof(bytes),0x1234));
+    CHECK(LastOffset64==0x1254 && seekCount==2 && bytes[0]==0x69 && bytes[31]==0x88);
+    CHECK(ISOReadDirectRaw(bytes,sizeof(bytes),0x1254));
+    CHECK(LastOffset64==0x1274 && seekCount==2);
+    return 0;
+}
+API unsigned cisoError(){
+    u8 bytes[32]={};
+    ISO_IsCISO=true;
+    ciso_block_map[0]=0xffff;
+    ciso_block_map[1]=0;
+    fault=3;
+    CHECK(!ISOReadDirectRaw(bytes,sizeof(bytes),CISO_BLOCK_SIZE-16));
+    CHECK(LastOffset64==~0ULL);
+    fault=0;
+    CHECK(ISOReadDirectRaw(bytes,sizeof(bytes),CISO_BLOCK_SIZE-16));
+    CHECK(bytes[15]==0 && bytes[16]==0x35 && bytes[31]==0x44);
+    ISO_IsCISO=false;
+    return 0;
+}
+API unsigned completesAfterAudioRead(){
+    write32(DI_CONTROL,3);
+    write32(DI_STATUS,0xa);
+    write32(DI_DMA_LEN,32);
+    write32(DI_DMA_ADR,0x1000);
+    GuestISOReadActive=true;
+    DI_IRQ=true;
+    DI_CallbackMsg.result=DI_ASYNC_PENDING;
+    CHECK(!DiscCheckAsync());
+    DI_CallbackMsg.result=DI_ISO_READ_FAILED;
+    CHECK(DiscCheckAsync());
+    DI_CallbackMsg.result=0;
+    CHECK(DiscCheckAsync());
+    DIInterrupt();
+    CHECK(ISOReadError && !DI_IRQ);
+    CHECK(read32(DI_STATUS)==0xe && read32(DI_DMA_ADR)==0x1000 && read32(DI_DMA_LEN)==32);
+    write32(DI_CONTROL,3);
+    write32(DI_STATUS,0xa);
+    DIInterrupt();
+    CHECK(read32(DI_STATUS)==0x1a && read32(DI_DMA_ADR)==0x1020 && read32(DI_DMA_LEN)==0);
+    return 0;
+}
+"""
+        cls.source=source.splitlines()
+        path=Path(cls.temp.name)/'disc.cpp'
+        path.write_text(source,encoding='utf-8')
+        library=path.with_suffix('.dll')
+        subprocess.run([str(compiler),'--target=x86_64-pc-windows-msvc','-shared','-O2',
+                        '-nostdlib','-fno-builtin','-fuse-ld=lld','-Wl,/noentry',str(path),'-o',str(library)],check=True)
+        cls.lib=C.CDLL(str(library))
+        cls.addClassCleanup(lambda:C.windll.kernel32.FreeLibrary(C.c_void_p(cls.lib._handle)))
+
+    def check_result(self,line):
+        self.assertEqual(line,0,self.source[line-1] if line else '')
+
+    def test_failed_or_clamped_seek_and_short_or_error_read_invalidate_cursor(self):
+        for kind in range(1,5):
+            with self.subTest(kind=kind):
+                self.check_result(self.lib.filesystemError(kind))
+
+    def test_ciso_sparse_block_and_following_read_recover_from_short_read(self):
+        self.check_result(self.lib.cisoError())
+
+    def test_async_read_error_survives_callback_reuse(self):
+        self.check_result(self.lib.completesAfterAudioRead())
 
 
 if __name__=='__main__':unittest.main()

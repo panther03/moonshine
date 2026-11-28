@@ -34,7 +34,7 @@ class WarmProducerTests(unittest.TestCase):
   previous=(producer.PRE,producer.GLOBALS,producer.POST,producer.ARM,producer.producer_source)
   source=(ROOT/'src/ghost_trace.cpp').read_text(encoding='utf-8')
   producer.PRE=producer.PRE.replace('#include "susamune/ghost_trace.hxx"','#include "susamune/ghost_trace.hxx"\n#include "susamune/ghost_trace_prepare.h"')
-  producer.PRE=producer.PRE.replace('unsigned prepareNextRun(unsigned){return 0;}unsigned discardOperation(){return MS_TRACE_DISCARD;}unsigned retainOperation(){return MS_TRACE_KEEP;}bool fastPreparedRun(unsigned){return false;}void revokePreparation(){}','void revokePreparation(){}')
+  producer.PRE=producer.PRE.replace('unsigned prepareNextRun(unsigned){return 0;}unsigned discardOperation(){return MS_TRACE_DISCARD;}unsigned retainOperation(){return MS_TRACE_KEEP;}bool fastPreparedRun(unsigned,bool=false){return false;}bool queueCapacityReady(unsigned){return false;}void revokePreparation(){}','void revokePreparation(){}')
   helper='static MsTracePrepareMailbox hostPrepare;static volatile MsTracePrepareMailbox &prepareBox=hostPrepare;\nstatic unsigned osTicks=100;static unsigned OSGetTick(){return ++osTicks;}\nunsigned captureCapabilities();\n'
   helper+=producer.function(source,'bool prepareResponse(')+producer.function(source,'void prepareRequest(')
   producer.GLOBALS+=helper
@@ -42,7 +42,7 @@ class WarmProducerTests(unittest.TestCase):
   producer.ARM+=ARM_EXTRA
   original=producer.producer_source
   def with_client():
-   code=original();return code.replace('bool recording(){',producer.function(source,'unsigned prepareNextRun(')+producer.function(source,'unsigned discardOperation(')+producer.function(source,'unsigned retainOperation(')+producer.function(source,'bool fastPreparedRun(')+'bool recording(){',1)
+   code=original();return code.replace('bool recording(){',producer.function(source,'unsigned prepareNextRun(')+producer.function(source,'unsigned discardOperation(')+producer.function(source,'unsigned retainOperation(')+producer.function(source,'bool fastPreparedRun(')+producer.function(source,'bool queueCapacityReady(')+'bool recording(){',1)
   producer.producer_source=with_client
   try:producer.NativeProducerTests.setUpClass.__func__(cls)
   finally:producer.PRE,producer.GLOBALS,producer.POST,producer.ARM,producer.producer_source=previous

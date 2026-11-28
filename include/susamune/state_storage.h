@@ -253,14 +253,22 @@ SUSAMUNE_STATE_SHARED_INLINE int SusamuneTasManifestValid(const struct SusamuneT
 }
 
 static inline int SusamuneTasTakeValid(const struct SusamuneTasTakeData *take) {
-    return take->version == SUSAMUNE_TAS_TAPE_VERSION && !take->flags &&
-        take->frames <= SUSAMUNE_TAS_MAX_FRAMES && take->position <= take->frames &&
-        take->transitionCount <= SUSAMUNE_TAS_MAX_TRANSITIONS &&
-        take->transitionCount <= take->frames && (take->originKey[0] | take->originKey[1]) &&
-        !take->reserved[0] && !take->reserved[1] && !take->reserved[2];
+    if (take->flags || take->position > take->frames ||
+        take->transitionCount > SUSAMUNE_TAS_MAX_TRANSITIONS ||
+        take->transitionCount > take->frames || !(take->originKey[0] | take->originKey[1]) ||
+        take->reserved[1] || take->reserved[2]) return 0;
+    if (take->version == SUSAMUNE_TAS_TAPE_VERSION)
+        return take->frames <= SUSAMUNE_TAS_RAW_FRAMES && !take->reserved[0];
+    return take->version == SUSAMUNE_TAS_PACKED_TAPE_VERSION &&
+        SusamuneTasPackedSizeValid(take->reserved[0], take->frames);
+}
+
+static inline unsigned int SusamuneTasFrameBytes(const struct SusamuneTasTakeData *take) {
+    return take->version == SUSAMUNE_TAS_PACKED_TAPE_VERSION
+        ? take->reserved[0] : SUSAMUNE_TAS_FRAME_BYTES * take->frames;
 }
 static inline unsigned int SusamuneTasTakeBytes(const struct SusamuneTasTakeData *take) {
-    return 4u + 16u * (take->frames + take->transitionCount);
+    return 4u + SusamuneTasFrameBytes(take) + SUSAMUNE_TAS_FRAME_BYTES * take->transitionCount;
 }
 static inline int SusamuneTasTapeHeaderValid(const struct SusamuneStateArchiveHeader *h) {
     return SusamuneStateHeaderValid(h) && h->snapshotVersion == SUSAMUNE_TAS_TAPE_SNAPSHOT &&

@@ -29,7 +29,7 @@ static int query(const struct GhostServiceQuery *q,unsigned region,char *out,uns
     out[0]=0;
     if(!append(out,cap,GHOST_SERVICE_API "/ghosts?limit=4&sort=") ||
        !append(out,cap,q->sortRoute?"route":"newest") || !append(out,cap,"&playable_on=") ||
-       !append(out,cap,region==1?"jp":region==2?"us":"pal"))return 0;
+       !append(out,cap,region==1?"jp":region==2?"us":"pal") || !append(out,cap,"&msgt=3"))return 0;
     if(q->filter && (!append(out,cap,"&area=") || !number(out,cap,(q->filter&255)-1) ||
        !append(out,cap,"&episode=") || !number(out,cap,((q->filter>>8)&255)-1)))return 0;
     if(!n)return 1;
@@ -43,7 +43,7 @@ static int query(const struct GhostServiceQuery *q,unsigned region,char *out,uns
     return 1;
 }
 static int page(const void *data,unsigned size,struct GhostServicePage *out) {
-    return GhostServiceParsePage(json(),data,size,out);
+    return GhostServiceParsePageMode(json(),data,size,out,1);
 }
 static int routeSort(const void *data,unsigned size) {
     return GhostServiceRouteSortSupported(json(),data,size);
@@ -57,5 +57,5 @@ static int describe(const void *data,unsigned bytes,unsigned profile,unsigned re
 }
 int moonshine_catalog_slot(const struct SusamuneGhostSlotInfo *,struct SusamuneGhostSlotInfo *,unsigned,unsigned);
 __attribute__((section(".webapi"),used)) const struct DolphinWebApi moonshine_web_api={
-    DOLPHIN_WEB_API_MAGIC,3,sizeof(struct DolphinWebApi),query,page,GhostServiceEntryValid,routeSort,describe,moonshine_catalog_slot
+    DOLPHIN_WEB_API_MAGIC,DOLPHIN_WEB_API_VERSION,sizeof(struct DolphinWebApi),query,page,GhostServiceDownloadValid,routeSort,describe,moonshine_catalog_slot
 };

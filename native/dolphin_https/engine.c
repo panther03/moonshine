@@ -22,7 +22,7 @@ static int start(void *memory,const char *path,const struct DolphinHttpsRequest 
     for(i=0;i<n;++i)if((unsigned char)path[i]<=32 || (unsigned char)path[i]>=127)return GHOST_SERVICE_RESPONSE;
     if(req && (!req->method || !req->headers ||
        (strcmp(req->method,"POST") && strcmp(req->method,"PUT")) ||
-       (req->bytes && !req->body) || req->bytes>2u*1024u*1024u ||
+       (req->bytes && !req->body) || req->bytes>(strcmp(req->method,"PUT")?DOLPHIN_HTTPS_POST_MAX_BYTES:DOLPHIN_HTTPS_PUT_MAX_BYTES) ||
        strlen(req->headers)+n+200>=sizeof(t->request)))return GHOST_SERVICE_RESPONSE;
     strcpy(t->request,req?req->method:"GET");strcat(t->request," ");strcat(t->request,path);
     strcat(t->request," HTTP/1.1\r\nHost: " GHOST_SERVICE_HOST "\r\nUser-Agent: Moonshine/3.0\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n");
@@ -70,6 +70,10 @@ static int step(void *memory,const struct DolphinHttpsIo *io) {
         if(result)br_ssl_engine_recvrec_ack(&t->client.eng,result);
     }
     return 1;
+}
+unsigned MoonshineHttpsBodySent(const void *memory) {
+    const struct Work *w=memory;
+    return w->sent>w->length?w->sent-w->length:0;
 }
 static void info(const void *memory,struct DolphinHttpsInfo *out) {
     const struct Work *w=memory;

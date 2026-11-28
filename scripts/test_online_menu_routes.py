@@ -23,7 +23,7 @@ class OnlineMenuRouteTests(unittest.TestCase):
         cls.rows = {name: i for i, name in enumerate(re.findall(r"\b[A-Z][A-Z0-9_]*\b", function(source, "enum Row").split("{", 1)[1]))}
         methods = "\n".join(function(source, signature).replace(" override", "") for signature in (
             "OnlineTab() :", "void openAfterRound()", "void focus() override", "bool back() override",
-            "void update(Menu *menu, TMarioGamePad *pad) override", "bool visible(", "int rowAt(",
+            "void update(Menu *menu, TMarioGamePad *pad) override", "void updateOnline(Menu *menu, TMarioGamePad *pad)", "bool visible(", "int rowAt(",
             "int visibleCount(", "bool normalize(", "void moveSelection(", "void openPage(",
             "void openSearchRow(", "static bool draftTurn(", "static bool draftReady(", "bool apply(", "bool enterCode(", "void beginEdit("))
         raw = (ROOT / "include/susamune/raw_prompt_input.hxx").read_text()

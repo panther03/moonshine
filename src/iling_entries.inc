@@ -159,3 +159,4 @@ SHINE_FULL_REDS("Pianta 5 Full Reds", 8, 4, 4, 68, GROUP_PIANTA, 135, 64)
 
 // New movement IL uses the previously unused PB slot 112.
 PLAZA("Gelato Enter", 9, 2, FINISH_TRANSITION, TGameSequence::AREA_MAMMA, 112)
+PLAZA("Pinna Enter", 4, 7, FINISH_TRANSITION, TGameSequence::AREA_PINNABEACH, 113)

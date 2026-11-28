@@ -17,9 +17,11 @@ struct MetadataDisplayLiveCfg {
     u8  scale;
     u8  labelMode;
     u8  backgroundAlpha;
+    u8  order[19];
+    u8  decimalMode;
 };
 
-static_assert(sizeof(MetadataDisplayLiveCfg) == 12, "metadata live config layout changed");
+static_assert(sizeof(MetadataDisplayLiveCfg) == 32, "metadata live config layout changed");
 
 class MetadataDisplay {
 public:
@@ -51,7 +53,9 @@ public:
     bool dirty() const { return mDirty; }
     void clearDirty() { mDirty = false; }
 
-    static constexpr int menuRowCount() { return 29; }
+    static constexpr int menuRowCount() { return 31; }
+    const char *orderedFieldName(int row) const;
+    void moveField(int from, int to);
     static const char *menuRowName(int row);
     const char        *menuRowValue(int row) const;
     void               adjustMenuRow(int row, int dir);

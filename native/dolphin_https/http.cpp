@@ -7,8 +7,10 @@
 #include "susamune/ghost_service.h"
 extern "C" {
 #include <string.h>
+unsigned MoonshineHttpsBodySent(const void *);
 }
 namespace NativeStorage {extern const DolphinStorageHost *host;}
+#include "susamune/dolphin_trace.hxx"
 namespace DolphinHttp {
 namespace {
 enum Phase {IDLE,SEED,NETWORK,DNS,TCP,TRANSFER,COMPLETE};
@@ -45,12 +47,17 @@ void startRequest() {
 }
 bool begin(const char *path,const DolphinHttpsRequest *request,void *out,unsigned capacity) {
     if(!initialized){memset(&s,0,sizeof(s));initialized=true;}
-    if(s.phase!=IDLE || !path || !out || !capacity || capacity>2u*1024u*1024u || !DolphinHttps::api())return false;
+    if(s.phase!=IDLE || !path || !out || !capacity || !DolphinHttps::api())return false;
+    // The caller's leased trace image is the only larger GET destination.
+    if(capacity>DOLPHIN_HTTPS_POST_MAX_BYTES &&
+       (request || capacity>DolphinTrace::kImageCapacity ||
+        reinterpret_cast<__UINTPTR_TYPE__>(out)!=DolphinTrace::kImageBase+DolphinTrace::kImageCapacity-capacity))return false;
     if(!copy(s.path,sizeof(s.path),path) || s.path[0]!='/')return false;
     s.hasRequest=request!=nullptr;
     if(request){
         if(!copy(s.headers,sizeof(s.headers),request->headers) || !copy(s.method,sizeof(s.method),request->method) ||
-           (request->bytes && !request->body) || request->bytes>2u*1024u*1024u)return false;
+           (request->bytes && !request->body) ||
+           request->bytes>(strcmp(s.method,"PUT")?DOLPHIN_HTTPS_POST_MAX_BYTES:DOLPHIN_HTTPS_PUT_MAX_BYTES))return false;
         s.request=*request;s.request.method=s.method;s.request.headers=s.headers;
     }
     s.output=out;s.capacity=capacity;s.cancelled=false;s.result=0;s.started=now();
@@ -64,10 +71,16 @@ bool begin(const char *path,const DolphinHttpsRequest *request,void *out,unsigne
 }
 void update() {
     if(!initialized || s.phase==IDLE || s.phase==COMPLETE)return;
+    const u32 tick=now();
+    const int interrupted=s.cancelled?GHOST_SERVICE_CANCELLED:
+        (tick-s.started>240000u || tick-s.lastIo>45000u)?GHOST_SERVICE_TIMEOUT:0;
+    if(interrupted){
+        if(s.phase!=SEED || DolphinEntropy::cancel())finish(interrupted);
+        return;
+    }
     if(s.phase==SEED){
         DolphinEntropy::update();u8 entropy[32];int result=DolphinEntropy::take(entropy);
         if(result==1)return;
-        if(s.cancelled){memset(entropy,0,sizeof(entropy));finish(GHOST_SERVICE_CANCELLED);return;}
         if(!result){
             const u64 seconds=static_cast<u64>(NativeStorage::host->seconds())+946684800u;
             result=seconds>0xffffffffu?GHOST_SERVICE_CLOCK:DolphinHttps::api()->initialize(work(),static_cast<u32>(seconds),entropy);
@@ -76,9 +89,6 @@ void update() {
         if(result){finish(result);return;}
         s.tlsStarted=true;transition(NETWORK);
     }
-    if(s.cancelled){finish(GHOST_SERVICE_CANCELLED);return;}
-    const u32 tick=now();
-    if(tick-s.started>240000u || tick-s.lastIo>45000u){finish(GHOST_SERVICE_TIMEOUT);return;}
     const unsigned network=NativeStorage::host->networkState();
     if(s.phase==NETWORK){
         if(network==TW_LIVE_IDLE){if(NativeStorage::host->networkBegin())s.ownsNetwork=true;}
@@ -114,7 +124,12 @@ unsigned phase() {
 }
 int take(DolphinHttpsInfo *out) {
     if(!initialized || !out || s.phase==IDLE)return GHOST_SERVICE_RESPONSE;
-    if(s.phase!=COMPLETE)return 1;
+    if(s.phase!=COMPLETE) {
+        // Pending PUTs expose body progress. On completion, used is the reply size.
+        out->used=s.phase==TRANSFER && s.hasRequest && !strcmp(s.method,"PUT")
+            ? MoonshineHttpsBodySent(work()) : 0;
+        return 1;
+    }
     *out=s.info;s.phase=IDLE;s.output=nullptr;s.request.body=nullptr;
     return s.result;
 }

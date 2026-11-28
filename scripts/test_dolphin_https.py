@@ -1,10 +1,11 @@
 """Test the asynchronous native HTTPS adapter; --live uses public read-only endpoints."""
+from functools import cache
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 import hmac,hashlib,json,os,socket,subprocess,sys,time,unittest
 ROOT=Path(__file__).resolve().parents[1]
-OUT=ROOT/'build/test-dolphin-https'
+OUT=Path(os.environ.get('MOONSHINE_TEST_WORK', ROOT/'build'))/'test-dolphin-https'
 IO=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_void_p,C.c_uint)
 class Io(C.Structure):_fields_=[('context',C.c_void_p),('send',IO),('recv',IO)]
 class Request(C.Structure):_fields_=[('method',C.c_char_p),('headers',C.c_char_p),('body',C.c_void_p),('bytes',C.c_uint)]
@@ -17,6 +18,7 @@ DERIVE=C.CFUNCTYPE(None,C.c_void_p,C.c_void_p,C.c_void_p)
 SHA256=C.CFUNCTYPE(None,C.c_void_p,C.c_uint,C.c_void_p)
 class Api(C.Structure):_fields_=[(n,C.c_uint) for n in ('magic','version','apiBytes','workBytes')]+[('initialize',INIT),('start',START),('step',STEP),('info',INFO),('derive',DERIVE),('sha256',SHA256)]
 
+@cache
 def build():
     OUT.mkdir(parents=True,exist_ok=True);cc=Path('C:/msys64/mingw64/bin/gcc.exe')
     os.environ['PATH']=str(cc.parent)+os.pathsep+os.environ.get('PATH','')

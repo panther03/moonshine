@@ -81,7 +81,7 @@ static u32 TasReadLatest(u32 id, bool *empty)
     _sprintf(Path, "%s/project.deleted", Directory);
     result = f_open_char(&file, Path, FA_READ);
     if (result == FR_OK) {
-        const u32 size = f_size(&file);
+        const FSIZE_t size = f_size(&file);
         result = f_read(&file, &TasTombstone, sizeof(TasTombstone), &done);
         closed = f_close(&file);
         if (result != FR_OK || closed != FR_OK) return SUSAMUNE_STATE_IO_ERROR;
@@ -100,7 +100,7 @@ static u32 TasReadLatest(u32 id, bool *empty)
         if (TasMissing(result)) continue;
         if (result != FR_OK) return SUSAMUNE_STATE_IO_ERROR;
         ++present;
-        const u32 size = f_size(&file);
+        const FSIZE_t size = f_size(&file);
         result = f_read(&file, &TasCopies[i], sizeof(TasCopies[i]), &done);
         closed = f_close(&file);
         if (result != FR_OK || closed != FR_OK) return SUSAMUNE_STATE_IO_ERROR;

@@ -30,7 +30,7 @@ class MenuSearchTests(unittest.TestCase):
         ))
         code = r'''
 #include "susamune/kana_text.h"
-namespace JapaneseUi {bool available(){return true;}const char *translated(const char*p){return p;}}
+namespace JapaneseUi {using TextBuffer=char[128];bool available(){return true;}const char *translated(const char*p,TextBuffer &){return p;}}
 using u8=unsigned char;using u16=unsigned short;using u32=unsigned;
 extern "C" void *memset(void *p,int c,decltype(sizeof(0)) n){
  volatile unsigned char *b=(unsigned char*)p;for(decltype(n)i=0;i<n;++i)b[i]=c;return p;

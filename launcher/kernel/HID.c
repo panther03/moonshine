@@ -126,6 +126,8 @@ void HIDInit( void )
 	mdelay(100);
 }
 
+/* Keep device discovery compact. Polling keeps its usual optimization. */
+__attribute__((target("thumb"), optimize("Os")))
 s32 HIDOpen( u32 LoaderRequest )
 {
 	s32 ret = -1;

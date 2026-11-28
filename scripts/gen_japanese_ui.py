@@ -11,7 +11,10 @@ import heapq
 ROOT = Path(__file__).resolve().parents[1]
 MAX_SIZE = 0x18900
 MAGIC = 0x4D4A5549
-VERSION = 2
+VERSION = 3
+LEGACY_VERSION = 2
+TEXT_TOKENS = 31
+TEXT_LIMIT = 128
 TOKENS = dict(zip('A B X Y L R Z C AMP SLASH LEFT UP RIGHT DOWN SHINE'.split(),
                  '8197 8194 817b 818f 8183 8184 8190 8193 8195 815e 81a9 81aa 81a8 81ab 819a'.split()))
 JA_TOKENS = dict(TOKENS, **dict(zip('A B X Y L R Z C'.split(),
@@ -140,6 +143,36 @@ def text_pool(values):
     return pool, offsets
 
 
+def pack_text(values):
+    values = sorted(set(values))
+    if any(len(value) >= TEXT_LIMIT or any(byte < 32 for byte in value) for value in values):
+        raise ValueError('translation exceeds the text buffer or uses a reserved byte')
+    # Train on the suffix-shared pool so shared endings count only once.
+    raw, _ = text_pool(values)
+    corpus = bytes(raw).split(b'\0')[:-1]
+    tokens, pairs = {}, []
+    for code in range(1, TEXT_TOKENS + 1):
+        counts = collections.Counter(text[i:i + 2] for text in corpus for i in range(len(text) - 1))
+        if not counts:
+            break
+        pair = min(counts, key=lambda key: (-counts[key], key))
+        if counts[pair] <= 2:
+            break
+        pairs.append(pair)
+        replacement = bytes([code])
+        tokens[code] = b''.join(tokens.get(byte, bytes([byte])) for byte in pair)
+        corpus = [text.replace(pair, replacement) for text in corpus]
+    encoded = values[:]
+    for code, pair in enumerate(pairs, 1):
+        encoded = [text.replace(pair, bytes([code])) for text in encoded]
+    pool, offsets = text_pool(encoded)
+    dictionary, index = bytearray(), [0]
+    for code in range(1, TEXT_TOKENS + 1):
+        dictionary.extend(tokens.get(code, b''))
+        index.append(len(dictionary))
+    return pool, {raw: offsets[packed] for raw, packed in zip(values, encoded)}, struct.pack('>32H', *index) + dictionary
+
+
 def glyph_codes(images):
     frequencies=collections.Counter(b for image in images for b in image)
     heap=[(count,b,b) for b,count in frequencies.items()]
@@ -185,9 +218,13 @@ def unpack_glyph(packed,tree):
     return bytes(image)
 
 
-def build(path=ROOT/'data/japanese_ui.tsv', *, dolphin=False):
+def build(path=ROOT/'data/japanese_ui.tsv', *, dolphin=False, legacy=False):
     rows = catalogue(path, dolphin=dolphin)
-    pool, offsets = text_pool(value for _, value in rows)
+    if legacy:
+        pool, offsets = text_pool(value for _, value in rows)
+        dictionary = b''
+    else:
+        pool, offsets, dictionary = pack_text(value for _, value in rows)
     if len(pool) > 65535:
         raise ValueError('text pool exceeds 16-bit offsets')
     table = b''.join(struct.pack('>IHH', *key, offsets[value]) for key, value in rows)
@@ -245,18 +282,20 @@ def build(path=ROOT/'data/japanese_ui.tsv', *, dolphin=False):
         raise ValueError('glyph pool exceeds 16-bit offsets')
     pixels.extend(bytes(-len(pixels) % 32))
     text_offset = 64 + len(table)
-    glyph_offset = text_offset + len(pool)
+    glyph_offset = text_offset + len(dictionary) + len(pool)
     offsets_offset = glyph_offset + len(glyph_table)
     tree_offset=offsets_offset+len(glyph_offsets)
     pixel_offset = (tree_offset + len(tree) + 31) & ~31
-    payload = table + pool + glyph_table + glyph_offsets + tree + bytes(pixel_offset-tree_offset-len(tree)) + pixels
-    header = struct.pack('>16I', MAGIC, VERSION, 64+len(payload), 0, 64, len(rows),
+    payload = table + dictionary + pool + glyph_table + glyph_offsets + tree + bytes(pixel_offset-tree_offset-len(tree)) + pixels
+    header = struct.pack('>16I', MAGIC, LEGACY_VERSION if legacy else VERSION, 64+len(payload), 0, 64, len(rows),
                          text_offset, len(pool), glyph_offset, len(glyphs), pixel_offset, 16, 64, offsets_offset, tree_offset, len(tree)//4)
     result = bytearray(header + payload)
     struct.pack_into('>I', result, 12, zlib.crc32(result))
-    if len(result) > MAX_SIZE:
-        raise ValueError(f'JP asset {len(result)} exceeds {MAX_SIZE}')
-    return result, dict(bytes=len(result), entries=len(rows), text_bytes=len(pool), glyphs=len(glyphs), glyph_bytes=len(pixels))
+    limit = MAX_SIZE if legacy else MAX_SIZE - TEXT_LIMIT
+    if len(result) > limit:
+        raise ValueError(f'JP asset {len(result)} exceeds {limit}')
+    return result, dict(bytes=len(result), entries=len(rows), text_bytes=len(pool), text_dictionary_bytes=len(dictionary),
+                        glyphs=len(glyphs), glyph_bytes=len(pixels))
 
 
 def main():

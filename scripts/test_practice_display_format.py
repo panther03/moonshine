@@ -40,8 +40,9 @@ void *memcpy(void*d,const void*s,unsigned long long n){for(unsigned long long i=
 bool same(const char*a,const char*b){while(*a&&*a==*b){++a;++b;}return *a==*b;}
 bool japanese;
 namespace JapaneseUi {
+using TextBuffer=char[128];
 int (*format)(char*,unsigned long long,const char*,...);
-const char *text(const char*key){if(!japanese)return key;
+const char *text(const char*key,TextBuffer &){if(!japanese)return key;
 '''
         for english, japanese in cls.words.items():
             code += f"if(same(key,{json.dumps(english)}))return {json.dumps(japanese, ensure_ascii=False)};\n"
@@ -51,8 +52,12 @@ namespace PackedText {const char*at(const char*p,int n){while(n--){while(*p)++p;
 char rendered[80],panel[80];unsigned drawnColor;
 void copy(char*out,const char*in){unsigned i=0;while(in[i]){out[i]=in[i];++i;}out[i]=0;}
 struct Menu{};
-namespace Creation {void drawTextBox(Menu*,const CreationStyle&,const u8(*rgb)[3],u16,const char*text,bool,u16){
- copy(rendered,text);drawnColor=rgb[0][0];}}
+namespace Creation {
+void drawTextBox(Menu*,const CreationStyle&,const u8(*rgb)[3],u16,const char*text,bool,u16){
+ copy(rendered,text);drawnColor=rgb[0][0];}
+void drawTextBox(Menu*menu,const CreationStyle&style,const u8(*rgb)[3],u16 slots,const char*text,bool right,u16 selected,u8){
+ drawTextBox(menu,style,rgb,slots,text,right,selected);}
+}
 void CreationEditor::draw(Menu*,const char*,const char*text)const{copy(panel,text);}
 void CreationExtras::drawKeyboard(Menu*)const{}
 void CreationExtras::drawSavestateFeedback(Menu*,const char*)const{}

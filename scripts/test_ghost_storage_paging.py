@@ -23,12 +23,19 @@ class GhostStoragePagingTests(unittest.TestCase):
         source = r'''
 #define IS_EMULATOR 0
 #define SUSAMUNE_VERSION_JP 1
+#define MOONSHINE_GHOST_TRACE 1
 #include "susamune/ghost_storage.hxx"
 #include "susamune/ghost_camera.h"
 #include "susamune/transfer_lease.hxx"
 #include "susamune/transfer_publication.h"
 #include "susamune/transfer_layout.h"
 #include "susamune/state_storage.h"
+#include "susamune/ghost_recording_manifest.h"
+#include "susamune/ghost_trace_share.hxx"
+#include "susamune/ghost_race_load.hxx"
+#include "susamune/ghost_comparison_native.hxx"
+#include "susamune/menu_palette.h"
+#include "susamune/ghost_trace.h"
 extern "C" void *memcpy(void *out,const void *in,size_t size) {
     u8 *to=(u8*)out;const u8 *from=(const u8*)in;
     for(size_t i=0;i<size;i++)to[i]=from[i];return out;
@@ -45,6 +52,9 @@ static SusamuneGhostCatalogPage pages[2];
 static u8 payload[SUSAMUNE_GHOST_STORAGE_PAYLOAD_SIZE];
 static u8 sharedPayload[SUSAMUNE_TRANSFER_STAGE_SIZE];
 alignas(32) static TWLeaseControl testTransfer;
+alignas(32) static u8 testConfig[SUSAMUNE_MEM2_CFG_SIZE];
+#undef SUSAMUNE_MEM2_CFG_PPC_BASE
+#define SUSAMUNE_MEM2_CFG_PPC_BASE (testConfig)
 #define SUSAMUNE_TRANSFER_CLIENT_WIRE (&testTransfer)
 #undef SUSAMUNE_TRANSFER_STAGE_PPC_BASE
 #define SUSAMUNE_TRANSFER_STAGE_PPC_BASE (sharedPayload)
@@ -57,7 +67,8 @@ alignas(32) static TWLeaseControl testTransfer;
 #define SUSAMUNE_CRASH_EVENT_STORAGE 1
 static int testProfile,playbackImports,observerImports,observerStops,checkpoints;
 static bool pinned,preparing,hasTrack,acceptImport;
-static u32 savedToken,saveDuration,selectedToken;
+static u32 savedToken,saveDuration,selectedToken,publishAck;
+static bool publishSuccess;
 static const u8 *canonicalExport;
 static u32 canonicalExportSize;
 void DCInvalidateRange(void*,u32){}
@@ -65,12 +76,72 @@ void DCFlushRange(void*,u32){}
 bool OSDisableInterrupts(){return true;}
 void OSRestoreInterrupts(bool){}
 namespace CrashReport { void note(u32,u32,u32){} }
-struct Menu {void toast(const char*){}};static Menu *gMenu;
+namespace JapaneseUi { int format(char *, size_t, const char *, ...) { return 0; } }
+struct Menu {void toast(const char*){} bool shown() const {return true;}};static Menu *gMenu;
 namespace ILing {
     int count(){return 100;}
     u32 ghostBrowseFilter(int entry){return 3u|(2u<<8)|((entry+1u)<<16);}
     int pbProfile(){return testProfile;}
     const char *pbProfileName(int){return "Profile";}
+}
+namespace GhostRecording {
+    bool enabled(){return true;}
+    bool ownsSession(){return false;}
+    void poll(){}
+    bool selectForSave(unsigned){return false;}
+    bool selectionPending(){return false;}
+    bool copySelection(char*,unsigned,unsigned*){return false;}
+    bool exportManifest(void*,unsigned,const char*,unsigned*,unsigned*){return false;}
+    bool loadManifest(const void*,unsigned,bool,bool){return false;}
+    bool queueSave(unsigned,unsigned){return false;}
+    static bool queued, rejectQueue;
+    bool queuedSave(){return queued;}
+    bool takeQueuedSave(unsigned,unsigned&){if(rejectQueue)queued=false;return false;}
+    const char *statusText(){return "Ghost changed; confirm save again";}
+    bool publicationStarted(unsigned,unsigned){return false;}
+    void publicationResult(unsigned sequence,bool success){ publishAck=sequence;publishSuccess=success; }
+}
+namespace GhostRecordingNative {
+    bool watchWaiting(){return false;}
+    bool fileBusy(){return false;}
+}
+namespace GhostTraceShare {
+    static unsigned uploadBegins,cancelled;
+    static bool preparingUpload;
+    bool beginUpload(const void*,unsigned){++uploadBegins;return true;}
+    void cancelUpload(){++cancelled;}
+    bool takeUpload(unsigned&,unsigned&){return false;}
+    ProgressStage progress(unsigned &written,unsigned &total){written=total=0;return PREPARING;}
+    bool begin(const void*,unsigned){return false;}
+    bool busy(){return preparingUpload;}
+    Result poll(){return preparingUpload?RUNNING:IDLE;}
+}
+namespace GhostTraceFlat {bool active(){return false;}}
+namespace GhostComparisonNative {
+    static bool visible;
+    bool begin(Loader::Load &, View &, Loader::Source, Loader::Source, void *) { return false; }
+    Loader::Result poll(Loader::Load &, bool) { return Loader::SOURCE; }
+    void stop() { visible=false; }
+    bool loading() { return false; }
+    bool displaying() { return visible; }
+}
+namespace GhostRaceLoad {
+    static bool running, complete, cancelled, accept, overflow;
+    static unsigned starts, publications, badInput;
+    bool begin(void *p, unsigned bytes,bool imported) {
+        if (p != sharedPayload || bytes != 256 || imported) ++badInput;
+        ++starts;running=true;return true;
+    }
+    bool active(){return running;}
+    void cancel(){cancelled=true;}
+    Result poll(){
+        if(!complete)return PENDING;
+        running=false;
+        if(cancelled)return CANCELLED;
+        if(overflow)return TOO_LONG;
+        if(!accept)return FAILED;
+        ++publications;pinned=true;return LOADED;
+    }
 }
 namespace Records {void onGhostSaved(u32 value){saveDuration=value;}}
 namespace RecordsPersistence {void checkpoint(){checkpoints++;}}
@@ -78,6 +149,7 @@ namespace Ghost {
     bool playbackPinned(){return pinned;}
     void clearPlayback(){pinned=false;}
     bool observerPreparing(){return preparing;}
+    bool hasUnsavedPB(){return false;}
     void stopObserver(){observerStops++;preparing=false;}
     bool hasSaveableTrack(){return hasTrack;}
     bool copySaveableName(char *out,u32 size,u32 *token){
@@ -111,11 +183,17 @@ static void reset() {
     TransferLease::sPpc={};TransferLease::sControl={};TransferLease::sPublisher={};
     TransferLease::sMode=TransferLease::UNINITIALIZED;TransferLease::sOwner=0;TransferLease::sShared=false;
     testTransfer={};sTransferToken={};sTransferBorrow={};sTransferPhase=TRANSFER_NONE;
-    sSharedBackend=sTransferFailed=false;sPendingCommand=SUSAMUNE_GHOST_CMD_NONE;
+    sSharedBackend=sTransferFailed=false;sPendingCommand=SUSAMUNE_GHOST_CMD_NONE;sTraceUpload=TRACE_UPLOAD_IDLE;
+    GhostTraceShare::uploadBegins=GhostTraceShare::cancelled=0;GhostTraceShare::preparingUpload=false;
     memset(&mailbox,0,sizeof(mailbox));memset(payload,0,sizeof(payload));
+    GhostRaceLoad::running=GhostRaceLoad::complete=GhostRaceLoad::cancelled=false;
+    GhostRaceLoad::accept=true;GhostRaceLoad::overflow=false;GhostRaceLoad::starts=GhostRaceLoad::publications=GhostRaceLoad::badInput=0;
     testProfile=playbackImports=observerImports=observerStops=checkpoints=0;
     pinned=false;preparing=hasTrack=acceptImport=true;
-    savedToken=saveDuration=0;selectedToken=42;
+    GhostRecording::queued=GhostRecording::rejectQueue=false;
+    GhostComparisonNative::stop();
+    memset(&sCompare,0,sizeof(sCompare));
+    savedToken=saveDuration=publishAck=0;publishSuccess=false;selectedToken=42;
     canonicalExport=nullptr;canonicalExportSize=0;
     mailbox.response.responseMagic=SUSAMUNE_GHOST_STORAGE_MAGIC;
     mailbox.response.protocolVersion=SUSAMUNE_GHOST_STORAGE_VERSION;
@@ -202,6 +280,14 @@ static void versionInfo(SusamuneGhostSlotInfo *out,u16 version,bool atLimit=fals
         2*(version>=6?SUSAMUNE_GHOST_V6_INPUT_SAMPLE_SIZE:SUSAMUNE_GHOST_INPUT_SAMPLE_SIZE);
     if(version>=8)out->payloadSize+=32;
 }
+EXPORT rejected_save_queue() {
+    reset();GhostRecording::queued=true;
+    update();CHECK(busy()&&statusText()==kSaving);
+    GhostRecording::rejectQueue=true;
+    update();CHECK(!busy()&&!memcmp(statusText(),"Ghost changed; confirm save again",33));
+    update();CHECK(!busy()&&!memcmp(statusText(),"Ghost changed; confirm save again",33));
+    return 0;
+}
 EXPORT versioned_catalog(int version,int imported,int atLimit) {
     reset();CHECK(refreshPage(imported,0));
     makePage(1,800,SUSAMUNE_GHOST_MAX_DURATION_QF);
@@ -252,7 +338,8 @@ EXPORT malformed_v8(int test) {
 EXPORT saved_v6_refresh() {
     reset();ready(false,0,1);CHECK(saveNew(42));ack(0,1,801);
     CHECK(savedToken==42&&!catalogReady()&&!busy());
-    update();CHECK(busy()&&mailbox.request.command==SUSAMUNE_GHOST_CMD_LIST&&mailbox.request.flags==0);
+    update();CHECK(busy()&&mailbox.request.command==SUSAMUNE_GHOST_CMD_LIST&&
+        mailbox.request.flags==SUSAMUNE_GHOST_REQUEST_CACHED_LIST);
     makePage(2);versionInfo(&((SusamuneGhostCatalogPage*)payload)->entries[1].info,6);
     ack();CHECK(catalogReady()&&!busy()&&pageCount(false)==2);
     CHECK(refresh()&&mailbox.request.flags==0);makePage(2);
@@ -284,12 +371,42 @@ EXPORT queued_explicit_then_page(int imported) {
     makePage(64);ack();update();CHECK(mailbox.request.slot==32&&mailbox.request.flags==0);
     makePage(64);ack();CHECK(imported?importedCatalogReady():catalogReady());return 0;
 }
-EXPORT mutation_discards_queued_cache(int operation) {
+EXPORT mutation_refresh_cache(int operation) {
     reset();ready();
     if(operation==0)CHECK(saveNew(42));
     else {Identity selected;CHECK(copyIdentity(false,0,&selected));CHECK(remove(selected));}
     CHECK(mailbox.request.flags==0&&refreshPage(false,16));ack();update();
-    CHECK(mailbox.request.command==SUSAMUNE_GHOST_CMD_LIST&&mailbox.request.slot==16&&mailbox.request.flags==0);
+    CHECK(mailbox.request.command==SUSAMUNE_GHOST_CMD_LIST&&mailbox.request.slot==16);
+    CHECK(mailbox.request.flags==(operation==0?SUSAMUNE_GHOST_REQUEST_CACHED_LIST:0));
+    return 0;
+}
+EXPORT cancel_upload(int stage) {
+    reset();
+    if (stage==0) {
+        ready();Identity selected;CHECK(copyIdentity(false,0,&selected));
+        selected.flags|=SUSAMUNE_GHOST_SLOT_STREAMED;
+        CHECK(beginUploadDraft()&&uploadOnline(selected));
+        CHECK(mailbox.request.command==SUSAMUNE_GHOST_CMD_LOAD);
+        const auto sequence=mailbox.request.requestSeq;
+        CHECK(closeUpload()&&busy()&&sPendingLoadDestination==LOAD_DESTINATION_CANCELLED_UPLOAD);
+        CHECK(mailbox.request.requestSeq==sequence);
+        ack();
+        CHECK(!busy()&&!GhostTraceShare::uploadBegins);
+        CHECK(sStatus==kUploadCancelled);
+    } else if (stage==1) {
+        sTraceUpload=TRACE_UPLOAD_PREPARING;GhostTraceShare::preparingUpload=true;
+        CHECK(closeUpload()&&GhostTraceShare::cancelled==1&&busy());
+        update();CHECK(sStatus==kCancellingUpload&&busy());
+        GhostTraceShare::preparingUpload=false;update();
+        CHECK(!busy()&&sStatus==kUploadCancelled);
+        CHECK(mailbox.request.command!=SUSAMUNE_GHOST_CMD_WEB_UPLOAD);
+    } else {
+        sPendingCommand=SUSAMUNE_GHOST_CMD_WEB_UPLOAD;
+        uploadDraft().upload.description[0]='x';
+        CHECK(!closeUpload()&&busy());
+        CHECK(uploadDraft().upload.description[0]=='x');
+        CHECK(sPendingCommand==SUSAMUNE_GHOST_CMD_WEB_UPLOAD);
+    }
     return 0;
 }
 EXPORT profile_refresh_is_uncached() {
@@ -317,7 +434,7 @@ EXPORT invalid_catalog(int test) {
         case 3:page->entries[1].id=page->entries[0].id;break;
         case 4:page->entries[0].leaf[0]='/';break;
         case 5:page->entries[1].id=99;break;
-        case 6:page->totalDurationQfHi=1;break;
+        case 6:page->totalDurationQfHi=0xffffffffu;break;
         case 7:page->entries[0].info.sampleCount=0;break;
     }
     ack();CHECK(!catalogReady()&&!importedCatalogReady());return 0;
@@ -366,6 +483,18 @@ EXPORT allocate_save(int test) {
     }
     return 0;
 }
+EXPORT malformed_save_receipt() {
+    reset();CHECK(saveNew(42));
+    const u32 sequence=mailbox.request.requestSeq;
+    mailbox.response.ackSeq=sequence-1;
+    mailbox.response.profile=mailbox.request.profile+1;
+    update();CHECK(busy()&&!publishAck);
+    mailbox.response.ackSeq=sequence;
+    update();
+    CHECK(!busy()&&publishAck==sequence&&!publishSuccess);
+    CHECK(!savedToken&&!checkpoints);
+    return 0;
+}
 EXPORT import_scan(int queued) {
     reset();if(queued)CHECK(refreshPage(false,0));
     CHECK(scanImports());
@@ -394,6 +523,23 @@ EXPORT unsafe_record(int imported) {
     raw->status=SUSAMUNE_GHOST_STATUS_SLOT_UNSAFE;ack();
     Identity selected;CHECK(copyIdentity(imported,0,&selected));
     CHECK(!load(selected)&&!exportShare(selected)&&remove(selected));return 0;
+}
+EXPORT upload_progress() {
+    reset();ready();Identity selected;CHECK(copyIdentity(false,0,&selected));
+    CHECK(uploadProgress()==-2&&uploadOnline(selected)&&uploadProgress()==-1);
+    auto &r=mailbox.response;
+    r.flags=SUSAMUNE_GHOST_RESPONSE_BUSY;r.status=s32(mailbox.request.requestSeq);
+    r.generation=GHOST_WEB_VALIDATE;r.payloadSize=500;r.slot=1000;
+    update();CHECK(uploadProgress()==50&&!memcmp(statusText(),"Checking ghost data...",23));
+    r.generation=GHOST_WEB_UPLOAD;r.payloadSize=GHOST_SERVICE_MSGT_MAX_BYTES/4;
+    r.slot=GHOST_SERVICE_MSGT_MAX_BYTES;
+    update();CHECK(uploadProgress()==25&&!memcmp(statusText(),"Uploading ghost...",19));
+    ++r.status;r.payloadSize=r.slot;
+    update();CHECK(uploadProgress()==25);
+    --r.status;r.generation=GHOST_WEB_PUBLISH;
+    update();CHECK(uploadProgress()==100&&!memcmp(statusText(),"Publishing ghost...",20));
+    ack();CHECK(uploadProgress()==-2);
+    return 0;
 }
 EXPORT identity_integrity() {
     reset();ready(true);Identity first,other;CHECK(copyIdentity(true,0,&first));
@@ -452,8 +598,16 @@ EXPORT identity_integrity() {
         self.check_cases("queued_explicit_refresh", range(2))
         self.check_cases("queued_explicit_then_page", range(2))
 
-    def test_save_and_delete_discard_queued_page_cache_permission(self):
-        self.check_cases("mutation_discards_queued_cache", range(2))
+    def test_save_refreshes_from_updated_cache_and_delete_rescans(self):
+        self.check_cases("mutation_refresh_cache", range(2))
+
+    def test_upload_progress_is_tagged_and_independent_of_final_response(self):
+        self.assertEqual(self.dll.upload_progress(),0)
+
+    def test_cancel_upload_before_and_after_transfer_submission(self):
+        for stage in range(3):
+            with self.subTest(stage=stage):
+                self.assertEqual(self.dll.cancel_upload(stage),0)
 
     def test_profile_change_starts_with_a_fresh_scan(self):
         self.assertEqual(self.dll.profile_refresh_is_uncached(), 0)
@@ -472,6 +626,12 @@ EXPORT identity_integrity() {
 
     def test_auto_save_uses_selected_recording_and_waits_for_ack(self):
         self.check_cases("allocate_save", range(4))
+
+    def test_rejected_queued_save_notifies_and_leaves_storage_idle(self):
+        self.assertEqual(self.dll.rejected_save_queue(), 0)
+
+    def test_malformed_terminal_save_receipt_releases_only_the_matching_publication(self):
+        self.assertEqual(self.dll.malformed_save_receipt(), 0)
 
     def test_import_scan_keeps_its_command_when_idle_or_queued(self):
         self.check_cases("import_scan", range(2))

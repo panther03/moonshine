@@ -8,9 +8,12 @@ import random
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import mod_transport
 
 from gen_mod_bin import build_mod_bin
-from mod_transport import ROOT, BLOCK, BOOT_BLOCK, encode_quick, decode_quick, build_mod_v4, GAMES, BASES, ARENA, stage, _lz4, compress_lz4, _encode_quick, branch_filter
+from mod_transport import ROOT, BLOCK, BOOT_BLOCK, encode_quick, decode_quick, build_mod_v4, GAMES, BASES, ARENA, stage, _lz4, compress_lz4, _encode_quick, branch_filter, _encode_dictionary, _decode_dictionary, _dictionary_quick
 from test_timewarp_mod_v4 import Harness, SENTINEL, REGION_BYTES
 
 
@@ -31,6 +34,110 @@ class BootTransportTests(unittest.TestCase):
             expected[start:start + len(s['raw'])] = s['raw']
             expected[start + len(s['raw']):start + s['memory_size']] = bytes(s['memory_size'] - len(s['raw']))
         self.assertEqual(memory.raw[:-1], expected)
+
+    def test_boot_dictionary_round_trip_and_malformed_padding(self):
+        rng = random.Random(86)
+        for length in (1, 7, 8, 9, 31, 64, 211, 2000):
+            payload = bytes(rng.randrange(256) for _ in range(length))
+            packed = _encode_dictionary(payload)
+            self.assertEqual(_decode_dictionary(packed, length + 1), payload)
+            with self.assertRaises(ValueError):
+                _decode_dictionary(packed + b"\\0", length + 1)
+            duplicate = bytearray(packed)
+            duplicate[36 - 1] = duplicate[4]
+            with self.assertRaises(ValueError):
+                _decode_dictionary(duplicate, length + 1)
+        source = b"\\0" * 64 + bytes(range(32)) * 31
+        raw = source * 250
+        lz4 = b"MSL5" + _encode_quick(branch_filter(raw), BOOT_BLOCK)[4:]
+        self.assertEqual(decode_quick(_dictionary_quick(lz4), len(raw)), raw)
+
+    def test_weighted_matches_reduce_actual_dictionary_size(self):
+        rng = random.Random(0)
+        words = [struct.pack(">I", op << 26 | rng.randrange(1 << 18))
+                 for op in (14, 15, 16, 18, 24, 31, 32, 36) * 8]
+        code = bytearray()
+        for i in range(3000):
+            if i % 6 == 5:
+                code.extend(struct.pack(">I", 0x48000001 | 4 * rng.randrange(1, 7)))
+            elif code and rng.random() < 0.5:
+                start = 4 * rng.randrange(len(code) // 4)
+                code.extend(code[start:start + 4 * rng.randrange(1, 6)])
+            else:
+                code.extend(rng.choice(words))
+        raw = branch_filter(bytes(code), decode=True)
+        previous = _dictionary_quick(encode_quick(raw, exhaustive=False), raw)
+        compact = mod_transport._compact_quick(raw, previous)
+        self.assertLess(len(compact), len(previous))
+        self.assertEqual(decode_quick(compact, len(raw)), raw)
+        altered = bytes([raw[0] ^ 1]) + raw[1:]
+        with self.assertRaises(ValueError):
+            mod_transport._compact_quick(altered, previous)
+
+    def test_weighted_packer_selects_both_block_sizes_and_boot_decodes(self):
+        rng = random.Random(60)
+
+        def sample(alphabet):
+            output = bytearray()
+            while len(output) < BLOCK:
+                if len(output) > 48 and rng.randrange(4) == 0:
+                    where = rng.randrange(len(output) - 30)
+                    output.extend(output[where:where + rng.randrange(4, 24)])
+                else:
+                    output.append(rng.choice(alphabet))
+            return bytes(output[:BLOCK])
+
+        first = sample(range(40))
+        other = sample(range(100, 140))
+        for filtered, target in ((first + other, BLOCK), (first[-60000:] * 3, BOOT_BLOCK)):
+            with self.subTest(block=target):
+                raw = branch_filter(filtered, decode=True)
+                previous = _encode_quick(raw, BLOCK, exhaustive=False)
+                packed = mod_transport._compact_quick(raw, previous)
+                self.assertEqual(packed[:8], struct.pack(">4sI", b"MSD5", target))
+                self.assertEqual(decode_quick(packed, len(raw)), raw)
+                segments = [dict(offset=0, memory_size=len(raw), raw=raw, quick=packed),
+                            dict(offset=0x80000, memory_size=32, raw=b"")]
+                self.check_install(build_mod_v4(GAMES["jp"], segments, []), GAMES["jp"], segments)
+
+    def test_equivalent_lz4_offsets_make_the_boot_dictionary_smaller(self):
+        literals = bytes(range(32)) * 32
+        initial = len(literals) - 15
+        payload = bytearray([0xFF, *(255,) * (initial // 255), initial % 255])
+        payload.extend(literals)
+        for index, low in enumerate((0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0) * 2):
+            if index:
+                payload.append(0x0F)
+            payload.extend((low, 1, 256 - 19))
+        payload.extend(b"\x80abcdefgh")
+        raw = literals + bytes(range(32)) * (14 * 8) + b"abcdefgh"
+        quick = b"MSL5" + struct.pack(">3I", BOOT_BLOCK, len(raw), len(payload)) + payload
+        self.assertEqual(decode_quick(quick, len(raw)), raw)
+        optimized = _dictionary_quick(quick, raw)
+        self.assertEqual(optimized[:4], b"MSD5")
+        self.assertLess(len(optimized), len(_dictionary_quick(quick)))
+        self.assertEqual(decode_quick(optimized, len(raw)), raw)
+        segments = [dict(offset=0, memory_size=len(raw), raw=raw, quick=optimized),
+                    dict(offset=0x80000, memory_size=32, raw=b"")]
+        self.check_install(build_mod_v4(GAMES["jp"], segments, []), GAMES["jp"], segments)
+
+    def test_manifest_packer_retries_a_too_large_native_container(self):
+        raw = b"ABCD" * 1024
+        segments = [dict(offset=0, memory_size=len(raw), raw=raw),
+                    dict(offset=0x80000, memory_size=32, raw=b"")]
+        manifest = dict(game_id=GAMES["jp"], base_addr=BASES[GAMES["jp"]],
+                        region_reserve=ARENA, writes=[],
+                        segments=[dict(offset=s["offset"], memory_size=s["memory_size"],
+                                       code=s["raw"].hex()) for s in segments])
+        with patch.object(mod_transport, "CEILING", 256), \
+             patch.object(mod_transport, "compress_lz4", side_effect=lambda data, **kw: data):
+            mod_transport._encode_quick_image.cache_clear()
+            try:
+                packed = build_mod_bin(manifest, format_version=4)
+            finally:
+                mod_transport._encode_quick_image.cache_clear()
+        self.assertLessEqual(len(packed), 256)
+        self.check_install(packed, GAMES["jp"], segments)
 
     def test_cache_layout_extension_is_checked_and_older_zero_is_accepted(self):
         import zlib

@@ -26,13 +26,18 @@ using s32 = int;
 struct TMarDirector { int mTickBudget; bool normal; } director, replacement;
 TMarDirector *gpMarDirector, *sFrozenDirector;
 s32 sFrozenTickBudget;
+static unsigned recordedControls;
+static bool sFreeze, sReplayHold, heldDuringDirect;
+namespace GhostWorldRuntime { unsigned controls() { return recordedControls; } }
 bool normalStage() { return gpMarDirector && gpMarDirector->normal; }
 ''' + functions + r'''
 extern "C" __declspec(dllexport) void reset(int phase) {
     director={phase,true};replacement={91,true};gpMarDirector=&director;sFrozenDirector=nullptr;
+    recordedControls=0;sFreeze=sReplayHold=heldDuringDirect=false;
 }
 extern "C" __declspec(dllexport) int frame(int dt,int frozen,int changed) {
     beginFrozenDirector(frozen!=0);
+    heldDuringDirect=sFreeze;
     gpMarDirector->mTickBudget+=dt;
     int ticks=0;
     do { gpMarDirector->mTickBudget-=5; ++ticks; } while(gpMarDirector->mTickBudget>=5);
@@ -41,6 +46,9 @@ extern "C" __declspec(dllexport) int frame(int dt,int frozen,int changed) {
     endFrozenDirector();
     return ticks;
 }
+extern "C" __declspec(dllexport) void controls(unsigned value){recordedControls=value;}
+extern "C" __declspec(dllexport) void liveHold(unsigned value){sFreeze=value!=0;}
+extern "C" __declspec(dllexport) int practiceHold(){return heldDuringDirect|(sFreeze<<1)|(sReplayHold<<2);}
 extern "C" __declspec(dllexport) int phase(){return gpMarDirector->mTickBudget;}
 extern "C" __declspec(dllexport) int oldPhase(){return director.mTickBudget;}
 extern "C" __declspec(dllexport) int staleEnd(){endFrozenDirector();return gpMarDirector->mTickBudget;}
@@ -76,6 +84,18 @@ extern "C" __declspec(dllexport) int staleEnd(){endFrozenDirector();return gpMar
         self.assertEqual([self.dll.frame(24, 0, 0) for _ in range(5)], [4, 5, 5, 5, 5])
         self.assertEqual(self.dll.phase(), 0)
         self.assertEqual(self.dll.staleEnd(), 0)
+
+    def test_only_a_recorded_practice_hold_owns_the_replay_live_hooks(self):
+        self.dll.reset(0)
+        for frozen, controls, expected in ((1, 3, 0), (1, 5, 1), (0, 5, 0), (1, 7, 1), (1, 0, 0)):
+            self.dll.controls(controls)
+            self.dll.frame(24, frozen, 0)
+            # Upper bits would mean the borrowed hold leaked past the call.
+            self.assertEqual(self.dll.practiceHold(), expected)
+        self.dll.controls(5)
+        self.dll.liveHold(1)
+        self.dll.frame(24, 1, 0)
+        self.assertEqual(self.dll.practiceHold(), 3)
 
     def test_changed_or_departing_director_is_not_rewound(self):
         self.dll.reset(0)

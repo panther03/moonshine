@@ -35,8 +35,8 @@ def pipeline_fixture(text):
     text = text.replace('#define FIXTURE_WRITES 16', '#define FIXTURE_WRITES 4')
     text = text.replace('#define FIXTURE_FILE_BYTES 6000000', '#define FIXTURE_FILE_BYTES 8000000')
     text = text.replace('static u8 testPayload[', 'static __attribute__((aligned(32))) u8 testPayload[')
-    text = text.replace('static int f_close(FIL *f) { (void)f; return FR_OK; }',
-                        'static u32 closedFiles;\nstatic int f_close(FIL *f) { (void)f; ++closedFiles; return FR_OK; }')
+    text = text.replace('static int f_close(FIL *f) {',
+                        'static u32 closedFiles;\nstatic int f_close(FIL *f) { ++closedFiles;')
     return fixture(text)
 
 

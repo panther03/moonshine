@@ -30,7 +30,7 @@ typedef int s32;
 #include "susamune/ghost_provenance.h"
 #include "susamune/ghost_trace_compression.h"
 #include "susamune/ghost_recording.hxx"
-namespace TGameSequence {enum Area {AREA_NONE=0xA,AREA_TEST10=0xC,AREA_OPTION=0xF};}
+namespace TGameSequence {enum Area {AREA_NONE=0xA,AREA_TEST10=0xC,AREA_PINNAPARCO=0xD,AREA_OPTION=0xF};}
 namespace LevelWarp {unsigned char parentArea(unsigned char area){return area==7||area==14||area==40?6:255;}}
 namespace GhostRecordingNative {void poll(){}}
 namespace GhostTraceBranchOwner { State state; }
@@ -45,7 +45,7 @@ namespace GhostSpinObservation {bool install(Queue&q,Mode m){q.mode=m;return tru
 namespace ILing {void captureTraceContext(unsigned*out){std::memset(out,0,24);}}
 namespace ReplaySession {bool blocksResults(){return false;}}
 namespace PracticeSession {bool assisted(){return false;}}
-enum {SETTING_FMV_SKIPS=5};static struct FakeSettings {unsigned get(unsigned){return 1;}}gSettings;
+enum {SETTING_FMV_SKIPS=5};static struct FakeSettings {bool enabled=true;unsigned get(unsigned){return 1;}bool ghostRecordingEnabled(){return enabled;}}gSettings;
 namespace GhostTraceHooks { unsigned capabilities(){return 0;} }
 namespace Ghost {bool observerActive(){return false;}bool observerPreparing(){return false;}bool observerStatsSuppressed(){return false;}}
 namespace GhostSimulation {struct Snapshot{unsigned char bytes[64];};}
@@ -57,15 +57,20 @@ static bool OSDisableInterrupts(){return true;}static void OSRestoreInterrupts(b
 static void DCStoreRange(void*,unsigned){}static void DCInvalidateRange(void*,unsigned){}
 namespace GhostTraceFlat {bool active(){return false;}}
 namespace GhostTrace {
-unsigned prepareNextRun(unsigned){return 0;}unsigned discardOperation(){return MS_TRACE_DISCARD;}unsigned retainOperation(){return MS_TRACE_KEEP;}bool fastPreparedRun(unsigned){return false;}void revokePreparation(){}
+unsigned prepareNextRun(unsigned){return 0;}unsigned discardOperation(){return MS_TRACE_DISCARD;}unsigned retainOperation(){return MS_TRACE_KEEP;}bool fastPreparedRun(unsigned,bool=false){return false;}bool queueCapacityReady(unsigned){return false;}void revokePreparation(){}
 namespace {
 struct ContactSample {unsigned words[22];};struct CameraSample {unsigned words[22];};
 struct StageStart {unsigned words[16];unsigned char flags[0x380];unsigned npcPollutionPhase,observations;};
 """
 GLOBALS=r"""
 static State s;static MsTraceMailbox mailbox;static bool bootReady;
+enum RamBankPhase { RAM_BANK_IDLE, RAM_BANK_CAPTURE, RAM_BANK_STORAGE };
+struct RamBank {unsigned bank;RamBankPhase phase;};static RamBank ramBank;
+constexpr unsigned kRamBankPayload=(MS_TRACE_BUFFER_BYTES-sizeof(State))&~31u;
+bool bufferingRam(){return ramBank.phase==RAM_BANK_CAPTURE;}void serviceRamBank();
 static CheckpointController*checkpoints;static MsTraceFenceInfo hostFence;static MsTraceBranchMailbox hostBranch;
-static unsigned char actorBytes[MOONSHINE_GHOST_ARAM_BYTES];static unsigned char*actors=actorBytes;
+alignas(32) static unsigned char actorBytes[MOONSHINE_GHOST_ARAM_BYTES];
+static auto &actorKeys=*reinterpret_cast<unsigned(*)[1024]>(actorBytes);
 static unsigned char dataBuffers[2][MS_TRACE_BUFFER_BYTES];
 static unsigned char*buffer(unsigned index){return dataBuffers[index];}
 static void checkpointPoll();static unsigned checkpointBoundary();static bool sourcePinned();static bool forkBlocksCapture();static bool issueCheckpointFence();static bool atomicContinuationPending();
@@ -78,7 +83,7 @@ static GhostTrace::CheckpointSnapshot snapshots[3];
 static bool mockLoad(const void*,unsigned,bool,bool){return false;}static bool mockCheckpoint(GhostRecording::Checkpoint&,bool){return false;}static int mockDiscard(GhostRecording::Identity,bool){return 0;}
 #define API extern "C" __declspec(dllexport)
 API int reset(){
- using namespace GhostTrace;s={};mailbox={};hostFence={};hostBranch={};checkpoints=nullptr;bootReady=true;s.magic=MS_TRACE_MAGIC;
+ using namespace GhostTrace;s={};ramBank={};mailbox={};hostFence={};hostBranch={};checkpoints=nullptr;bootReady=true;s.magic=MS_TRACE_MAGIC;
  mailbox.response={MS_TRACE_MAGIC,MS_TRACE_VERSION,testNonce,0,MS_TRACE_IDLE,0,0,0};
  hostBranch.response={MS_TRACE_BRANCH_MAGIC,MS_TRACE_BRANCH_VERSION,testNonce,0,0,{0,0,0}};poll();
  memset(snapshots,0,sizeof(snapshots));GhostRecording::runtime=nullptr;
@@ -104,7 +109,7 @@ API int record(unsigned frame,unsigned tick,unsigned value){using namespace Ghos
 API int save(unsigned slot,unsigned generation){return slot<3&&GhostRecording::captureCheckpoint(snapshots[slot])&&snapshots[slot].magic&&GhostRecording::checkpointSaved(slot,generation);}
 API const void*snapshot(unsigned slot){return snapshots+slot;}
 API int abandonSave(){GhostRecording::CheckpointSave transaction;GhostTrace::CheckpointSnapshot copy;return transaction.capture(copy);}
-API int exportable(unsigned slot){auto copy=snapshots[slot];return GhostRecording::checkpointExport(copy);}
+API int exportable(unsigned slot){auto copy=snapshots[slot];return GhostRecording::checkpointExport(copy)&&!copy.magic&&GhostTrace::checkpointValid(copy);}
 API int ready(unsigned slot){return GhostTrace::checkpointReady(snapshots[slot]);}
 API int load(unsigned slot,unsigned generation){return GhostRecording::prepareCheckpointLoad(snapshots[slot],slot,generation);}
 API int commit(){return GhostRecording::commitCheckpointLoad();}
@@ -137,8 +142,9 @@ API unsigned queued(unsigned index){return GhostTrace::s.used[index&1u];}
 API unsigned sealed(unsigned index){return GhostTrace::s.sealed[index&1u];}
 API unsigned activeBuffer(){return GhostTrace::s.active;}
 API int bulk(unsigned first,unsigned count){for(unsigned i=0;i<count;++i)if(!record(first+i,(first+i)*4,first+i))return 0;return 1;}
-API void poisonBaselines(){using namespace GhostTrace;s.inputSeen=s.cameraSeen=s.mirrorSeen=true;s.contactMask=~0u;s.actorSerial=777;for(auto&v:s.blobPointer)v=1;memset(actors,1,MOONSHINE_GHOST_ARAM_BYTES);}
-API int freshBaselines(){using namespace GhostTrace;if(s.inputSeen||s.cameraSeen||s.mirrorSeen||s.contactMask||s.actorSerial)return 0;for(auto v:s.blobPointer)if(v)return 0;for(unsigned i=0;i<MOONSHINE_GHOST_ARAM_BYTES;++i)if(actors[i])return 0;return 1;}
+API void poisonBaselines(){using namespace GhostTrace;s.inputSeen=s.cameraSeen=s.mirrorSeen=true;s.contactMask=~0u;s.actorSerial=777;for(auto&v:s.blobPointer)v=1;memset(actorBytes,1,sizeof(actorBytes));}
+API int freshBaselines(){using namespace GhostTrace;if(s.inputSeen||s.cameraSeen||s.mirrorSeen||s.contactMask||s.actorSerial)return 0;for(auto v:s.blobPointer)if(v)return 0;for(auto key:actorKeys)if(key)return 0;return 1;}
+API int payloadWasUntouched(){using namespace GhostTrace;return actorBytes[sizeof(actorKeys)]==1;}
 API unsigned metadataRun(){auto*d=GhostRecordingLifecycle::active(managerRuntime.state);return d?d->identity.run:0;}
 API unsigned runtimeBytes(){return sizeof(managerRuntime);}
 """
@@ -297,7 +303,7 @@ class NativeProducerTests(unittest.TestCase):
  def test_actual_fork_preserves_prefix_and_resumes_global_clock(self):
   self.checkpoint();source=self.producer.run();self.pump(8);self.producer.record(20,80,200);self.producer.poisonBaselines()
   self.assertEqual(self.producer.load(0,11),0);self.assertEqual(self.producer.hold(),1);self.assertEqual(self.producer.commit(),0);self.assertEqual(self.settled(),1)
-  tail=self.producer.run();self.assertNotEqual(tail,source);self.assertEqual(self.producer.freshBaselines(),1);self.assertEqual(self.producer.record(21,84,999),0)
+  tail=self.producer.run();self.assertNotEqual(tail,source);self.assertEqual(self.producer.freshBaselines(),1);self.assertEqual(self.producer.payloadWasUntouched(),1);self.assertEqual(self.producer.record(21,84,999),0)
   marker=self.data(f'ref_12345678_{tail:08X}_464F524B_00000001_00000001.msgb');self.assertEqual(len(marker),128);self.assertIsNotNone(self.file(source))
   self.producer.audio(5);self.assertEqual(self.producer.commit(),1);self.assertEqual(self.producer.hold(),0);self.assertEqual((self.producer.frame(),self.producer.tick()),(10,40));self.assertEqual(self.producer.metadataRun(),tail)
   self.assertEqual(self.producer.record(11,44,300),1);self.assertEqual(self.producer.finish(),1);self.pump(20);self.assertIsNotNone(self.file(tail,'msgt'))
@@ -372,8 +378,12 @@ class NativeProducerTests(unittest.TestCase):
   self.assertEqual(self.producer.record(10,40,100),1);source=self.producer.run();self.assertEqual(self.producer.abandonSave(),1)
   self.assertEqual(self.producer.pinrefs(),0);self.assertEqual(self.producer.owned(source),1);self.pump(8);self.assertEqual(self.producer.owned(source),0)
   self.assertEqual(self.producer.save(1,12),1);self.pump(8);self.assertEqual(self.producer.ready(1),1)
- def test_export_refuses_unpinned_persistent_checkpoint(self):
-  self.checkpoint();self.assertEqual(self.producer.exportable(0),0);self.pump(8);self.assertEqual(self.producer.exportable(0),0)
+ def test_portable_export_detaches_only_the_archive_copy(self):
+  self.checkpoint();before=C.string_at(self.producer.snapshot(0),96)
+  self.assertEqual(self.producer.exportable(0),1);self.pump(8)
+  self.assertEqual(self.producer.exportable(0),1)
+  self.assertEqual(C.string_at(self.producer.snapshot(0),96),before)
+  self.assertEqual(self.producer.ready(0),1)
  def test_cancel_before_finalizing_preserves_current_recording(self):
   self.checkpoint();source=self.producer.run();self.assertEqual(self.producer.load(0,11),0);self.producer.cancel()
   self.assertEqual(self.producer.metadataRun(),source);self.assertEqual(self.producer.record(11,44,101),1)

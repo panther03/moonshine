@@ -15,6 +15,7 @@
 #include "SMS/System/MarDirector.hxx"
 #include "susamune/addresses.hxx"
 #include "susamune/glyphs.hxx"
+#include "susamune/ghost_world_runtime.hxx"
 #include "susamune/menu.hxx"
 #include "susamune/settings.hxx"
 
@@ -171,7 +172,8 @@ void update(bool allowInput) {
         sCursor = (u8)((sCursor + 1) & 3);
     }
 
-    if (pressed & (JUTGamePad::DPAD_UP | JUTGamePad::DPAD_DOWN)) {
+    if ((pressed & (JUTGamePad::DPAD_UP | JUTGamePad::DPAD_DOWN)) &&
+        !GhostWorldRuntime::temporarySettings()) {
         // Cursor 3 is the original code's hidden-cursor state. Editing from
         // there returns to the first digit.
         if (sCursor >= 3) {

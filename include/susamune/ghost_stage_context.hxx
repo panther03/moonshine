@@ -17,6 +17,7 @@ void init();
 bool sample(Sample *out);
 // Scene identity is available before the resource worker finishes.
 u32 generation();
+bool fastTextSuppressed();
 void invalidateAfterRestore();
 bool restoredStage();
 }

@@ -9,6 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PREAMBLE = r'''
 #include "susamune/state_storage.hxx"
+#include "susamune/tas_tape_codec.hxx"
 #include "susamune/state_export_plan.h"
 #include "susamune/state_pool_memory.h"
 #include "susamune/transfer_lease.hxx"
@@ -112,7 +113,7 @@ __declspec(dllexport) u32 prepareProject(u32 corrupt) {
  p.components[0]={1,101,100,0,p.sceneKey};p.components[1]={2,102,120,42,p.sceneKey};
  p.tape={3,103,676};p.tapeFrames=42;
  if(corrupt==1)p.components[1].componentId=1;if(corrupt==2)p.components[0].frames=1;
- if(corrupt==3)p.components[1].frames=4097;if(corrupt==4)p.currentRole=2;
+ if(corrupt==3)p.components[1].frames=SUSAMUNE_TAS_MAX_FRAMES+1;if(corrupt==4)p.currentRole=2;
  if(corrupt==5)p.components[2].sceneKey=1;if(corrupt==6)p.components[1].packedBytes=SUSAMUNE_STATE_POOL_EXPANDED_SIZE;
  if(corrupt==7)p.componentCount=3;if(corrupt==8)p.startKey[1]=0;
  if(corrupt==9)p.tape.componentId=0;
@@ -240,6 +241,21 @@ __declspec(dllexport) u32 beginTape(u32 frames,u32 transitions,u32 fault) {
  SusamuneTasRequest request={10,0,0,3,0,{0,0},0};request.checksum=SusamuneTasRequestCrc(&request);
  return StateStorage::startTapeExport(h,take,fault==3?0:tapeFrames,tapeTransitions,request);
 }
+__declspec(dllexport) u32 beginPackedTape(u32 fault) {
+ SusamuneTasTakeData take={};take.version=SUSAMUNE_TAS_PACKED_TAPE_VERSION;take.frames=take.position=8192;
+ take.transitionCount=2;take.originKey[0]=17;take.startScene=take.endScene=0x10203;
+ unsigned bytes=TasTape::kIndex;
+ for(u32 i=0;i<take.frames;++i){
+  TasTape::Frame frame={};frame.input.buttons=i/8;frame.fingerprint=i*7;
+  if(!TasTape::append(tapeFrames,i,bytes,frame))return 0;
+ }
+ take.reserved[0]=bytes;
+ if(fault==1)tapeFrames[0]^=4;
+ for(u32 i=0;i<sizeof(tapeTransitions);++i)tapeTransitions[i]=(u8)(i%197);
+ SusamuneStateArchiveHeader h={};h.gameId=0x474D5350;h.buildCrc=123;
+ SusamuneTasRequest request={10,0,0,3,0,{0,0},0};request.checksum=SusamuneTasRequestCrc(&request);
+ return StateStorage::startTapeExport(h,take,tapeFrames,tapeTransitions,request);
+}
 __declspec(dllexport) u32 tapeExportOwnership(void) {
  int staging=-1,request=-1;for(u32 i=0;i<flushCount;++i){
   if(flushed[i].address==testStaging && flushed[i].size==testMailbox.header.packedSize)staging=i;
@@ -270,8 +286,17 @@ __declspec(dllexport) u32 readTape(void) {
  if(!StateStorage::takeResult(result))return 0;
  struct Consume {StateStorage::ResultToken token;~Consume(){StateStorage::consumeResult(token);}} consumed={result.token};
  if(!StateStorage::tapePayload(result,take,frames,transitions))return 0;
- if(frames!=testStaging+4||transitions!=testStaging+4+take.frames*16)return 0;
- for(u32 i=0;i<take.frames*16;++i)if(((const u8*)frames)[i]!=(u8)(i%251))return 0;
+ const auto*frameData=static_cast<const u8*>(frames);
+ if(frameData!=testStaging+4||transitions!=testStaging+4+SusamuneTasFrameBytes(&take))return 0;
+ if(take.version==SUSAMUNE_TAS_PACKED_TAPE_VERSION){
+  if(take.frames!=8192)return 0;
+  for(u32 i=0;i<take.frames;++i){
+   const auto frame=TasTape::frameAt(frameData,i);
+   if(frame.input.buttons!=i/8||frame.fingerprint!=i*7)return 0;
+  }
+ }else{
+  for(u32 i=0;i<take.frames*16;++i)if(frameData[i]!=(u8)(i%251))return 0;
+ }
  for(u32 i=0;i<take.transitionCount*16;++i)if(((const u8*)transitions)[i]!=(u8)(i%197))return 0;
  return 1;
 }
@@ -340,6 +365,21 @@ const size_t kStaging=reinterpret_cast<size_t>(testStaging);''' + source[end:]
                 self.assertEqual(self.lib.beginTapeRead(),1)
                 self.lib.tapeImportReceipt(fault)
                 self.assertEqual(self.lib.readTape(),0)
+
+    def test_packed_tape_round_trip_keeps_index_and_transitions(self):
+        self.assertEqual(self.lib.beginPackedTape(0), 1)
+        self.assertEqual(self.lib.tapeExportOwnership(), 1)
+        self.assertEqual(self.lib.completeTapeExport(), 1)
+        self.assertEqual(self.lib.beginTapeRead(), 1)
+        self.lib.tapeImportReceipt(0)
+        self.assertEqual(self.lib.readTape(), 1)
+
+    def test_packed_tape_rejects_bad_index_even_with_valid_transport_checksums(self):
+        self.assertEqual(self.lib.beginPackedTape(1), 1)
+        self.assertEqual(self.lib.completeTapeExport(), 1)
+        self.assertEqual(self.lib.beginTapeRead(), 1)
+        self.lib.tapeImportReceipt(0)
+        self.assertEqual(self.lib.readTape(), 0)
 
     def test_project_manifest_enforces_roles_identity_capacity_and_start(self):
         self.lib.prepareProject(0)

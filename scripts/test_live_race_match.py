@@ -24,6 +24,7 @@ class LiveRaceMatchTests(unittest.TestCase):
         session = (ROOT / "src/live_race_session.cpp").read_text()
         code = r'''
 #define TIMEWARP_LIVE_RACING 1
+#define SUSAMUNE_GAME_VERSION 3
 #include "susamune/live_race.hxx"
 #include "susamune/live_race_session.hxx"
 #include "susamune/live_p2p.hxx"
@@ -31,6 +32,12 @@ class LiveRaceMatchTests(unittest.TestCase):
 #include "susamune/live_group.hxx"
 #include "susamune/live_invites.hxx"
 #include "susamune/ghost_format.h"
+#define SUSAMUNE_LIVE_ROOM_SIZE 0x800u // Host pointers are wider than PPC pointers.
+#define SUSAMUNE_LIVE_AUX_SIZE 0x180u
+alignas(32) static unsigned char roomStorage[SUSAMUNE_LIVE_ROOM_SIZE];
+alignas(32) static unsigned char auxStorage[SUSAMUNE_LIVE_AUX_SIZE];
+#define SUSAMUNE_LIVE_ROOM_PPC_BASE ((__UINTPTR_TYPE__)roomStorage)
+#define SUSAMUNE_LIVE_AUX_PPC_BASE ((__UINTPTR_TYPE__)auxStorage)
 extern "C" void* memset(void*p,int c,unsigned long long n){auto*b=(u8*)p;while(n--)*b++=(u8)c;return p;}
 extern "C" void* memcpy(void*p,const void*q,unsigned long long n){auto*b=(u8*)p;auto*a=(const u8*)q;while(n--)*b++=*a++;return p;}
 extern "C" unsigned long long strlen(const char*p){unsigned n=0;while(p[n])++n;return n;}
@@ -72,14 +79,15 @@ int onlineDefaultEpisode(int entry){return entry>=0&&entry<count()?(entry+3)%8:-
 bool copyWarpDiscardName(int,char*,unsigned,unsigned*){return false;}
 bool startOnline(int entry,int episode){if(entry<0||entry>=count()||episode<0||episode>7)return false;++starts[current];return true;}
 }
-namespace LiveGhost {enum{Channels=3};void setName(const char*,unsigned){} void setNameFor(unsigned,const char*,unsigned){} void resetFor(unsigned){} void resetAll(){}}
-namespace LiveInvites {int connected(State&,const TWLiveEndpoint&){return 0;}}
-struct Datagram {unsigned from,to,bytes;bool used;u8 data[256];};
-static Datagram queue[2048];static unsigned queueEnd,clockMs;static bool congested[2];
+namespace LiveGhost {enum{Channels=3};void setName(const char*,unsigned){} void setNameFor(unsigned,const char*,unsigned){} void resetFor(unsigned){} void resetAll(){} void reset(){}}
+struct Datagram {unsigned from,to,bytes;unsigned short port;bool used;u8 data[256];};
+static Datagram queue[2048];static unsigned queueEnd,clockMs;static bool congested[2], checkInvites;
+static unsigned long long OSGetTime(){return clockMs * 100ull + current;}
+using u64 = unsigned long long;
 static TWLiveEndpoint endpoints[2]={{{192,168,1,1},38400,0},{{192,168,1,2},38400,0}};
 static bool transmit(void*,const TWLiveEndpoint&to,const void*p,unsigned n){
  if(congested[current]||queueEnd==2048||n>256)return false;
- auto&q=queue[queueEnd++];q={};q.from=current;q.to=to.ip[3]-1;q.bytes=n;q.used=true;memcpy(q.data,p,n);return true;
+ auto&q=queue[queueEnd++];q={};q.from=current;q.to=to.ip[3]-1;q.bytes=n;q.port=to.port;q.used=true;memcpy(q.data,p,n);return true;
 }
 '''
         code += session[session.index("namespace LiveRaceSession {"):session.rindex("#endif")]
@@ -93,7 +101,7 @@ void receivedPose(void*,const MSRHeader&,const MSRPose&,unsigned){}
 void receiveVisual(unsigned,const MSRHeader&,const MSRPose&,unsigned){}
 '''
         code += match[match.index("bool validOptions("):match.index("bool begin(")]
-        code += function(match, "acceptConnection") + "\n}\n"
+        code += function(match, "acceptConnection") + function(match, "startSession") + "\n}\n"
         code += "\n".join(function(match, name) for name in ("configure", "ready", "newMatch", "chooseDraft", "onILResult", "onPlaylistResult", "forfeit", "endRace", "serviceAutoOpen"))
         code += "\n}\n"
         code += r'''
@@ -102,16 +110,18 @@ static Runtime peers[2];static Options opts[2];static Extra extras[2];static Liv
 static void select(unsigned p){current=p;s=peers[p];sOptions=opts[p];x=extras[p];sPlaylist=plans[p];sPlaylistSent=sent[p];}
 static void keep(){peers[current]=s;opts[current]=sOptions;extras[current]=x;plans[current]=sPlaylist;sent[current]=sPlaylistSent;}
 static void service(unsigned p){select(p);LiveRaceSession::tick(s.session,clockMs);acceptConnection();serviceRace();keep();}
-static int find(unsigned to,unsigned kind=0){for(unsigned i=0;i<queueEnd;++i)if(queue[i].used&&queue[i].to==to){MSRHeader h;if(MSRDecodeHeader(queue[i].data,queue[i].bytes,&h)&&(!kind||h.kind==kind))return i;}return -1;}
+static int find(unsigned to,unsigned kind=0){for(unsigned i=0;i<queueEnd;++i)if(queue[i].used&&queue[i].to==to&&queue[i].port==endpoints[to].port){MSRHeader h;if(MSRDecodeHeader(queue[i].data,queue[i].bytes,&h)&&(!kind||h.kind==kind))return i;}return -1;}
 static bool deliver(unsigned to,unsigned kind=0){
  const int index=find(to,kind);if(index<0)return false;
  Datagram q=queue[index];queue[index].used=false;select(to);
- const bool ok=LiveRaceSession::receivePacket(s.session,endpoints[q.from],q.data,q.bytes,clockMs);
+ const auto &from=endpoints[q.from];
+ const bool ok=(!checkInvites || !s.hosting || LiveInvites::permits(sInvites,from)) &&
+    LiveRaceSession::receivePacket(s.session,from,q.data,q.bytes,clockMs);
  acceptConnection();keep();return ok;
 }
 static void pump(unsigned rounds=12){for(unsigned i=0;i<rounds;++i){clockMs+=10;for(unsigned p=0;p<2;++p){for(unsigned n=0;n<4&&find(p)>=0;++n)deliver(p);service(p);}}}
 static bool connect(unsigned best=3,bool freeRoam=false,bool draft=false,bool setBo5=false,unsigned pool=0,bool playlist=false,bool editEmptyRoom=false){
- memset(peers,0,sizeof(peers));memset(opts,0,sizeof(opts));memset(extras,0,sizeof(extras));memset(queue,0,sizeof(queue));queueEnd=0;clockMs=1;
+ memset(peers,0,sizeof(peers));memset(opts,0,sizeof(opts));memset(extras,0,sizeof(extras));memset(queue,0,sizeof(queue));queueEnd=0;clockMs=1;checkInvites=false;endpoints[1].port=38400;
  stageActive[0]=stageActive[1]=false;transition[0]=transition[1]=false;memset(plans,0,sizeof(plans));sent[0]=sent[1]=0;
  starts[0]=starts[1]=blocked[0]=blocked[1]=0;congested[0]=congested[1]=false;
  for(unsigned p=0;p<2;++p){select(p);sOptions={};memcpy(sOptions.name,p?"Guest":"Host",p?6:5);sOptions.bestOf=best;sOptions.entry=2;sOptions.episode=4;sOptions.freeRoam=!p&&freeRoam&&!editEmptyRoom;
@@ -135,9 +145,10 @@ static bool connect(unsigned best=3,bool freeRoam=false,bool draft=false,bool se
 // The link drops and both sides restart their sessions with the same room, as
 // update() does after PEER_TIMEOUT: the match state must come back intact.
 static unsigned generation;
-static bool reconnect(){
+static bool reconnect(bool freshGuest=false){
  ++generation;
  for(unsigned p=0;p<2;++p){select(p);s.connected=false;x.reconnecting=true;
+  if(p && freshGuest){x={};s.phase=NO_MATCH;s.round=0;}
   LiveRaceSession::Config c={};memcpy(c.name,sOptions.name,16);c.pin=123456;c.nonceLow=p+1+2*generation;c.region=p;c.timing=MSR_TIMING_60HZ;
   if(!LiveRaceSession::init(s.session,c,kCallbacks))return false;
   TWLiveEndpoint any={};if(p?!LiveRaceSession::startGuest(s.session,endpoints[0],clockMs):!LiveRaceSession::startHost(s.session,any,clockMs))return false;keep();}
@@ -206,6 +217,71 @@ API unsigned emptySetupScenario(unsigned mode){
  CHECK(peers[0].round==1&&peers[1].round==1&&!starts[0]&&!starts[1]);
  select(0);s.connected=false;x.reconnecting=true;x.matchStarted=true;s.phase=RUNNING;
  CHECK(!canConfigureRace()&&!configure(sOptions));
+ return 0;
+}
+API unsigned reconnectSetupScenario(unsigned freshGuest){
+ CHECK(connect());
+ select(0);s.connected=false;x.reconnecting=true;
+ Options next=sOptions;next.freeRoam=true;CHECK(configure(next));
+ next.freeRoam=false;next.draft=true;CHECK(configure(next));
+ CHECK(s.newMatchNeeded&&!s.localReady&&!s.peerReady);keep();
+ CHECK(reconnect(freshGuest));
+ CHECK(peers[0].round==2&&peers[1].round==2);
+ CHECK(peers[0].phase==DRAFTING&&peers[1].phase==DRAFTING);
+ CHECK(opts[1].draft&&!opts[1].freeRoam&&!starts[0]&&!starts[1]);
+ return 0;
+}
+API unsigned reconnectPortScenario(unsigned changePort) {
+ CHECK(connect());
+ CHECK(race());
+ finish(0, 100); finish(1, 120); pump();
+ CHECK(peers[0].localWins == 1 && peers[1].peerWins == 1 && peers[0].round == 2);
+ const auto oldGuest = endpoints[1];
+ checkInvites = true;
+ LiveInvites::reset(sInvites, 123456, 1);
+ CHECK(LiveInvites::set(sInvites, 0, {oldGuest, 3456}));
+ CHECK(LiveInvites::connected(sInvites, oldGuest) == 0);
+ if (changePort) endpoints[1].port = 49152;
+ clockMs += 16000;
+ for (unsigned p = 0; p < 2; ++p) {
+  select(p);
+  LiveRaceSession::tick(s.session, clockMs);
+  CHECK(s.session.info.state == LiveRaceSession::FAILED);
+  s.connected = false; x.reconnecting = true;
+  s.own.secret = 123456;
+  s.friendCode = {endpoints[0], 123456};
+  CHECK(startSession(clockMs));
+  keep();
+ }
+ LiveP2P::Punch punch;
+ LiveP2P::reset(punch, 123456, LiveP2P::JOINER);
+ CHECK(LiveP2P::add(punch, endpoints[0], LiveP2P::HOST) == 0);
+ unsigned char packet[LiveP2P::PUNCH_BYTES];
+ CHECK(LiveP2P::due(punch, 0, clockMs, packet) == sizeof(packet));
+ auto otherAddress = endpoints[1];
+ ++otherAddress.ip[2];
+ CHECK(LiveInvites::receive(sInvites, otherAddress, packet, sizeof(packet), clockMs));
+ CHECK(!LiveInvites::permits(sInvites, otherAddress));
+ if (changePort) {
+  packet[7] ^= 1;
+  CHECK(LiveInvites::receive(sInvites, endpoints[1], packet, sizeof(packet), clockMs));
+  CHECK(!LiveInvites::permits(sInvites, endpoints[1]));
+  packet[7] ^= 1;
+ }
+ CHECK(LiveInvites::receive(sInvites, endpoints[1], packet, sizeof(packet), clockMs));
+ CHECK(LiveInvites::permits(sInvites, endpoints[1]));
+ if (changePort) CHECK(!LiveInvites::permits(sInvites, oldGuest));
+ pump(30);
+ CHECK(peers[0].connected && peers[1].connected &&
+       !extras[0].reconnecting && !extras[1].reconnecting);
+ CHECK(peers[0].round == 2 && peers[1].round == 2 && peers[0].localWins == 1 && peers[1].peerWins == 1);
+ CHECK(starts[0] == 1 && starts[1] == 1);
+ auto unexpectedPort = endpoints[1];
+ ++unexpectedPort.port;
+ CHECK(LiveInvites::receive(sInvites, unexpectedPort, packet, sizeof(packet), clockMs));
+ CHECK(!LiveInvites::permits(sInvites, unexpectedPort));
+ CHECK(LiveInvites::permits(sInvites, endpoints[1]));
+ CHECK(race());
  return 0;
 }
 API unsigned setupScenario(unsigned mode){
@@ -557,7 +633,8 @@ API int playlistScenario(unsigned test){
             "-fuse-ld=lld", "-Wl,/noentry", "-O2", "-ffast-math",
             "-I", str(work), "-I", str(ROOT / "include"), str(cpp),
             str(ROOT / "src/live_draft.cpp"), str(ROOT / "src/live_playlist.cpp"),
-            str(ROOT / "src/live_group.cpp"), str(ROOT / "src/live_group_rules.cpp"), "-o", str(dll)],
+            str(ROOT / "src/live_group.cpp"), str(ROOT / "src/live_group_rules.cpp"),
+            str(ROOT / "src/live_invites.cpp"), "-o", str(dll)],
             capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stdout + result.stderr)
@@ -591,6 +668,18 @@ API int playlistScenario(unsigned test){
                 line = self.lib.emptySetupScenario(mode)
                 detail = self.generated.splitlines()[line - 1] if line else ""
                 self.assertEqual(line, 0, detail)
+
+    def test_empty_room_edits_reach_returning_and_fresh_guests(self):
+        for fresh_guest in (False, True):
+            with self.subTest(fresh_guest=fresh_guest):
+                line = self.lib.reconnectSetupScenario(fresh_guest)
+                self.assertEqual(line, 0, self.generated.splitlines()[line - 1] if line else "")
+
+    def test_returning_guest_can_keep_or_change_nat_port(self):
+        for port_changed in (False, True):
+            with self.subTest(port_changed=port_changed):
+                line = self.lib.reconnectPortScenario(port_changed)
+                self.assertEqual(line, 0, self.generated.splitlines()[line - 1] if line else "")
 
     def test_setup_changes_before_first_race(self):
         for mode in range(3):

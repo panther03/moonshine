@@ -24,11 +24,11 @@ class PracticeInputGateTests(unittest.TestCase):
         production = ROOT / "src/practice_session.cpp"
         functions = "\n".join(function_source(production, signature) for signature in (
             "void stripControlInput(", "void consumeControlInput()",
-            "bool requestPauseToggle(", "bool requestStep("))
+            "bool manualStepAvailable(", "bool requestPauseToggle(", "bool requestStep("))
         functions += function_source(ROOT / "src/binds.cpp", "bool Binds::wasPressed(")
         functions += function_source(ROOT / "src/binds.cpp", "bool Binds::wasPressedPracticeRaw(")
         dispatch = (ROOT / "src/main.cpp").read_text(encoding="utf-8").split(
-            "if (!practiceModal) {", 1)[1].split(
+            "if (!practiceModal && !seekOwnsInput) {", 1)[1].split(
             "if (gBinds.wasPressed(BIND_FREE_CAMERA))", 1)[0]
         source = Path(cls.folder.name) / "gates.cpp"
         source.write_text(r'''
@@ -45,13 +45,25 @@ static bool sPaused,sPausePending,sCollisionHooksReady,sStateHookReady,sRecord,s
 static bool sStepQueued,sAvailable,sActionable;
 static u8 sMenuAction,sSpinRemaining;
 static u32 sSteps,invalidations,stops;
-static bool classicSuppressed,nativePause;
+static bool classicSuppressed,nativePause,watching,watchPaused;
+static unsigned watchRequests[2];
 struct TPauseMenu2 {enum {MENU_APPEARING=0,MENU_OPEN=1,MENU_SAVING=3};unsigned mState;};
 static TPauseMenu2 pauseMenu;
 static struct {TPauseMenu2 *mPauseMenu;} director={&pauseMenu},*gpMarDirector=&director;
 bool nativePaused(){return nativePause;}
 bool mem1(const void *p,unsigned){return p!=nullptr;}
 namespace Ghost { bool observerActive() { return false; } }
+namespace GhostWorldRuntime {
+bool active() { return watching; }
+bool viewingPaused() { return watching && watchPaused; }
+bool viewingPause(bool step) {
+    if (!watching) return false;
+    ++watchRequests[step];
+    watchPaused=step || !watchPaused;
+    return true;
+}
+}
+namespace GhostComparisonNative { bool paused() { return false; } bool pause(bool) { return false; } }
 namespace WarpWheel { void suppressClassicInstantUntilRelease() { classicSuppressed=true; } }
 namespace CrashReport { void note(unsigned,unsigned,unsigned) {} }
 static const unsigned SUSAMUNE_CRASH_EVENT_PRACTICE=1;
@@ -70,7 +82,8 @@ bool requestStep() { return ::requestStep(false); }
 extern "C" __declspec(dllexport) unsigned dispatch(unsigned pause,unsigned before,unsigned now) {
     localBinds.mMask[BIND_PRACTICE_PAUSE]=(u16)pause;
     localBinds.mPrevHeld=(u16)before;localBinds.mHeld=(u16)now;
-    const bool stepOverridesShortcut=!gBinds.recording() && PracticeSession::paused() &&
+    const bool stepOverridesShortcut=!gBinds.recording() &&
+        (PracticeSession::paused() || GhostWorldRuntime::viewingPaused()) &&
         gBinds.wasPressedSubsetRaw(BIND_PRACTICE_STEP);
     bool practiceStepConsumed=false;
 ''' + dispatch + r'''
@@ -81,13 +94,16 @@ extern "C" __declspec(dllexport) void reset(unsigned flags,unsigned bind) {
     sAvailable=(flags&8)==0;sCollisionHooksReady=(flags&16)==0;sStateHookReady=true;
     sRecord=flags&32;sReplay=false;sFreeCamera=false;nativePause=false;pauseMenu.mState=1;director.mPauseMenu=&pauseMenu;
     sStepQueued=false;sStripButtons=0;sMenuAction=0;sSpinRemaining=0;
-    sSteps=invalidations=stops=0;classicSuppressed=false;
+    sSteps=invalidations=stops=0;classicSuppressed=watching=watchPaused=false;
+    watchRequests[0]=watchRequests[1]=0;
     for (unsigned i=0;i<BIND_COUNT;++i) localBinds.mMask[i]=0;
     localBinds.mMask[BIND_PRACTICE_STEP]=(u16)bind;
     localBinds.mMask[BIND_PRACTICE_PAUSE]=4;
     localBinds.mHeld=localBinds.mPrevHeld=0;
     localBinds.mRecState=0;localBinds.mRecSilent=false;
 }
+extern "C" __declspec(dllexport) void watch(unsigned active){watching=active!=0;}
+extern "C" __declspec(dllexport) unsigned viewer_requests(unsigned step){return watchRequests[step];}
 extern "C" __declspec(dllexport) unsigned edge(unsigned previous,unsigned current,
                                                unsigned silent,unsigned recorder) {
     localBinds.mPrevHeld=(u16)previous;localBinds.mHeld=(u16)current;
@@ -132,6 +148,18 @@ extern "C" __declspec(dllexport) unsigned filter(unsigned add,const SusamunePrac
 
     def setUp(self):
         self.lib.reset(5, 8)
+
+    def test_watch_controls_leave_live_practice_and_mario_inputs_alone(self):
+        for menu in (0, 1):
+            for kind in (0, 1):
+                self.lib.reset(4, 8)
+                self.lib.watch(1)
+                self.assertEqual(self.lib.request(kind, menu), 1)
+                self.assertEqual(self.lib.viewer_requests(int(not kind)), 1)
+                out, _ = self.filtered(buttons=0x10c, analogA=255)
+                self.assertEqual((out.buttons, out.analogA), (0x10c, 255))
+                self.lib.watch(0)
+                self.assertNotEqual(self.lib.request(kind, menu) & 1, 0)
 
     def test_resume_keeps_free_camera_for_both_shortcut_and_menu(self):
         self.assertEqual(self.lib.resumeCamera(0), 1)

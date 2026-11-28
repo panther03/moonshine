@@ -15,6 +15,16 @@ class TraceStartupTests(unittest.TestCase):
   prefix='''#include <cstring>
 #include <cstdio>
 #include "susamune/ghost_trace.h"
+namespace GhostSpinObservation {
+struct Queue {};enum { RECORD };
+bool install(Queue&,unsigned){return true;}bool uninstall(unsigned){return true;}
+}
+namespace GhostRecording {bool continueOrdinaryStage(unsigned,unsigned){return false;}}
+void flushBackground(){}void revokePreparation(){}void drainSpin(){}
+unsigned retainOperation(){return MS_TRACE_KEEP;}
+unsigned discardOperation(){return MS_TRACE_DISCARD;}
+bool atomicContinuationPending(){return false;}
+bool automaticReply(){return false;}bool automaticWritable(){return false;}
 struct TMarioGamePad {unsigned char bytes[240];};struct TMarioControllerWork {unsigned char bytes[36];};
 struct ContactSample {unsigned role,pointer,valid,reserved;unsigned char triangle[0x48];};struct CameraSample {unsigned pointer,mode,child,valid;unsigned char interpolation[0x48];};
 namespace GhostSimulation {struct Snapshot {unsigned char bytes[64];};}
@@ -25,9 +35,10 @@ typedef int s32;
 struct Timer {unsigned serial=1;bool ready=true;unsigned attemptSerial(){return serial;}bool currentQf(s32*q){*q=0;return ready;}} gQFTTimer;
 namespace GhostStageContext {struct Sample {unsigned generation;};unsigned serial=4;bool valid=true;unsigned generation(){return valid?serial:0;}bool sample(Sample*p){p->generation=serial;return valid;}}
 void flushRandom(){} void flushOrdinaryFinish(){}
+bool bufferingRam(){return false;}void serviceRamBank(){}
 void checkpointPoll(){} unsigned checkpointBoundary(){return ~0u;}
 bool issueCheckpointFence(){return false;} bool sourcePinned(){return false;} bool forkBlocksCapture(){return false;}
-namespace GhostWorldRuntime {bool hooksActive(){return false;}}
+namespace GhostWorldRuntime {bool hooksActive(){return false;} bool busy(){return false;}}
 void DCInvalidateRange(void*,unsigned){} void DCStoreRange(void*,unsigned){}
 '''+stage+'\n'+state+'''
 State s{};bool bootReady;volatile MsTraceMailbox mailbox{};

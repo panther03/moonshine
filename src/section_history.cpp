@@ -2,6 +2,7 @@
 #include "susamune/settings.hxx"
 #include "susamune/menu.hxx"
 #include "susamune/qft_timer.hxx"
+#include "susamune/qft_display.hxx"
 #include "Dolphin/printf.h"
 #include "Dolphin/string.h"
 #include "Dolphin/mem.h"
@@ -38,7 +39,7 @@ void SectionHistoryDisplay::draw(Menu *menu, bool timer) {
     // and its captured section history remain the protected implementation.
     const u8 enabled = gSettings.mValues[SETTING_TIMER_SECTIONS];
     gSettings.mValues[SETTING_TIMER_SECTIONS] = 0;
-    if (timer) gQFTTimer.draw(menu);
+    if (timer) gQftDisplay.drawHud(menu);
     gSettings.mValues[SETTING_TIMER_SECTIONS] = enabled;
     s32 qf;
     if (!enabled || !gQFTTimer.currentQf(&qf)) return;

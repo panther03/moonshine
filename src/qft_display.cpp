@@ -18,6 +18,7 @@
 namespace {
 
 bool sAnchorDrawn;
+bool sShortHudTime;
 int sAnchorWidth;
 char sAnchorText[20];
 
@@ -187,6 +188,25 @@ void QftDisplay::draw(Menu *menu, const char *text) const {
     }
 }
 
+void QftDisplay::drawHud(Menu *menu, const char *anchor) const {
+    const bool previous = sShortHudTime;
+    sShortHudTime = gSettings.twoDecimalTimers();
+    if (anchor) draw(menu, anchor);
+    else gQFTTimer.draw(menu);
+    sShortHudTime = previous;
+}
+
+const char *QftDisplay::lastHiddenDigit(const char *text) {
+    if (!sShortHudTime || !text || *text < '0' || *text > '9') return nullptr;
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const char *mark = text;
+    while (digit(*mark)) ++mark;
+    if (mark - text > 12 || *mark != ':' || !digit(mark[1]) || !digit(mark[2]) || mark[3] != '.' ||
+        !digit(mark[4]) || !digit(mark[5]) || !digit(mark[6]) || mark[7])
+        return nullptr;
+    return mark + 6;
+}
+
 #pragma clang section text=".foxtrot.text"
 
 bool QftDisplay::verticalGradient(const u8 (*textRgb)[3]) const {
@@ -231,7 +251,7 @@ void QftDisplay::beginEditor() {
     if (editing()) return;
     mDirtyBeforeEdit = mDirty;
     mEditor.begin(&mStyle, mTextRgb, mBackupRgb,
-                  SUSAMUNE_QFT_DISPLAY_TEXT_SLOTS, 0, nullptr,
+                  SUSAMUNE_QFT_DISPLAY_TEXT_SLOTS - gSettings.twoDecimalTimers(), 0, nullptr,
                   CreationEditor::CAP_ALL | CreationEditor::CAP_GRADIENT);
     mEditor.setGradientDirectionSetting(SETTING_QFT_VERTICAL_GRADIENT);
     mEditor.setGradientOptions(&mGradientOptions);
@@ -251,10 +271,12 @@ void QftDisplay::updateEditor(TMarioGamePad *pad) {
 
 void QftDisplay::drawEditor(Menu *menu) const {
     const u16 selected = mEditor.target() ? mEditor.target() - 1 : 0xffff;
+    const bool shortTime = gSettings.twoDecimalTimers();
+    const char *preview = shortTime ? "12:34:56" : "12:34:567";
     Creation::drawTextBox(menu, mStyle, mTextRgb,
-                          SUSAMUNE_QFT_DISPLAY_TEXT_SLOTS, "12:34:567",
+                          SUSAMUNE_QFT_DISPLAY_TEXT_SLOTS - shortTime, preview,
                           true, selected, mGradientOptions);
-    mEditor.draw(menu, "QFT timer editor", "12:34:567");
+    mEditor.draw(menu, "QFT timer editor", preview);
 }
 
 void QftDisplay::toggleLeadingZero() {

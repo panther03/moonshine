@@ -236,6 +236,13 @@ API unsigned outcode(float x,float y,float z,float w){return SusamuneCollisionOu
             self.dll.reset(1);self.dll.change(change)
             self.assertEqual(self.dll.run(),expected,change)
 
+    def test_floor_only_submits_one_triangle_in_a_large_active_pool(self):
+        self.dll.reset(9000)
+        self.dll.change(14)
+        self.assertEqual(self.dll.run(), 0x20001)
+        self.assertEqual(self.dll.color(0), 0xffe63cff)
+        self.assertEqual(self.dll.batches(), 1)
+
     def test_exact_deduplication_and_batches_cover_large_active_pools(self):
         self.dll.change(4)
         self.assertEqual(self.dll.run(),1)  # List links are not followed.

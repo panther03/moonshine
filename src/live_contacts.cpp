@@ -7,12 +7,9 @@
 #include "Dolphin/string.h"
 namespace LiveContacts {
 namespace {
-#if IS_EMULATOR
-SusamuneOnlineContacts local;
-#endif
 SusamuneOnlineContacts *book() {
 #if IS_EMULATOR
-    return &local;
+    return SUSAMUNE_DOLPHIN_CONTACTS_LIVE;
 #else
     const auto *cfg = SUSAMUNE_CFG_PPC_PTR;
     if (cfg->magic != SUSAMUNE_CFG_MAGIC || !(cfg->flags & SUSAMUNE_ONLINE_NAME_FLAG)) return nullptr;
@@ -25,8 +22,8 @@ SusamuneOnlineContacts *book() {
 void changed(SusamuneOnlineContacts *value) {
 #if !IS_EMULATOR
     DCStoreRange(value, sizeof(*value));
-    gSettings.markDirty();
 #endif
+    gSettings.markDirty();
 }
 }
 const char *name(unsigned slot) {

@@ -6,18 +6,21 @@ import json
 from pathlib import Path
 import re
 import struct
-from setup_dolphin_data import BLOCK, REGIONS, identity, private_write
+from setup_dolphin_data import (
+    BLOCK, CARD_BLOCK_LIMIT, GCI_HEADER, REGIONS, gci_block_count,
+    identity, private_write, read_gci_bytes,
+)
 from validate_ghost import validate_ghost, validate_imported_ghost
+import msgt_card
 
 KINDS = (("ghosts", re.compile(rb"ms_(?:p[0-35]_[0-9a-f]{16}|import_[0-9a-f]{16})$")),
          ("states", re.compile(rb"ms_state_[0-9]{8}$")),
          ("tas", re.compile(rb"ms_t[0-9]{8}_(?:project|s[0-9]{8})$")))
-MAX_GCI = 64 + 2043 * BLOCK
 
 def read_gci(path):
-    if path.is_symlink() or not 64 < path.stat().st_size <= MAX_GCI:
+    if path.is_symlink():
         raise ValueError("Unsupported save file: " + str(path))
-    raw = path.read_bytes()
+    raw = read_gci_bytes(path)
     owner, name = identity(raw)
     if owner not in {v[1] + b"SU" for v in REGIONS.values()}:
         return None
@@ -35,11 +38,14 @@ def scan(folder):
     return rows
 
 def check_room(directory, additions):
-    files = list(directory.glob("*.gci"));blocks = 0
-    for path in files:
-        raw = path.read_bytes();identity(raw);blocks += (len(raw)-64)//BLOCK
-    if len(files)+len(additions) > 127 or blocks+sum((len(raw)-64)//BLOCK for raw in additions) > 2043:
-        raise ValueError("Dolphin virtual card is full; archive unused files before importing")
+    files = list(directory.glob("*.gci"))
+    full = "Dolphin virtual card is full; archive unused files before importing"
+    if len(files) + len(additions) > 127:
+        raise ValueError(full)
+    blocks = sum((len(raw) - GCI_HEADER) // BLOCK for raw in additions)
+    blocks += sum(gci_block_count(path) for path in files)
+    if blocks > CARD_BLOCK_LIMIT:
+        raise ValueError(full)
 
 def export_files(data, output):
     if output.exists(): raise FileExistsError(output)
@@ -61,7 +67,8 @@ def import_files(data, source):
     manifest = source / "moonshine-files.json"
     if manifest.stat().st_size > 128 * 1024: raise ValueError("Oversized file manifest")
     document = json.loads(manifest.read_text())
-    if document.get("version") != 1 or not isinstance(document.get("files"), list) or len(document["files"]) > 381:
+    if (not isinstance(document, dict) or document.get("version") != 1
+            or not isinstance(document.get("files"), list) or len(document["files"]) > 381):
         raise ValueError("Unsupported file manifest")
     existing = {directory: scan(data / directory) for _, _, directory in REGIONS.values()}
     planned, seen = [], set()
@@ -103,12 +110,19 @@ def wrap(region, name, payload):
     struct.pack_into(">IIHHBBHHHI", header, 40, 0, 0xffffffff, 0, 0, 4, 0, 0, blocks, 0xffff, 0xffffffff)
     return bytes(header) + payload + bytes(blocks * BLOCK - len(payload))
 
-def import_ghost(data, region, source):
-    if source.stat().st_size > 4 * 1024 * 1024: raise ValueError("Oversized ghost")
-    payload = source.read_bytes()
-    validate_imported_ghost(payload, running_region=REGIONS[region][0]-1)
-    name = ("ms_import_" + hashlib.sha256(payload).hexdigest()[:16]).encode()
-    _, game, directory = REGIONS[region]
+def import_ghost(data, region, source, profile=0):
+    number, game, directory = REGIONS[region]
+    if source.suffix.lower() == ".msgt":
+        body = msgt_card.read_body(source)
+        name, payload = msgt_card.imported_payload(body, msgt_card.inspect_body(body),
+                                                   number - 1, profile, source.name)
+    else:
+        if profile:
+            raise ValueError("Only MSGT files can be imported to a personal profile")
+        if source.stat().st_size > 4 * 1024 * 1024: raise ValueError("Oversized ghost")
+        payload = source.read_bytes()
+        validate_imported_ghost(payload, running_region=number - 1)
+        name = ("ms_import_" + hashlib.sha256(payload).hexdigest()[:16]).encode()
     raw = wrap(region, name, payload)
     old = scan(data / directory).get((game+b"SU", name))
     if old:
@@ -123,6 +137,11 @@ def export_ghost(source, destination):
     if not item or item[2] != "ghosts": raise ValueError("Select a Moonshine ghost GCI")
     payload = item[3][64:]
     if len(payload) < 256: raise ValueError("Truncated ghost")
+    if payload.startswith(msgt_card.MANIFEST_MAGIC):
+        if destination.suffix.lower() != ".msgt":
+            raise ValueError("Use a .msgt extension for this recording")
+        private_write(destination, msgt_card.export_payload(payload, item[0], item[1]))
+        return destination
     size = struct.unpack_from(">I", payload, 8)[0]
     if not 256 <= size <= len(payload): raise ValueError("Invalid ghost length")
     payload = payload[:size];validate_ghost(payload)
@@ -134,11 +153,13 @@ def main():
     for name in ("export", "import"):
         p = sub.add_parser(name);p.add_argument("data", type=Path);p.add_argument("folder", type=Path)
     p = sub.add_parser("import-ghost");p.add_argument("data", type=Path);p.add_argument("region", choices=REGIONS);p.add_argument("ghost", type=Path)
+    p.add_argument("--profile", type=int, choices=msgt_card.PROFILES, default=0,
+                   help="personal profile for imported MSGT recordings")
     p = sub.add_parser("export-ghost");p.add_argument("gci", type=Path);p.add_argument("ghost", type=Path)
     a = parser.parse_args()
     if a.command == "export": print("Exported", export_files(a.data, a.folder), "files")
     elif a.command == "import": print("Imported", import_files(a.data, a.folder), "new files")
-    elif a.command == "import-ghost": print(import_ghost(a.data, a.region, a.ghost))
+    elif a.command == "import-ghost": print(import_ghost(a.data, a.region, a.ghost, a.profile))
     else: print(export_ghost(a.gci, a.ghost))
 
 if __name__ == "__main__":

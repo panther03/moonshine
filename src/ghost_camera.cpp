@@ -1,8 +1,8 @@
 #include "susamune/replay_camera.hxx"
-#include "Dolphin/GX.h"
 #include "susamune/mem2_map.h"
 #include "susamune/ghost_camera.hxx"
 #include "susamune/ghost.hxx"
+#include "susamune/ghost_comparison_native.hxx"
 #include "susamune/addresses.hxx"
 #include "susamune/retail_input.hxx"
 #include "susamune/settings.hxx"
@@ -78,7 +78,8 @@ void readRendered(CPolarSubCamera *camera) {
     sRenderedGeneration = sGeneration;
 }
 
-void apply(CPolarSubCamera *camera, const View &view) {
+__attribute__((noinline)) void applyPose(CPolarSubCamera *camera, const TVec3f &position,
+                                        const TVec3f &target, const TVec3f &up, f32 fovy) {
     restore();
     sOwner = camera;
     sDirector = gpMarDirector;
@@ -89,6 +90,24 @@ void apply(CPolarSubCamera *camera, const View &view) {
     sUp = camera->mUpVector;
     sFovy = camera->mProjectionFovy;
     memcpy(sRenderSaved, reinterpret_cast<u8 *>(camera)+0x124, sizeof(sRenderSaved));
+    camera->mTranslation = camera->mWorldTranslation = position;
+    camera->mTargetPos = target;
+    camera->mUpVector = up;
+    camera->mProjectionFovy = fovy;
+    *reinterpret_cast<TVec3f *>(reinterpret_cast<u8 *>(camera)+0x148) = target;
+    C_MTXPerspective(reinterpret_cast<f32 (*)[4]>(reinterpret_cast<u8 *>(camera)+0x16c),
+                     fovy, camera->mProjectionAspect, camera->mProjectionNear,
+                     camera->mProjectionFar);
+    C_MTXLookAt(camera->mTRSMatrix, reinterpret_cast<const Vec *>(&position),
+                reinterpret_cast<const Vec *>(&up), reinterpret_cast<const Vec *>(&target));
+}
+
+void setViewAngles(CPolarSubCamera *camera, const f32 *back) {
+    camera->mAngleYaw = static_cast<s16>(static_cast<s32>(atan2f(-back[0], -back[2])*10430.37835f+32768));
+    camera->mAnglePitch = static_cast<s16>(atan2f(back[1], retailSquareRoot(back[0]*back[0]+back[2]*back[2]))*10430.37835f);
+}
+
+void apply(CPolarSubCamera *camera, const View &view) {
     f32 m[3][3];
     matrix(view, m);
     TVec3f position, target, up;
@@ -96,18 +115,27 @@ void apply(CPolarSubCamera *camera, const View &view) {
     target.set(position.x - m[2][0]*1000, position.y - m[2][1]*1000,
                position.z - m[2][2]*1000);
     up.set(m[1][0], m[1][1], m[1][2]);
-    camera->mTranslation = camera->mWorldTranslation = position;
-    camera->mTargetPos = target;
-    camera->mUpVector = up;
-    camera->mProjectionFovy = view.fovy;
-    *reinterpret_cast<TVec3f *>(reinterpret_cast<u8 *>(camera)+0x148) = target;
-    C_MTXPerspective(reinterpret_cast<f32 (*)[4]>(reinterpret_cast<u8 *>(camera)+0x16c),
-                     view.fovy, camera->mProjectionAspect, camera->mProjectionNear,
-                     camera->mProjectionFar);
-    C_MTXLookAt(camera->mTRSMatrix, reinterpret_cast<const Vec *>(&position),
-                reinterpret_cast<const Vec *>(&up), reinterpret_cast<const Vec *>(&target));
-    camera->mAngleYaw = static_cast<s16>(static_cast<s32>(atan2f(-m[2][0], -m[2][2])*10430.37835f+32768));
-    camera->mAnglePitch = static_cast<s16>(atan2f(m[2][1], retailSquareRoot(m[2][0]*m[2][0]+m[2][2]*m[2][2]))*10430.37835f);
+    applyPose(camera, position, target, up, view.fovy);
+    setViewAngles(camera, m[2]);
+}
+
+void applyComparison(CPolarSubCamera *camera, const Vec &center, f32 separationSquared) {
+    restore();
+    const TVec3f target(center.x, center.y + 70.0f, center.z);
+    TVec3f offset = camera->mWorldTranslation - camera->mTargetPos;
+    f32 distance = retailSquareRoot(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z);
+    if (distance < 1.0f) {
+        offset.set(0.0f, 0.0f, 1.0f);
+        distance = 1.0f;
+    }
+    // Keep the retail angle and pull back as the two paths spread apart.
+    const f32 spread = retailSquareRoot(separationSquared < 36000000.0f ? separationSquared : 36000000.0f);
+    const f32 scale = ((distance > 500.0f ? distance : 500.0f) + 1.5f * spread) / distance;
+    const TVec3f position(target.x + offset.x * scale, target.y + offset.y * scale,
+                          target.z + offset.z * scale);
+    const TVec3f up = camera->mUpVector;
+    applyPose(camera, position, target, up, camera->mProjectionFovy);
+    setViewAngles(camera, camera->mTRSMatrix[2]);
 }
 }
 
@@ -151,21 +179,26 @@ __attribute__((noinline)) void performCamera(CPolarSubCamera *camera, u32 cue,
                                              JDrama::TGraphics *graphics) {
     if (cue & 3u) restore();
     View view;
-    const bool viewer = camera == gpCamera && (cue & 0x14u) && ready() && ReplayCamera::view(view);
-    const bool recorded = viewer || (camera == gpCamera && (cue & 0x14u) && ready() &&
-        !ModelEditorPreview::wanted() &&
+    const bool drawable = camera == gpCamera && (cue & 0x14u) && ready();
+    const bool viewer = drawable && ReplayCamera::view(view);
+    Vec focus;
+    f32 separationSquared;
+    const bool allowRecorded = drawable && !viewer && !ModelEditorPreview::wanted();
+    const bool comparison = allowRecorded && GhostComparisonNative::cameraFocus(focus, separationSquared);
+    const bool overrideDraw = viewer || comparison || (allowRecorded &&
         gSettings.get(SETTING_GHOST_CAMERA) == 1 && Ghost::recordedCameraView(&view));
-    if (recorded) {
+    if (overrideDraw) {
         if (cue & ~0x14u) ModelEditorPreview::perform(camera, cue & ~0x14u, graphics);
         if (viewer) {
-            GXDrawDone();
             restore();
+            // Capture the simulation matrices without loading a second GPU projection.
             reinterpret_cast<void (*)(CPolarSubCamera *, u32, JDrama::TGraphics *)>(kCameraPerform)(
-                camera, cue & 0x14u, graphics);
+                camera, 0x04u, graphics);
             ReplayCamera::saveGraphics(graphics);
         }
-        apply(camera, view);
-        // Recorded Watch owns draw only; Free continues through the existing hook.
+        if (comparison) applyComparison(camera, focus, separationSquared);
+        else apply(camera, view);
+        // Draw overrides leave the native movement pass in the existing hook.
         reinterpret_cast<void (*)(CPolarSubCamera *, u32, JDrama::TGraphics *)>(kCameraPerform)(
             camera, cue & 0x14u, graphics);
     } else ModelEditorPreview::perform(camera, cue, graphics);

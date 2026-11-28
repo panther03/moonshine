@@ -20,6 +20,28 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.tree("../console")
 
+    def test_public_profile_rejects_private_or_incomplete_cache(self):
+        spec = release.Release(79)
+        with tempfile.TemporaryDirectory() as directory, patch.object(release, "ROOT", Path(directory)):
+            for target in ("console", "emu"):
+                with self.subTest(target=target):
+                    tree = spec.tree(target)
+                    tree.mkdir(parents=True)
+                    flags = release.profile(spec, target)
+                    for name in ("MOONSHINE_GHOST_TRACE", "TIMEWARP_QF_MEMORY", "TIMEWARP_UPPER_MENU_CODE"):
+                        self.assertEqual(flags[name], "ON")
+                    for name in ("MOONSHINE_MEMORY_TELEMETRY", "MOONSHINE_MEMORY_CAPTURE",
+                                 "MOONSHINE_GHOST_TRACE_CONTROL"):
+                        self.assertEqual(flags[name], "OFF")
+                    cache = tree / "CMakeCache.txt"
+                    cache.write_text("".join(f"{k}:STRING={v}\n" for k, v in flags.items()))
+                    self.assertEqual(release.verified_profile(spec, target), flags)
+                    flags["MOONSHINE_GHOST_TRACE_CONTROL"] = "ON"
+                    del flags["MOONSHINE_GHOST_TRACE"]
+                    cache.write_text("".join(f"{k}:STRING={v}\n" for k, v in flags.items()))
+                    with self.assertRaisesRegex(ValueError, "MOONSHINE_GHOST_TRACE.*MOONSHINE_GHOST_TRACE_CONTROL"):
+                        release.verified_profile(spec, target)
+
     def test_existing_package_is_never_replaced(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)

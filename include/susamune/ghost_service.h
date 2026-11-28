@@ -13,6 +13,13 @@
 #define GHOST_SERVICE_SESSION_SIZE 0x00007200u
 #define GHOST_SERVICE_CAN_SORT_ROUTE 1u
 #define GHOST_SERVICE_SORTED_ROUTE 2u
+#define GHOST_SERVICE_CAN_DOWNLOAD_MSGT 4u
+#define GHOST_SERVICE_LEGACY_CATALOGUE 8u
+#define GHOST_SERVICE_FILE_ROUTE GHOST_SERVICE_API "/ghosts/"
+#define GHOST_SERVICE_MSGT_MAX_BYTES 104857600u
+#define GHOST_SERVICE_UPLOAD_RING_SIZE 65536u
+#define GHOST_SERVICE_FORMAT_SGHF 0u
+#define GHOST_SERVICE_FORMAT_MSGT 1u
 
 enum GhostServiceError {
     GHOST_SERVICE_NETWORK = -20, GHOST_SERVICE_TLS = -21,
@@ -23,12 +30,12 @@ enum GhostServiceError {
     GHOST_SERVICE_RATE_LIMIT = -30, GHOST_SERVICE_UNAVAILABLE = -31,
     GHOST_SERVICE_SORT_UNSUPPORTED = -32, GHOST_SERVICE_LINK_REQUIRED = -33,
     GHOST_SERVICE_LINK_EXPIRED = -34, GHOST_SERVICE_UPLOAD_REJECTED = -35,
-    GHOST_SERVICE_ACCOUNT_LIMIT = -36
+    GHOST_SERVICE_ACCOUNT_LIMIT = -36, GHOST_SERVICE_MSGT_UNSUPPORTED = -37
 };
 
 enum GhostServicePhase {
     GHOST_WEB_STARTUP = 1, GHOST_WEB_DNS, GHOST_WEB_TCP,
-    GHOST_WEB_TLS, GHOST_WEB_HTTP, GHOST_WEB_VALIDATE
+    GHOST_WEB_TLS, GHOST_WEB_HTTP, GHOST_WEB_VALIDATE, GHOST_WEB_UPLOAD, GHOST_WEB_PUBLISH
 };
 struct GhostServiceTrace {
     unsigned int phase, elapsedMs, startupMs, connectMs, httpStatus, tlsError, reused, retryAfter;
@@ -52,9 +59,17 @@ struct GhostServiceQuery {
     unsigned int sortRoute;
     unsigned int filter; /* area+1, episode+1, picker entry+1 in successive bytes */
 };
+static inline int GhostServiceTracePath(const char path[384]) {
+    /* This only distinguishes the routes; validate the full path separately. */
+    return path[1]=='f' && path[sizeof(GHOST_SERVICE_FILE_ROUTE)+36]=='m';
+}
 #define GHOST_SERVICE_ACCOUNT_MAGIC 0x47534131u
 #define GHOST_SERVICE_DESCRIPTION_MAX 240u
 struct GhostServiceUpload { char description[GHOST_SERVICE_DESCRIPTION_MAX + 1]; };
+struct GhostServiceTraceUpload {
+    struct GhostServiceUpload metadata;
+    unsigned int nonce, run;
+};
 static inline int GhostServiceDescriptionValid(const char *s) {
     return MoonshineKanaValid(s, GHOST_SERVICE_DESCRIPTION_MAX + 1);
 }

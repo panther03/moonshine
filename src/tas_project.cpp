@@ -12,7 +12,7 @@ extern SavestateManager *gSavestateMgr;
 
 namespace TasProject {
 namespace {
-enum Phase { IDLE, CAPTURE, STARTING, BEGIN_SAVE, EXPORT, COMMIT, READ, PLAN_OPEN, IMPORT, LOAD, CATALOG, RENAME, DELETE, TAPE_EXPORT, TAPE_IMPORT };
+enum Phase { IDLE, CAPTURE, STARTING, BEGIN_SAVE, EXPORT, COMMIT, READ, PLAN_OPEN, IMPORT, LOAD, CATALOG, RENAME, DELETE, TAPE_EXPORT, TAPE_IMPORT, PREPARE_TAPE, CHECK_TAPE };
 struct Ref { u32 slot, generation, key[2]; };
 Ref sRefs[3], sPlan[3];
 u32 sPublishedKeys[3][2], sSavedRevision;
@@ -134,7 +134,8 @@ void beginExports() {
 }
 void importTape() {
     if (!StateStorage::startTapeImport(sPending)) { failed(SUSAMUNE_STATE_BAD_REQUEST); return; }
-    sPhase = TAPE_IMPORT; sStatus = "Opening TAS recording...";
+    sPhase = sPhase == PREPARE_TAPE ? CHECK_TAPE : TAPE_IMPORT;
+    sStatus = "Opening TAS recording...";
 }
 void nextImport() {
     while (sRole < 3 && !sPending.components[sRole].componentId) ++sRole;
@@ -352,6 +353,12 @@ bool catalogReady() { return sCatalogReady && StateStorage::catalogReady(); }
 const SusamuneStateCatalog &catalog() { return StateStorage::catalog(); }
 void update() {
     if (sPhase == IDLE || promptPending()) return;
+    if (sPhase == PREPARE_TAPE || sPhase == PLAN_OPEN) {
+        if (StateStorage::busy()) return;
+        if (sPhase == PREPARE_TAPE) importTape();
+        else planOpen();
+        return;
+    }
     if (sPhase == CAPTURE) {
         const Ref target = sPlan[sRole];
         if (gSavestateMgr->slotInfo(target.slot).generation != target.generation ||
@@ -405,7 +412,7 @@ void update() {
         return;
     }
     StateStorage::Result result;
-    if (sPhase == TAPE_EXPORT || sPhase == TAPE_IMPORT) {
+    if (sPhase == TAPE_EXPORT || sPhase == TAPE_IMPORT || sPhase == CHECK_TAPE) {
         if (!StateStorage::takeResult(result)) return;
         struct Borrow {
             StateStorage::ResultToken token;
@@ -434,6 +441,12 @@ void update() {
                 take.frames != sPending.tapeFrames || take.startScene != sPending.sceneKey ||
                 take.originKey[0] != sPending.startKey[0] || take.originKey[1] != sPending.startKey[1]) {
                 failed(SUSAMUNE_STATE_BAD_FILE); return;
+            }
+            if (sPhase == CHECK_TAPE) {
+                // Slot imports reuse staging, so read the tape again before restoring it.
+                memset(sPlan, 0, sizeof(sPlan));
+                sRole = 0; sPhase = PLAN_OPEN;
+                return;
             }
             bool restored = sHaveCheckpoint && PracticeSession::restoreTake(take, frames, transitions, &sLoadedCheckpoint);
             if (!restored) {
@@ -468,8 +481,8 @@ void update() {
     } else if (sPhase == READ) {
         if (!SusamuneTasManifestValidCapacity(&result.project, StateStorage::archiveCapacity())) { failed(SUSAMUNE_STATE_BAD_FILE); return; }
         if (!gSavestateMgr->projectCompatible(result.project)) { failed(SUSAMUNE_STATE_WRONG_CONFIG); return; }
-        sPending = result.project; memset(sPlan, 0, sizeof(sPlan));
-        sRole = 0; sPhase = PLAN_OPEN; planOpen();
+        sPending = result.project;
+        sPhase = PREPARE_TAPE;
     } else if (sPhase == CATALOG) {
         sCatalogReady = true; finish("Choose a TAS project to open.");
     } else if (sPhase == RENAME || sPhase == DELETE) {

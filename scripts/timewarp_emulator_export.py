@@ -41,7 +41,8 @@ def branch(site, target, link=False):
     return 0x48000000 | (distance & 0x03FFFFFC) | int(link)
 
 
-def build_bootstrap(stub, stage, cold_base, cold_size, hardware, hot_ranges=(), menu_code=None, model_assets=False, native_https=None):
+def build_bootstrap(stub, stage, cold_base, cold_size, hardware, hot_ranges=(),
+                    menu_code=None, model_assets=False, native_https=None, menu_code_low=None):
     """Return the production shim; no imports, controller hooks or test mailbox."""
     if (any(v & 31 for v in (stub, stage, cold_base, cold_size)) or
             not 32 <= cold_size <= STAGING_CAPACITY or
@@ -49,13 +50,18 @@ def build_bootstrap(stub, stage, cold_base, cold_size, hardware, hot_ranges=(), 
         raise ValueError("Invalid early-copy geometry")
     copies = [(stage, cold_base, cold_size)]
     staging_size = cold_size
-    if menu_code:
-        destination, size = menu_code
-        from mod_transport import menu_capacity
-        if (not 0 < size <= menu_capacity(1,destination) or size & 31):
-            raise ValueError("Invalid menu code copy span")
-        copies.append((stage + cold_size, destination, size))
-        staging_size += size
+    from mod_transport import menu_base, menu_capacity
+    if menu_code_low and (not menu_code or
+            menu_code[0] != menu_base(1, "SUSAMUNE_TRACE_MENU_CODE_") or
+            menu_code_low[0] != menu_base(1, "SUSAMUNE_MENU_CODE_")):
+        raise ValueError("Invalid dual menu code destinations")
+    for copy in (menu_code, menu_code_low):
+        if copy:
+            destination, size = copy
+            if not 0 < size <= menu_capacity(1, destination) or size & 31:
+                raise ValueError("Invalid menu code copy span")
+            copies.append((stage + staging_size, destination, size))
+            staging_size += size
     if model_assets:
         for destination, size in dolphin_ghost_assets.copy_spans():
             copies.append((stage + staging_size, destination, size))
@@ -116,22 +122,18 @@ def build_bootstrap(stub, stage, cold_base, cold_size, hardware, hot_ranges=(), 
         labels[label] = len(words)
         emit(0x80C30000, 0x90C40000, 0x90E30000, 0x38630004, 0x38840004)
         jump(0x42000000, label)
-        # Publish both copied bytes and cleared staging before invalidating code.
-        load(3, destination)
-        load(4, source)
+        # Copy leaves both pointers one past the image. Flush back to the
+        # base so the instruction pass can reuse the destination and count.
         load(5, size // 32)
         emit(0x7CA903A6)
         label = f"flush{index}"
         labels[label] = len(words)
-        emit(0x7C0018AC, 0x7C0020AC, 0x38630020, 0x38840020)
+        emit(0x3863FFE0, 0x3884FFE0, 0x7C0020AC, 0x7C0018AC)
         jump(0x42000000, label)
-        emit(0x7C0004AC)
-        load(3, destination)
-        load(5, size // 32)
-        emit(0x7CA903A6)
+        emit(0x7C0004AC, 0x7CA903A6)
         label = f"invalidate{index}"
         labels[label] = len(words)
-        emit(0x7C001FAC, 0x38630020)
+        emit(0x7C0027AC, 0x38840020)
         jump(0x42000000, label)
         emit(0x7C0004AC)
     emit(0x4C00012C, 0x8001008C, 0x7C0103A6, 0x80010088, 0x7C0903A6,
@@ -178,9 +180,10 @@ def verify_build(build, region):
     receipt_path = Path(manifest["pinned_link_receipt"]["path"])
     if not receipt_path.is_absolute():
         receipt_path = build / receipt_path
+    menus = {key: manifest[key] for key in ("menu_code", "menu_code_low") if key in manifest}
     rebuilt = make_manifest(elf_path, region, "emu", cold_path,
                             manifest["cold_image"]["vma"], receipt_path,
-                            proof["fixed_hook_entries"], menu_code=manifest.get("menu_code"))
+                            proof["fixed_hook_entries"], **menus)
     for key in ("segments", "writes", "base_addr", "game_id", "memory_size", "region_reserve"):
         if manifest[key] != rebuilt[key]:
             raise ValueError("Manifest is not the current linked ELF: " + key)
@@ -278,6 +281,7 @@ def plan_dol(retail, manifest, cold, symbols, protected, model_assets=b"", nativ
     if len(images) != 2 or not cold or len(cold) % 32 or len(cold) > STAGING_CAPACITY:
         raise ValueError("Invalid hot/cold image geometry")
     menu = verified_artifact(manifest["menu_code"], ROOT, "menu code") if manifest.get("menu_code") else b""
+    lower_menu = verified_artifact(manifest["menu_code_low"], ROOT, "lower menu code") if manifest.get("menu_code_low") else b""
     if model_assets and len(model_assets) != sum(n for _, n in dolphin_ghost_assets.copy_spans()):
         raise ValueError("Invalid ghost master staging size")
     https_copy = None
@@ -289,10 +293,11 @@ def plan_dol(retail, manifest, cold, symbols, protected, model_assets=b"", nativ
                 struct.unpack_from(">3I", native_https) != (0x4D485431, 2, 40)):
             raise ValueError("Invalid HTTPS image")
         https_copy = (base, len(native_https))
-    staged = cold + menu + model_assets + native_https
+    staged = cold + menu + lower_menu + model_assets + native_https
     if len(staged) > STAGING_CAPACITY:
         raise ValueError("Combined staging exceeds its fixed span")
     menu_copy = (manifest["menu_code"]["vma"], len(menu)) if menu else None
+    lower_copy = (manifest["menu_code_low"]["vma"], len(lower_menu)) if lower_menu else None
     upper = images[1][1]
     upper.extend(bytes(stub - images[1][0] + BOOTSTRAP_CAPACITY - len(upper)))
     loaded = [(address, len(data)) for address, data in images] + [(STAGING, len(staged))]
@@ -307,7 +312,8 @@ def plan_dol(retail, manifest, cold, symbols, protected, model_assets=b"", nativ
     if any(overlaps(a, n, b, m) for i, (a, n) in enumerate(loaded) for b, m in loaded[i + 1:]):
         raise ValueError("Expanded DOL sections overlap")
     shim = build_bootstrap(stub, STAGING, manifest["cold_image"]["vma"], len(cold),
-                           symbols["__init_hardware"], loaded[:2], menu_copy, bool(model_assets), https_copy)
+                           symbols["__init_hardware"], loaded[:2], menu_copy, bool(model_assets),
+                           https_copy, menu_code_low=lower_copy)
     at = stub - images[1][0]
     upper[at:at + len(shim)] = shim
     images.append((STAGING, staged))
@@ -343,6 +349,7 @@ def plan_dol(retail, manifest, cold, symbols, protected, model_assets=b"", nativ
         "boot_hook_address": boot_site, "cold_address": manifest["cold_image"]["vma"],
         "cold_bytes": len(cold), "cold_sha256": digest(cold), "staging_address": STAGING,
         "menu_code_bytes": len(menu), "menu_code_sha256": digest(menu),
+        "menu_code_low_bytes": len(lower_menu), "menu_code_low_sha256": digest(lower_menu),
         "ghost_asset_bytes": len(model_assets), "ghost_asset_sha256": digest(model_assets),
         "native_https_bytes": len(native_https), "native_https_sha256": digest(native_https),
         "loaded_mem1_spans": [{"address": a, "size": n} for a, n in loaded],
@@ -423,11 +430,14 @@ def language_operations(operations, extents, region, language, asset=None):
         return operations, {}
     if region != "jp":
         raise ValueError("Japanese Moonshine menus require a Japanese game")
-    from gen_japanese_ui import build, MAX_SIZE
+    from gen_japanese_ui import build, LEGACY_VERSION, MAGIC, MAX_SIZE, TEXT_LIMIT, VERSION
     payload = bytes(build(dolphin=True)[0] if asset is None else asset)
     address = 0x00C00000
-    if (len(payload) < 64 or len(payload) > MAX_SIZE or len(payload) % 32 or
-            struct.unpack_from(">3I", payload) != (0x4D4A5549, 2, len(payload))):
+    if not 64 <= len(payload) <= MAX_SIZE or len(payload) % 32:
+        raise ValueError("Invalid Japanese UI asset")
+    magic, version, size = struct.unpack_from(">3I", payload)
+    if (magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or size != len(payload) or
+            (version == VERSION and size > MAX_SIZE - TEXT_LIMIT)):
         raise ValueError("Invalid Japanese UI asset")
     checked = bytearray(payload)
     expected = struct.unpack_from(">I", checked, 12)[0]

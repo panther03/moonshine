@@ -63,16 +63,18 @@ const u32 DiscFormatColors[8] =
 
 extern NIN_CFG* ncfg;
 
-u32 Shutdown = 0;
+volatile enum LauncherPowerRequest Shutdown = LAUNCHER_POWER_NONE;
 extern char *launch_dir;
 
 void SetShutdown(void)
 {
-	Shutdown = 1;
+	// Upstream polls both the console GPIO and the Wii U DRC here.
+	Shutdown = LAUNCHER_POWER_SYSTEM;
 }
 void HandleWiiMoteEvent(s32 chan)
 {
-	SetShutdown();
+	if (Shutdown == LAUNCHER_POWER_NONE)
+		Shutdown = LAUNCHER_POWER_REMOTE;
 }
 void HandleSTMEvent(u32 event)
 {

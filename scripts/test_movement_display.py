@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
+import subprocess
+import tempfile
 import re
 import unittest
 
@@ -42,12 +45,11 @@ class MovementDisplayContracts(unittest.TestCase):
     def test_retail_update_is_bracketed_once(self) -> None:
         main = MAIN.read_text(encoding="utf-8")
         before = "MovementDisplay::beforeDirect(marioActive);"
-        direct = "int state = director->direct();"
+        direct = "state = director->direct();"
         after = "MovementDisplay::afterDirect(marioActive);"
         self.assertEqual(main.count(before), 1)
         self.assertEqual(main.count(after), 1)
-        self.assertLess(main.index(before), main.index(direct))
-        self.assertLess(main.index(direct), main.index(after))
+        self.assertEqual(main[main.index(before):main.index(after)].count(direct), 1)
 
     def test_transition_edges_use_both_status_views(self) -> None:
         before = function(self.source, r"void beforeDirect\(bool active\)")
@@ -150,6 +152,107 @@ class MovementDisplayContracts(unittest.TestCase):
         self.assertIn("SUSAMUNE_ROLLOUT_STYLE_COLOR_COUNT", creation)
         self.assertIn("SUSAMUNE_DUST_STYLE_COLOR_COUNT", creation)
 
+
+
+class SwimJumpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        source = Path(cls.folder.name) / "swim.cpp"
+        production = "\n".join(line for line in MOVEMENT.read_text(encoding="utf-8").splitlines()
+                                 if not line.startswith("#include"))
+        source.write_text("""
+using u32=unsigned;using u8=unsigned char;
+struct Menu{} menu;
+unsigned swimDraws, dustDraws; int swimColor; bool swimOn=true;
+struct JUTGamePad { enum {A=256}; struct Pad {unsigned mButton;}; static Pad mPadStatus[1]; };
+JUTGamePad::Pad JUTGamePad::mPadStatus[1];
+struct TBGCheckData { bool isWaterSlip() const {return false;} };
+struct TMario {
+    enum {STATE_JUMP=0x02000880,STATE_WATERBORN=0x2000,STATE_DIVE=3,STATE_DIVEJUMP=4,STATE_DIVESLIDE=5};
+    unsigned mState,mPrevState,mSubState,mHealth;
+    struct {bool mHasFludd,mIsWater,mIsShallowWater,mLeftRecentWater;} mAttributes;
+    struct {float y;} mTranslation;
+    float mWaterHeight;
+    const TBGCheckData*mFloorTriangle;
+    struct {struct {float get()const{return 28.f;}}mCanJumpDepth;}mSwimParams;
+} mario,*gpMarioOriginal=&mario;
+enum {SETTING_ROLLOUT_DISPLAY,SETTING_DUST_DISPLAY,SETTING_SWIM_DISPLAY};
+struct Settings {bool getBool(int) const {return false;} bool overlayEnabled(int id) const {return swimOn && id==SETTING_SWIM_DISPLAY;}}gSettings;
+struct CreationExtras{
+ void drawRolloutDisplay(Menu*,const char*,int){}
+ void drawDustDisplay(Menu*,const char*,int){++dustDraws;}
+ void drawSwimDisplay(Menu*,const char*,int color){++swimDraws;swimColor=color;}
+}gCreationExtras;
+namespace PackedText{const char*at(const char*p,unsigned){return p;}}
+const char*wallkickDisplayLabel(unsigned){return "";}
+int snprintf(char *,unsigned,const char *,...){return 0;}
+extern "C" { int _fltused; }
+""" + production + """
+#define API extern "C" __declspec(dllexport)
+API void reset(){mario={};mario.mHealth=8;mario.mWaterHeight=100;swimOn=true;swimDraws=dustDraws=0;swimColor=-1;MovementDisplay::onStageSetup();}
+API unsigned tick(unsigned y,unsigned fludd,unsigned jump,unsigned active){
+ mario.mState=jump==3?TMario::STATE_JUMP:0x24d7;mario.mTranslation.y=float(y);mario.mAttributes.mHasFludd=fludd!=0;
+ MovementDisplay::beforeDirect(active!=0);
+ if(jump==4)mario.mTranslation.y=73.0f;
+ if(jump==1||jump==2||jump==4){mario.mPrevState=mario.mState;mario.mState=jump==2?0x888:TMario::STATE_JUMP;}
+ MovementDisplay::afterDirect(active!=0);
+ return MovementDisplay::sPopupKind==MovementDisplay::POPUP_SWIM_JUMP?MovementDisplay::sPopupResult:0;
+}
+API void toggle(unsigned enabled){swimOn=enabled!=0;}
+API void resetStage(){MovementDisplay::onStageSetup();}
+API void restoreState(){MovementDisplay::onSavestateLoaded();}
+API int draw(){MovementDisplay::draw(&menu);return swimDraws&&!dustDraws?swimColor:-1;}
+API unsigned popupFrames(){return MovementDisplay::sPopupFrames;}
+""", encoding="ascii")
+        dll=source.with_suffix(".dll")
+        subprocess.run([str(ROOT/"toolchain/clang++.exe"),"--target=x86_64-pc-windows-msvc",
+                        "-shared","-nostdlib","-fuse-ld=lld","-Wl,/noentry","-O2",
+                        str(source),"-o",str(dll)],check=True)
+        cls.game=ctypes.CDLL(str(dll))
+        cls.addClassCleanup(lambda: ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(cls.game._handle)))
+
+    def setUp(self):
+        self.game.reset()
+
+    def test_first_eligible_frame_and_late_jump(self):
+        self.assertEqual(self.game.tick(73,0,1,1),1)
+        self.game.reset()
+        for _ in range(4):
+            self.assertEqual(self.game.tick(73,0,0,1),0)
+        self.assertEqual(self.game.tick(73,0,1,1),5)
+
+    def test_both_equipment_states_show_the_ordinary_jump_but_skip_the_powered_exit(self):
+        for equipped in (0, 1):
+            with self.subTest(equipped=equipped):
+                self.game.reset()
+                self.assertEqual(self.game.tick(90,equipped,2,1),0)
+                self.assertEqual(self.game.draw(),-1)
+                self.game.reset()
+                self.assertEqual(self.game.tick(90,equipped,0,1),0)
+                self.assertEqual(self.game.tick(90,equipped,1,1),2)
+                self.assertEqual(self.game.draw(),1)
+
+    def test_crossing_the_surface_on_this_update_displays_first_frame(self):
+        for _ in range(3): self.assertEqual(self.game.tick(72,1,0,1),0)
+        # Retail can cross the depth threshold between the pre-direct sample and the input check.
+        self.assertEqual(self.game.tick(72,1,4,1),1)
+        self.assertEqual(self.game.draw(),0)
+        before=self.game.popupFrames()
+        self.game.tick(90,1,3,1)
+        self.assertEqual(self.game.popupFrames(),before-1)
+
+    def test_disabled_frozen_and_new_stage_clear_or_skip_tracking(self):
+        self.game.toggle(0)
+        self.assertEqual(self.game.tick(90,1,1,1),0)
+        self.game.toggle(1)
+        for _ in range(4): self.assertEqual(self.game.tick(90,1,0,0),0)
+        self.assertEqual(self.game.tick(90,1,1,1),1)
+        for reset in (self.game.resetStage,self.game.restoreState):
+            self.game.tick(90,1,0,1)
+            reset()
+            self.assertEqual(self.game.tick(90,1,1,1),1)
 
 class AirgrabFreezeContracts(unittest.TestCase):
     @classmethod

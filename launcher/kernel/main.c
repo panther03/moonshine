@@ -103,6 +103,17 @@ bool SusamuneCfgStorageAvailable(void)
 	return ConfigStorageReady;
 }
 
+static void DrainMoonshineSaves(void)
+{
+	// PBs, hoverless, progress, playlists, targets and split statistics each
+	// own one journal. Bound exit even if the game posts another save.
+	unsigned i;
+	for (i = 0; i < 6 && SusamunePbPending(); ++i)
+		SusamunePbService();
+	if (SusamuneCfgPending())
+		SusamuneCfgService();
+}
+
 // Moved to kernel/global.h
 //#define HW_RESETS (0xd800000 + 0x194)
 
@@ -468,6 +479,7 @@ int _main( int argc, char *argv[] )
 	bool SaveCard = false;
 	Reboot = Now;
 	bool reboot_now = false;
+	bool powerOff = false;
 	AGBTimer = Now;
 
 	//enable ios led use
@@ -485,6 +497,19 @@ int _main( int argc, char *argv[] )
 	set32(HW_GPIO_OUT, GPIO_SENSOR_BAR);	//turn on sensor bar
 
 	clear32(HW_GPIO_OWNER, GPIO_POWER); //take back power button
+	const bool fastPowerButton = !IsWiiU() &&
+		ConfigGetConfig(SUSAMUNE_NIN_CFG_POWER_BUTTON_SHUTDOWN);
+	u32 powerInterruptLevel = 0;
+	u32 powerInterruptMask = 0;
+	if (fastPowerButton)
+	{
+		// A front-button pulse can begin and end while an SD request is running.
+		powerInterruptLevel = read32(HW_GPIO_INTLVL) & GPIO_POWER;
+		powerInterruptMask = read32(HW_GPIO_INTMASK) & GPIO_POWER;
+		clear32(HW_GPIO_INTMASK, GPIO_POWER);
+		set32(HW_GPIO_INTLVL, GPIO_POWER);
+		write32(HW_GPIO_INTFLAG, GPIO_POWER);
+	}
 
 	write32( HW_PPCIRQMASK, (1<<30) ); //only allow IPC IRQ
 	write32( HW_PPCIRQFLAG, read32(HW_PPCIRQFLAG) );
@@ -522,6 +547,13 @@ int _main( int argc, char *argv[] )
 	while (1)
 	{
 		_ahbMemFlush(0);
+		const bool powerPressed = (read32(HW_GPIO_IN) & GPIO_POWER) != 0;
+		if (fastPowerButton && (powerPressed || (read32(HW_GPIO_INTFLAG) & GPIO_POWER)))
+		{
+			DIFinishAsync();
+			powerOff = true;
+			break;
+		}
         GhostTraceLoadingService();
 #if TIMEWARP_LIVE_RACING
 		// The bridge owns no FAT state; service it even during a disc read.
@@ -931,7 +963,7 @@ int _main( int argc, char *argv[] )
 			write32(RESET_STATUS, 0x7DEA);
 			sync_after_write((void*)RESET_STATUS, 0x20);
 		}*/
-		if(reset_status == 0x7DEA || (read32(HW_GPIO_IN) & GPIO_POWER))
+		if(reset_status == 0x7DEA || powerPressed)
 		{
 			if(ConfigGetConfig(NIN_CFG_NATIVE_SI)) {
 				DIFinishAsync();
@@ -969,18 +1001,28 @@ int _main( int argc, char *argv[] )
 		#endif
 		cc_ahbMemFlush(1);
 	}
+	if (!powerOff)
+	{
 #if TIMEWARP_LIVE_RACING
-	MoonshineNetBridgeRetire();
-	MoonshineNetShutdown();
+		MoonshineNetBridgeRetire();
+		MoonshineNetShutdown();
 #endif
-	HIDClose();
-	GhostServiceShutdown();
+		HIDClose();
+		GhostServiceShutdown();
+	}
 	IOS_Close(DI_Handle); //close game
 	thread_cancel(DI_Thread, 0);
 	DIUnregister();
+	DrainMoonshineSaves();
 
-	// Message Board playrecord
-	UpdatePlaylog();
+	if (powerOff)
+	{
+		SusamuneStateStorageShutdown();
+		SusamuneGhostShutdown();
+		GhostTraceStorageShutdown();
+	}
+	else
+		UpdatePlaylog();
 
 	if(useAGB && AGB_Loaded)
 		AGB_Save();
@@ -992,7 +1034,9 @@ int _main( int argc, char *argv[] )
 		closeLog();
 
 #ifdef PATCHALL
-	BTE_Shutdown();
+	// Returning to the loader needs the HCI reset; powering off does not.
+	if (!powerOff)
+		BTE_Shutdown();
 #endif
 
 	//unmount FAT device
@@ -1034,6 +1078,14 @@ int _main( int argc, char *argv[] )
 
 //make sure we set that back to the original
 	write32(HW_PPCSPEED, ori_ppcspeed);
+	if (fastPowerButton)
+	{
+		write32(HW_GPIO_INTFLAG, GPIO_POWER);
+		mask32(HW_GPIO_INTLVL, GPIO_POWER, powerInterruptLevel);
+		mask32(HW_GPIO_INTMASK, GPIO_POWER, powerInterruptMask);
+	}
+	if (powerOff)
+		ShutdownConsole();
 
 	if (IsWiiU())
 	{

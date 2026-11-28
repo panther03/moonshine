@@ -10,8 +10,12 @@
 // =====================================================================
 
 #include "susamune/settings.hxx"
+#include "susamune/ghost_simulation.hxx"
 #include "susamune/ghost_world_runtime.hxx"
+#include "susamune/ghost_comparison_native.hxx"
+#include "susamune/menu.hxx"
 #include "susamune/finish_breakdown.hxx"
+#include "susamune/extra_hud_styles.h"
 
 #include "Dolphin/mem.h"
 #include "Dolphin/OS.h"  // DCInvalidateRange, DCStoreRange
@@ -236,6 +240,25 @@ const SettingDesc kSettingDescs[] = {
 #undef SCHOICE
 #undef SETTING_CONFIG
 
+constexpr auto buildNamedSettingMask() {
+    struct Mask { u8 bits[(SETTING_COUNT + 7) / 8]; } mask{};
+#define SBOOL(name, ...) (name[0] != '\0'),
+#define SCHOICE SBOOL
+    const bool named[] = {
+#include "settings_descs.inc"
+    };
+#undef SCHOICE
+#undef SBOOL
+    static_assert(sizeof(named) / sizeof(named[0]) == SETTING_COUNT,
+                  "named settings must stay aligned with persisted IDs");
+    for (unsigned i = 0; i < SETTING_COUNT; ++i)
+        mask.bits[i >> 3] |= (unsigned)named[i] << (i & 7);
+    return mask;
+}
+
+// Shined scans every ID each frame, so use the descriptor's name bit directly.
+constexpr auto kNamedSettings = buildNamedSettingMask();
+
 // How long to wait for the kernel to acknowledge a save before giving up.
 // Generous: the kernel only services the doorbell between disc reads, and a
 // FatFS write of a few hundred bytes can wait behind one.
@@ -249,6 +272,14 @@ Settings &gSettings = *reinterpret_cast<Settings *>(
     SUSAMUNE_MEM2_SETTINGS_RUNTIME_PPC_BASE);
 static_assert(sizeof(Settings) <= SUSAMUNE_FOXTROT_SETTINGS_SIZE,
               "settings exceed their MEM2 runtime slot");
+
+__attribute__((noinline))
+bool Settings::hasPendingChanges() const {
+    return mDirty || gBinds.dirty() || gInputDisplay.dirty() ||
+           gMetadataDisplay.dirty() || gQftDisplay.dirty() ||
+           gCreationExtras.dirty() || MarioColors::dirty() ||
+           FluddColors::dirty() || FinishBreakdown::dirty();
+}
 
 void Settings::resetDefaults() {
     // Binds ride along on the same handoff block and the same doorbell, so
@@ -422,9 +453,7 @@ SettingsSaveState Settings::pollSave() {
             // The menu may have been reopened while this request was in
             // flight. Commit those newer edits now that the payload is no
             // longer owned by the old transaction.
-            if (mDirty || gBinds.dirty() || gInputDisplay.dirty() ||
-                gMetadataDisplay.dirty() || gQftDisplay.dirty() ||
-                gCreationExtras.dirty() || MarioColors::dirty() || FluddColors::dirty() || FinishBreakdown::dirty()) {
+            if (hasPendingChanges()) {
                 save();
             }
         }
@@ -542,6 +571,14 @@ void Settings::adopt(const volatile SusamuneCfg *cfg) {
         MenuPalette::adopt();
     }
 
+    if (cfg->flags & MOONSHINE_HUD_STYLES_FLAG) {
+#if !IS_EMULATOR
+        DCInvalidateRange(MOONSHINE_HUD_STYLES_STAGE, sizeof(MoonshineHudStyles));
+#endif
+        if (MoonshineHudStylesValid(MOONSHINE_HUD_STYLES_STAGE))
+            *MOONSHINE_HUD_STYLES_LIVE = *MOONSHINE_HUD_STYLES_STAGE;
+    }
+
     // set() marks dirty; adopting persisted values is not a user edit.
     mDirty     = false;
     mSaveState = SETTINGS_SAVE_IDLE;
@@ -569,6 +606,12 @@ void Settings::stageInto(volatile SusamuneCfg *cfg) {
     gCreationExtras.stageMovementInto(&cfg->movementStyle);
     gCreationExtras.stageNativeTimerInto(&cfg->nativeTimerStyle);
     gCreationExtras.clearDirty();
+    if (cfg->flags & MOONSHINE_HUD_STYLES_FLAG) {
+        *MOONSHINE_HUD_STYLES_STAGE = *MOONSHINE_HUD_STYLES_LIVE;
+#if !IS_EMULATOR
+        DCStoreRange(MOONSHINE_HUD_STYLES_STAGE, sizeof(MoonshineHudStyles));
+#endif
+    }
     if (cfg->flags & MOONSHINE_MENU_PALETTE_FLAG) MenuPalette::stage();
     if (cfg->flags & SUSAMUNE_CFG_FLAG_MARIO_COLORS)
         MarioColors::stageInto(SUSAMUNE_MARIO_COLORS_LIVE_PTR);
@@ -585,8 +628,18 @@ void Settings::stageInto(volatile SusamuneCfg *cfg) {
     FinishBreakdown::clearDirty();
 }
 
+namespace {
+bool replayLocksSetting(SettingId id) {
+    if (!GhostWorldRuntime::temporarySettings() ||
+        !(id == SETTING_SIRENA_PINEAPPLE || GhostSimulation::recordedSetting(id))) return false;
+    if (gMenu) gMenu->toast("Stop watching");
+    return true;
+}
+}
+
 #pragma clang section text=".foxtrot.text"
 void Settings::set(SettingId id, u8 value) {
+    if (replayLocksSetting(id)) return;
     if ((id >= SETTING_FAVORITES_0 && id <= SETTING_FAVORITES_10) ||
         (id >= SETTING_FAVORITES_EXTRA_0 && id <= SETTING_FAVORITES_EXTRA_7) ||
         id == SETTING_RNG_FAVORITES || id == SETTING_FAVORITES_EXTRA_8 ||
@@ -603,7 +656,11 @@ void Settings::set(SettingId id, u8 value) {
 }
 
 bool Settings::favoriteable(SettingId id) {
-    return id >= 0 && id <= SETTING_BUTTSLIDE_DISPLAY && name(id)[0] != '\0';
+    const unsigned index = static_cast<unsigned>(id);
+    if (index < SETTING_COUNT)
+        return (kNamedSettings.bits[index >> 3] & (1u << (index & 7))) != 0;
+    return id == SETTING_BUTTSLIDE_DISPLAY || id == SETTING_SIRENA_PINEAPPLE ||
+           id == SETTING_SWIM_DISPLAY || id == SETTING_LOAD_ZONE_VIEWER;
 }
 
 static constexpr int extraFavoriteIndex(SettingId id) {
@@ -611,6 +668,9 @@ static constexpr int extraFavoriteIndex(SettingId id) {
     if (id == SETTING_GHOST_PATH) id = SETTING_FAVORITES_EXTRA_0;
     if (id == SETTING_MENU_CUSTOM_BACKGROUND) id = SETTING_FAVORITES_EXTRA_1;
     if (id == SETTING_NATIVE_TIMER_DECIMAL_SEPARATOR) id = SETTING_FAVORITES_EXTRA_2;
+    if (id == SETTING_SIRENA_PINEAPPLE) id = SETTING_FAVORITES_EXTRA_4;
+    if (id == SETTING_LOAD_ZONE_VIEWER) id = SETTING_FAVORITES_EXTRA_3;
+    if (id == SETTING_SWIM_DISPLAY) id = SETTING_FAVORITES_EXTRA_5;
     // The UI-only Buttslide alias used wire bit 142 before these settings
     // existed. Keep that bit, and give appended real settings the next bits.
     const int wire = id == SETTING_BUTTSLIDE_DISPLAY ? 142 :
@@ -663,6 +723,10 @@ static constexpr bool extraFavoritesFit() {
     return true;
 }
 static_assert(extraFavoritesFit(), "new settings need more Shined storage");
+static_assert(extraFavoriteIndex(SETTING_FAVORITES_EXTRA_9) == 9 * 7,
+              "ghost recording owns the hidden bank 9 favourite bit");
+static_assert(extraFavoriteIndex(SETTING_FAVORITES_EXTRA_8) == 8 * 7 + 6,
+              "timer precision owns the hidden bank's unused Shined bit");
 static_assert(SETTING_SYSTEM_MESSAGES == 142 && SETTING_FAVORITES_EXTRA_7 == 137,
               "existing Shined bits must retain their wire identities");
 #pragma clang section text=""
@@ -673,8 +737,26 @@ bool Settings::setTransient(SettingId id, u8 value) {
 }
 
 void Settings::cycle(SettingId id, int dir) {
+    if (replayLocksSetting(id)) return;
+    if (id == SETTING_TIMER_DECIMALS) {
+        set(SETTING_FAVORITES_EXTRA_8, get(SETTING_FAVORITES_EXTRA_8) ^ kTwoDecimalTimers);
+        return;
+    }
+    if (id == SETTING_STAGE_DELTA) {
+        MOONSHINE_HUD_STYLES_LIVE->showStageDelta ^= 1;
+        markDirty();
+        return;
+    }
     if (id == SETTING_SIRENA_PINEAPPLE) {
         ILing::toggleSirenaPineapple();
+        return;
+    }
+    if (id == SETTING_LOAD_ZONE_VIEWER) {
+        set(SETTING_FAVORITES_EXTRA_6, get(SETTING_FAVORITES_EXTRA_6) ^ (1u << 6));
+        return;
+    }
+    if (id == SETTING_SWIM_DISPLAY) {
+        set(SETTING_FAVORITES_EXTRA_7, get(SETTING_FAVORITES_EXTRA_7) ^ 1u);
         return;
     }
     if (id == SETTING_JUMP_DISPLAY || id == SETTING_BUTTSLIDE_DISPLAY) {
@@ -697,10 +779,16 @@ void Settings::cycle(SettingId id, int dir) {
 }
 
 const char *Settings::valueLabel(SettingId id) const {
+    if (id == SETTING_TIMER_DECIMALS) return twoDecimalTimers() ? "2 decimals" : "3 decimals";
+    if (id == SETTING_STAGE_DELTA) return MOONSHINE_HUD_STYLES_LIVE->showStageDelta ? "On" : "Off";
     if (id == SETTING_SIRENA_PINEAPPLE) return ILing::sirenaPineappleLabel();
+    if (id == SETTING_LOAD_ZONE_VIEWER || id == SETTING_SWIM_DISPLAY) return overlayEnabled(id) ? "On" : "Off";
     static char numeric[16];
     if (id == SETTING_GAMEPLAY_SPEED || id == SETTING_SLOWDOWN_PRESET) {
-        snprintf(numeric, sizeof(numeric), "%d pct", mValues[id] ? mValues[id] : 100);
+        const bool preset = id == SETTING_SLOWDOWN_PRESET;
+        const unsigned value = GhostComparisonNative::displaying() ? GhostComparisonNative::speed(preset) :
+            GhostWorldRuntime::active() ? GhostWorldRuntime::viewingSpeed(preset) : mValues[id];
+        snprintf(numeric, sizeof(numeric), "%u pct", value ? value : 100);
         return numeric;
     }
     if (id == SETTING_JUMP_DISPLAY || id == SETTING_BUTTSLIDE_DISPLAY)
@@ -721,13 +809,19 @@ const char *Settings::valueLabel(SettingId id) const {
 }
 
 const char *Settings::name(SettingId id) {
+    if (id == SETTING_TIMER_DECIMALS) return "Timer precision";
     if (id == SETTING_SIRENA_PINEAPPLE) return "Sirena pineapple";
+    if (id == SETTING_LOAD_ZONE_VIEWER) return "Loading zone viewer";
+    if (id == SETTING_STAGE_DELTA) return "Stageloader delta";
+    if (id == SETTING_SWIM_DISPLAY) return "Swim jump display";
     if (id == SETTING_BUTTSLIDE_DISPLAY) return "Buttslide display";
     return PackedText::at(kSettingNames, (int)id);
 }
 
 SettingCategory Settings::category(SettingId id) {
+    if (id == SETTING_TIMER_DECIMALS || id == SETTING_STAGE_DELTA) return SETTING_CAT_TIMER;
     if (id == SETTING_SIRENA_PINEAPPLE) return SETTING_CAT_QOL;
+    if (id == SETTING_LOAD_ZONE_VIEWER || id == SETTING_SWIM_DISPLAY) return SETTING_CAT_UI;
     if (id == SETTING_BUTTSLIDE_DISPLAY) id = SETTING_JUMP_DISPLAY;
     return settingCategory(kSettingDescs[id]);
 }

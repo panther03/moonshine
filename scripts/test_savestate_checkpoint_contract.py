@@ -15,6 +15,7 @@ FIXTURE = r'''
 #include "susamune/qft_timer.hxx"
 #include "susamune/iling.hxx"
 #include "susamune/ghost.hxx"
+#include "susamune/ghost_trace_producer.hxx"
 #include "susamune/practice_session.hxx"
 #include "susamune/state_archive_profile.hxx"
 #include "susamune/state_pool_memory.h"
@@ -131,7 +132,7 @@ class SavestateCheckpointContractTests(unittest.TestCase):
         for region, lib in self.libs.items():
             with self.subTest(region=region):
                 lib.reset()
-                self.assertEqual(lib.metadataSize(), 6960 if region == 'JP' else 6936)
+                self.assertEqual(lib.metadataSize(), (6960 if region == 'JP' else 6936) + 96)
                 self.assertLessEqual(lib.metadataSize(), 7168)
                 self.assertLessEqual(lib.headerSize(), 0x120)
                 for slot in range(3):

@@ -34,6 +34,10 @@ enum SettingId {
     SETTING_COUNT,
     // UI-only alias: use cycle/valueLabel, never index the serialized values.
     SETTING_BUTTSLIDE_DISPLAY = SETTING_COUNT,
+    SETTING_STAGE_DELTA = 251,
+    SETTING_TIMER_DECIMALS = 252,
+    SETTING_LOAD_ZONE_VIEWER = 253,
+    SETTING_SWIM_DISPLAY = 254,
     SETTING_SIRENA_PINEAPPLE = 255
 };
 #undef SUSAMUNE_SETTING_ENUM
@@ -100,10 +104,19 @@ public:
 
     // True when a value changed since the last save.
     bool dirty() const { return mDirty; }
+    bool hasPendingChanges() const;
     void markDirty() { mDirty = true; }
 
     u8   get(SettingId id) const { return mValues[id]; }
     bool getBool(SettingId id) const { return mValues[id] != 0; }
+    // Bit 0 belongs to this unnamed bank's unused favourite. Old settings record by default.
+    bool ghostRecordingEnabled() const { return !(get(SETTING_FAVORITES_EXTRA_9) & 1u); }
+    void toggleGhostRecording() { set(SETTING_FAVORITES_EXTRA_9, get(SETTING_FAVORITES_EXTRA_9) ^ 1u); }
+    bool twoDecimalTimers() const { return get(SETTING_FAVORITES_EXTRA_8) & kTwoDecimalTimers; }
+    bool overlayEnabled(SettingId id) const {
+        if (id == SETTING_LOAD_ZONE_VIEWER) return get(SETTING_FAVORITES_EXTRA_6) & (1u << 6);
+        return id == SETTING_SWIM_DISPLAY && (get(SETTING_FAVORITES_EXTRA_7) & 1u);
+    }
     void set(SettingId id, u8 value);
     bool setTransient(SettingId id, u8 value);
 
@@ -134,6 +147,8 @@ public:
 
 private:
     friend class SectionHistoryDisplay;
+    // The hidden bank's own Shined bit has no visible setting.
+    static constexpr u8 kTwoDecimalTimers = 1u << 6;
     void adopt(const volatile SusamuneCfg *cfg);
     void stageInto(volatile SusamuneCfg *cfg);
 
