@@ -1,10 +1,8 @@
-# Moonshine — a Super Mario Sunshine practice mod
+# Moonshine 3.0.0 Timewarp
 
-**3.0.0 Timewarp** adds full-world ghost replays, Delfino Ghosts sharing and live online races across Wii and Dolphin. See the [downloads](https://github.com/panther03/moonshine/releases/tag/V3.0.0), [English guide](doc/guide-en.md), [日本語ガイド](doc/guide-ja.md) and [release notes](doc/release-notes-v3.0.0.md).
+Moonshine is a Super Mario Sunshine practice mod for Wii through Nintendont and for standard Dolphin. Timewarp adds full-world ghost replays, in-game sharing through Delfino Ghosts and live races with up to four players. It supports **JP 1.0, US and PAL** and includes practice tools based on the [GCT generator](https://gct.zint.ch/).
 
-For development, see the [contributor guide](CONTRIBUTING.md) and [subsystem map](doc/architecture.md).
-
-It implements most of the [GCT generator](https://gct.zint.ch/) practice codes, adds emulator-like savestates to console (Wii through Nintendont), and more. It supports JP 1.0, US, and PAL versions. Vibe coded software, use at your own risk.
+[Downloads](https://github.com/panther03/moonshine/releases/tag/V3.0.0) · [English guidebook](https://dogecyanide.github.io/moonshine-site/?lang=en#guide) · [日本語ガイド](https://dogecyanide.github.io/moonshine-site/?lang=ja#guide) · [Release notes](doc/release-notes-v3.0.0.md)
 
 <p align="center">
   <a href="doc/showcase.webp">
@@ -12,86 +10,56 @@ It implements most of the [GCT generator](https://gct.zint.ch/) practice codes, 
   </a>
 </p>
 
-Features:
-- Three compressed savestate slots, with named SD states on Wii.
-- Frame advance, free camera and TAS projects with a Beginning and two checkpoints.
-- Virtually all gecko codes integrated into the main launcher.
-    - Integrated Timer, Metadata, Input display, Level select, Warp wheel and much more.
-- In-game settings menu configuration for codes, persistent and stored on SD card (wii) / slot B memory card (emulator).
-- Configurable button binds.
-- Configurable GUI elements (text, position, color, size for timer, metadata display, pattern selector, vanilla HUD elements etc.)
-- A brand new integrated IL system.
-    - Saves your PB per level.
-    - Plays you a little victory fanfare when you PB.
-    - Has Any% plaza segments built in Faithfully to how they appear in the run.
-    - In the future you will be able to toggle between profiles for categories. I.e 'Any%', '120', '96', ETC.
-    - IL menu functions as built in warp list.
-- Automatic memory card encoding based on version launched.
-- And much more.
+## Features
+
+- **Practice** with three RAM savestate slots, persistent state archives, configurable button binds, frame advance, adjustable slowdown, noclip, collision and load-zone viewers, and RNG controls.
+- **Build TAS projects** with input recordings and checkpoints, or use Free Camera keyframes to create camera paths with adjustable timing and easing.
+- **Record and share MSGT ghosts.** Recording starts automatically on level entry and keeps subareas together. Watch the full replay in the same game region, compare two ghosts with Watch 2, or race a saved run. Browse, download and publish eligible ghosts through Delfino Ghosts.
+- **Play online** in private rooms for two to four players with Wii and Dolphin crossplay. Free roam, race individual levels, run Stageloader playlists or play draft sets.
+- **Track runs** with individual-level PB profiles, Any% Plaza segments, Stageloader and streak practice, live splits, optional per-Shine playlist deltas, finish breakdowns, records and achievements.
+- **Customise the Guidebook menu and HUD.** Search settings, mark Shined favourites and save named layouts. Adjust timer precision, movement readouts, input displays, Mario and FLUDD colours, and menu trim and text.
 
 > [!WARNING]
-> While the mod will generally boot with the GCT generator practice codes installed, and supports Gecko codes in principle, we strongly advise against loading the mod with Gecko codes enabled, as they will either break or be broken by Moonshine's features. For example, 'Level Select' is known to cause Moonshine's instant restart to break in unpredictable/nondeterministic ways.
+> Disable external Gecko practice codes when using Moonshine. Moonshine already includes many of these features, and external patches can interfere with them. For example, the Gecko Level Select code can break Instant Restart.
 
 ## Installation
 
-### Console (wii)
+| Platform | English menus | Japanese menus |
+| --- | --- | --- |
+| Wii | [English Launcher](https://github.com/panther03/moonshine/releases/download/V3.0.0/Moonshine_ENGLISH-MENUS_Launcher_V3.0.0_US-PAL-JP.zip) | [日本語ランチャー](https://github.com/panther03/moonshine/releases/download/V3.0.0/Moonshine_JAPANESE-MENUS_Launcher_V3.0.0_US-PAL-JP.zip) |
+| Dolphin | [English BPS patches](https://github.com/panther03/moonshine/releases/download/V3.0.0/Moonshine_ENGLISH-MENUS_Dolphin_V3.0.0_US-PAL-JP.zip) | [日本語版（JP 1.0）](https://github.com/panther03/moonshine/releases/download/V3.0.0/Moonshine_JAPANESE-MENUS_Dolphin_V3.0.0_JP.zip) |
 
-Choose `Moonshine_ENGLISH-MENUS_Launcher_V3.0.0_US-PAL-JP.zip` for
-**English Moonshine menus on US, PAL or JP Sunshine**. The separate
-`Moonshine_JAPANESE-MENUS_Launcher_V3.0.0_US-PAL-JP.zip` selects the
-Japanese launcher and Japanese Moonshine menus when playing JP Sunshine.
-Both downloads support all three game regions. Copy its `apps` folder to the SD root, so the launcher is at
-`/apps/moonshine_launcher/boot.dol`. It lets you select JP, US or PAL Sunshine
-from SD, USB or a real disc, and configure Nintendont options such as
-progressive scan and the retail PAL language.
+### Wii
 
-The English download keeps Moonshine menus English in every game region.
-The Japanese download provides Japanese launcher menus and Japanese Moonshine
-menus for JP Sunshine; selecting US or PAL keeps the game-side Moonshine
-menus English. Language belongs to the download, independently of the game
-region you select.
+1. Copy the ZIP's `apps` folder to the root of your SD card. The app goes in `/apps/moonshine_launcher`.
+2. Open Moonshine from the Homebrew Channel and select your region. Choose your own ISO/CISO on SD or USB, or select **Disc Drive** for a physical disc.
+3. Launch Sunshine and press **Y + Start**, the default shortcut for the Moonshine menu.
 
-Replace the app files when updating. If you still use `apps/susamune_launcher`,
-rename it to `apps/moonshine_launcher` first to avoid a duplicate Homebrew
-Channel entry. Keep your settings, records, ghosts, achievements and playlists.
-On first launch, existing Moonshine files move into `/Moonshine data`.
-Older states and TAS projects need their matching build; make fresh ones
-for this release.
+Both Wii downloads support JP 1.0, US and PAL. The Japanese package uses Japanese launcher menus and Japanese in-game Moonshine menus with JP Sunshine. Its US and PAL in-game Moonshine menus are in English.
 
-Put `background.png` and optional `bgm.mp3` in `/Moonshine data/theme`.
-The launcher creates missing folders. Keep your existing theme when updating.
+When updating, replace the app files and keep your `/Moonshine data` folder. If your old app is still in `apps/susamune_launcher`, rename it to `apps/moonshine_launcher` before copying the update. Use the build that made your older states and TAS projects to open them, and make fresh ones in 3.0.0.
 
-Settings and binds are stored per region in `/Moonshine data/moonshine.ini`, in `[settings_jp]` / `[binds_jp]` sections and their `us` / `pal` counterparts.
+Moonshine data lives on the device the launcher starts from. It includes per-region settings and binds in `moonshine.ini`, records, ghosts, states, TAS projects and crash reports. Put a custom `background.png` or `bgm.mp3` in `Moonshine data/theme/`. [Data folder guide](https://dogecyanide.github.io/moonshine-site/#guide/data)
 
-The data folder also contains `ghosts`, `states`, `tas`, `crashes` and `backups`.
-See [the folder guide](doc/guide-en.md#your-data-folder) for file locations.
+### Dolphin
 
-### Emulator
+1. Extract the ZIP and install Python 3.10 or later. On Windows, drag your own clean Sunshine ISO onto `Apply-ISO.cmd`. On other systems, run `python3 apply_patch.py "path/to/Sunshine.iso"`. The patcher checks the source and writes a separate Moonshine ISO.
+2. In Dolphin, choose **File → Open User Folder**, then close Dolphin completely. On Windows, drag the user folder onto `Setup-Dolphin.cmd`. On other systems, run `python3 setup_dolphin_data.py --help` for setup options.
+3. Open the patched ISO and use **Y + Start** to open the Moonshine menu. To restore goop correctly with savestates, set **Graphics → Hacks → Texture Cache Accuracy** to **Safe**.
 
-Choose `Moonshine_ENGLISH-MENUS_Dolphin_V3.0.0_US-PAL-JP.zip` for English
-Moonshine menus on **US, PAL or JP**, or
-`Moonshine_JAPANESE-MENUS_Dolphin_V3.0.0_JP.zip` for Japanese menus on JP.
-Apply its matching BPS to a clean
-ISO with a BPS patcher such as
-[Floating IPS](https://github.com/Alcaro/Flips/releases). The patch verifies
-the source image before writing the Moonshine ISO.
+The setup script configures 32 MiB MEM1, disables MMU, sets Serial Port 1 to **Broadband Adapter (HLE)** for online play and Delfino Ghosts, and uses a dedicated **Slot B GCI Folder** for Moonshine's persistent data. Keep your normal Sunshine save in Slot A. To exchange `.msgt` files, close Dolphin and use the bundled `manage_data.py`.
 
-| Region | Patch | Clean CRC32 | Clean MD5 |
-| --- | --- | --- | --- |
-| JP 1.0 (`GMSJ01`) | `moonshine_jp.bps` | `C3B17583` | `3B07A4BB22DB926B177E207F9D7F0D87` |
-| US (`GMSE01`) | `moonshine_us.bps` | `771AD977` | `0C6D2EDAE9FDF40DFC410FF1623E4119` |
-| PAL (`GMSP01`) | `moonshine_pal.bps` | `4C1D3641` | `72C4860D8555D5E790628E348ABC244D` |
+| Game region | Clean ISO CRC32 | Clean ISO MD5 |
+| --- | --- | --- |
+| JP 1.0 (`GMSJ01`) | `C3B17583` | `3B07A4BB22DB926B177E207F9D7F0D87` |
+| US (`GMSE01`) | `771AD977` | `0C6D2EDAE9FDF40DFC410FF1623E4119` |
+| PAL (`GMSP01`) | `4C1D3641` | `72C4860D8555D5E790628E348ABC244D` |
 
-The Japanese Dolphin download contains the Japanese `moonshine_jp.bps` for JP Sunshine.
-The English JP patch keeps Moonshine menus English. Follow the Dolphin ZIP’s setup instructions and give Moonshine a memory card in Slot B for persistent data.
+[Full Dolphin setup guide](https://dogecyanide.github.io/moonshine-site/#guide/dolphin)
 
-> [!IMPORTANT]
-> Saving and loading the goop with savestates is broken in Dolphin unless 'Texture Cache Accuracy' it set to Safe. You can find this option in the 'Hacks' tab of 'Graphics' in the game's config:
-> ![dolphin texture cache setting](doc/texture_cache_setting.png)
-> It says it degrades performance although on my machine it seems to run fine still. YMMV.
+## Development
 
-> [!IMPORTANT]
-> For settings persistence to work, make sure you have a memory card in slot B.
+Moonshine uses AI-assisted development. See the [contributor guide](CONTRIBUTING.md) and [subsystem map](doc/architecture.md) for build and project details.
 
 ## Credits
 
@@ -107,12 +75,14 @@ The English JP patch keeps Moonshine menus English. Follow the Dolphin ZIP’s s
 - https://github.com/doldecomp/sms
     - fed to the LLMs to know how everything works
 
-## FAQ (Frequently Anticipated Questions) 
+## FAQ
 
-### How do the savestates work? 
+### How do the savestates work?
 
-It exploits the fact that the Wii has a considerable amount of RAM free when running a Gamecube game through Nintendont, to snapshot more or less the entire state of the game. This lets you save and restore basically anywhere, any time within the same stage/area (including during a cutscene, shine get or death animation, etc.).
+Moonshine uses spare memory to snapshot game state. A state restores in the matching area and episode, including checkpoints made during many cutscenes or animations.
 
-### Does it support Gamecube?
+### Does it support GameCube hardware?
 
-No.
+The supported platforms are Wii through Nintendont and Dolphin.
+
+[More questions and troubleshooting](https://dogecyanide.github.io/moonshine-site/#faq)
