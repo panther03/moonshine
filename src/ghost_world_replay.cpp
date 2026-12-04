@@ -486,7 +486,18 @@ Advance beginFrame(Replay &r,const NativeFrame &native,FrameView &out) {
                 adjacentCoordinate(observed->z,expected->z);
             if(!alignPosition)
 #endif
-            {fail(r,VISUAL_MISMATCH,difference);return ADVANCE_FAILED;}
+            {
+                // Gooper's first hold can read an uninitialized taking matrix.
+                // Keep the complete world witness and every later frame strict.
+                if(difference!=0x1020u||r.mode!=EXPERIMENTAL||
+                   expected->animationId!=0xeau||expected->animationPhase!=0xe4u||
+                   (expected->heldObjectId!=0x08000006u&&expected->heldObjectId!=0x08000008u)||
+                   (expected->scene!=0x0300u&&expected->scene!=0x0304u&&expected->scene!=0x3b00u)||
+                   expected->fludd.mode!=observed->fludd.mode||(expected->fludd.mode&0xf0u)||
+                   !r.haveWorld||!native.world||r.world.status!=GhostWorldWitness::COMPLETE) {
+                    fail(r,VISUAL_MISMATCH,difference);return ADVANCE_FAILED;
+                }
+            }
         }
     } else if(!missing(r,VISUAL_WITNESS))return ADVANCE_FAILED;
     r.worldMatched=false;

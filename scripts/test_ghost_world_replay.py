@@ -120,6 +120,36 @@ API int positionCase(unsigned changed) {
  const auto advance=W::beginFrame(r,native,out);
  return advance==W::FRAME_STARTED && out.alignPosition;
 }
+API int gooperFirstHold(unsigned scene, unsigned changed) {
+ W::Replay r={}; W::FrameView out={};
+ r.initialized=r.sealed=r.haveVisual=r.haveWorld=true;
+ r.stage.scene=r.frame.scene=r.visual.scene=scene;
+ r.frame.context=5;r.frame.directorState=4;r.frame.flags=6;
+ r.visual.flags=3;r.visual.animationId=0xea;r.visual.animationPhase=0xe4;
+ r.visual.heldObjectId=scene==0x300?0x08000006u:0x08000008u;
+ r.visual.heldNameKey=scene==0x300?0x62d8:0x8422;
+ r.visual.x=10929.7236328125f;r.visual.y=1500.0f;r.visual.z=2396.588623046875f;
+ r.visual.fludd={0x0c,{16,59,-22},{0x83,0xec,0x5e},0};
+ r.world={GhostWorldWitness::kScope,GhostWorldWitness::COMPLETE,325,1738936307};
+ D::Visual actual=r.visual;GhostWorldWitness::Record observed=r.world;
+ actual.yaw=0x1fb8;
+ actual.fludd={0x0c,{-4,59,-27},{0xa3,0x9c,0x5e},0};
+ switch(changed) {
+ case 1:++actual.x;break;
+ case 2:++actual.heldNameKey;break;
+ case 3:++observed.hash;break;
+ case 4:r.haveWorld=false;break;
+ case 5:++r.visual.animationPhase;++actual.animationPhase;break;
+ case 6:++r.visual.heldObjectId;++actual.heldObjectId;break;
+ case 7:r.visual.fludd.mode|=0x10;actual.fludd.mode|=0x10;break;
+ case 8:--actual.fludd.mode;break;
+ case 9:r.mode=W::REQUIRE_EVIDENCE;break;
+ case 10:observed.status=GhostWorldWitness::BAD_SOURCE;r.world=observed;break;
+ }
+ W::NativeFrame native={scene,5,4,true,true,&actual,&observed};
+ if(W::beginFrame(r,native,out)!=W::FRAME_STARTED)return r.error;
+ return W::inputApplied(r,true)&&W::endFrame(r,false,false)&&r.worldMatched?0:-1;
+}
 API int worldPracticeHoldGate(unsigned changed, unsigned mode) {
  W::Replay x={};x.mode=mode;
  x.sealed=x.initialized=x.haveBoundary=x.haveVisual=x.haveWorld=true;
@@ -232,6 +262,14 @@ class ReplayTests(unittest.TestCase):
   self.assertEqual(self.lib.positionCase(0),1)
   for changed in range(1,12):
    with self.subTest(changed=changed):self.assertEqual(self.lib.positionCase(changed),0)
+
+ def test_gooper_first_hold_accepts_only_the_reported_pose_difference(self):
+  for scene in (0x300,0x304,0x3b00):
+   with self.subTest(scene=scene):self.assertEqual(self.lib.gooperFirstHold(scene,0),0)
+  self.assertEqual(self.lib.gooperFirstHold(0x302,0),18)
+  for change in range(1,11):
+   with self.subTest(change=change):
+    self.assertEqual(self.lib.gooperFirstHold(0x300,change),19 if change==3 else 18)
 
  def test_practice_holds_without_simulation_are_condensed(self):
   for mode in (0,1):

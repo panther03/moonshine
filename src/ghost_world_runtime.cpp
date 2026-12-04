@@ -41,6 +41,7 @@
 #include "SMS/System/Application.hxx"
 #include "SMS/System/CardManager.hxx"
 #include "SMS/System/MarDirector.hxx"
+#include "SMS/System/MovieDirector.hxx"
 #include "SMS/Manager/FlagManager.hxx"
 #include "SMS/Player/Mario.hxx"
 #if IS_EMULATOR
@@ -763,6 +764,15 @@ unsigned controls() {
     const bool practiceHold=(flags&1u)&&(!(flags&2u)||s.replay.settings[GhostSimulation::FREE_CAMERA_ACTIVE]);
     return flags|(practiceHold?4u:0u);
 }
+
+static void skipRiccoMovie(TMovieDirector &movie, TMarioGamePad *gamePad,
+                           unsigned scene, unsigned cutscene) {
+    if (scene == (TGameSequence::AREA_RICCOBOSS << 8) && cutscene == 10 &&
+        (movie.mFlags & 1u) && unsigned(movie.mState) <= 1 &&
+        gamePad && movie.mGamePad == gamePad)
+        gamePad->mFrameMeaning |= 0x20u;
+}
+
 bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
     if (!enabled) return true;
     if(!s.active||!s.started){s.waitReason=0x10;return true;}
@@ -787,10 +797,15 @@ bool beforeDirect(bool frozen, bool suppressed, unsigned directorState) {
     R::FrameView frame;
     s.waitReason=0x50;
     const R::Advance result = R::beginFrame(s.replay, native, frame);
-    if(result==R::WAIT_SOURCE && s.generation && RetailInput::movieDirector() &&
-       native.scene==s.replay.stage.scene && unsigned(gpApplication.mCutSceneID)==s.replay.stage.cutscene &&
-       R::acceptSkippedMovie(s.replay)) {
-        s.waitReason=0x400;return true;
+    if (result == R::WAIT_SOURCE && s.generation &&
+        native.scene == s.replay.stage.scene &&
+        unsigned(gpApplication.mCutSceneID) == s.replay.stage.cutscene) {
+        if (auto *movie = RetailInput::movieDirector(); movie && R::acceptSkippedMovie(s.replay)) {
+            // This gap is outside the replay input stream, so supply the retail skip input.
+            skipRiccoMovie(*movie, gpApplication.mGamePads[0], native.scene, s.replay.stage.cutscene);
+            s.waitReason = 0x400;
+            return true;
+        }
     }
     if (result == R::WAIT_NATIVE_SETUP || result == R::WAIT_SOURCE) { s.waitReason=0x100u|unsigned(result);return false; }
     if (result != R::FRAME_STARTED) {

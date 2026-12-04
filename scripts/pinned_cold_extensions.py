@@ -1402,6 +1402,12 @@ def extract(build, region, sections, relocations, protected, target):
                 raise ValueError("Save probe CPU source inventory changed: " + module)
             live = frozenset(d["name"] for d in definitions if d["name"] in names and image.resolve(d))
             active[module] = active.get(module, frozenset()) | live
+    if target == "console" and region == "jp":
+        # Use free MEM1 for these menu-only bodies so they can be compressed in the boot image.
+        active["finish_breakdown.cpp"] -= frozenset((
+            "drawEditor__15FinishBreakdownFP4Menu",
+            "updateEditor__15FinishBreakdownFP4MenuP13TMarioGamePad",
+        ))
     return sorted((f for module, names in active.items()
                    for f in extract_module(build, region, sections, relocations, protected, module, names, (objects, image))),
                   key=lambda f: f["old_address"])
